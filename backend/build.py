@@ -45,6 +45,9 @@ def build(console_mode=True):
     icon_option = [ICON_PATH] if os.path.exists(ICON_PATH) else []
     datas = [('../frontend/dist', 'frontend/dist'), ('config', 'backend/config'), ('app/version.txt', 'backend/app')]
     binaries = []
+    picker_icon_path = os.path.join(BACKEND_DIR, "folder_picker.ico")
+    if os.path.exists(picker_icon_path):
+        datas.append((picker_icon_path, 'backend'))
     if os.path.exists(ICON_PATH):
         datas.append(('app.ico', 'backend'))
 

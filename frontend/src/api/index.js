@@ -844,6 +844,16 @@ export const libraryApi = {
     return response.data
   },
 
+  setupFolders: async (payload, { signal } = {}) => {
+    const response = await apiClient.post('/library/setup-folders', payload, { signal })
+    return response.data
+  },
+
+  pickSetupFolder: async ({ signal } = {}) => {
+    const response = await apiClient.post('/library/setup-pick-folder', null, { signal, timeout: 0 })
+    return response.data
+  },
+
   getStorageInfo: async (libraryId) => {
     const response = await apiClient.get('/library/storage-info', {
       params: { library_id: libraryId }
@@ -1430,6 +1440,7 @@ export const libraryApi = {
     const response = await apiClient.post('/library/browser/batch-delete-targets', {
       targets,
       confirmed,
+      filter_delete: options.filterDelete || undefined,
       skip_activity_log: options.skipActivityLog ?? false,
       batch_id: options.batchId || '',
       known_items: options.knownItems || [],
@@ -1603,6 +1614,24 @@ export const existingFolderApi = {
     const response = await apiClient.post('/existing-folders/clear-cache')
     return response.data
   }
+}
+
+export const storageDirectoryApi = {
+  list: async (directoryKey, path = '', options = {}) => {
+    const response = await apiClient.get(`/storage/directories/${encodeURIComponent(directoryKey)}/contents`, {
+      params: { path },
+      signal: options.signal,
+    })
+    return response.data
+  },
+
+  delete: async (directoryKey, paths, confirmed = false) => {
+    const response = await apiClient.post(`/storage/directories/${encodeURIComponent(directoryKey)}/delete`, {
+      paths,
+      confirmed,
+    })
+    return response.data
+  },
 }
 
 export const cleanupApi = {

@@ -62,6 +62,7 @@
             <button
               type="button"
               class="action-card"
+              v-if="!isStorageDirectoryMode"
               :disabled="folderLoading || folderExpandingAll"
               @click="toggleExpandAll"
             >
@@ -85,6 +86,7 @@
             <button
               type="button"
               class="action-card action-card-ghost shrink-0"
+              v-if="!isStorageDirectoryMode"
               :disabled="folderLoading || folderDeleting || !folderItems.length || !canRunSingleRootTools"
               @click="openMojibakeRepairPreview"
             >
@@ -103,7 +105,7 @@
 
         <div v-if="folderSelectedDeleteRoots.length" class="selection-card selection-inline mt-3 flex items-center gap-5 text-sm text-slate-600">
           <span>已选 <span class="text-slate-900 font-semibold">{{ folderSelectedDeleteRoots.length }}</span> 项待删</span>
-          <span>预计释放 <span class="text-slate-900 font-semibold">{{ formatFileSize(folderSelectedDeleteSize) }}</span></span>
+          <span>预计释放 <span class="text-slate-900 font-semibold">{{ folderSelectedDeleteSize === null ? '统计未完成' : formatFileSize(folderSelectedDeleteSize) }}</span></span>
         </div>
 
         <section ref="treePanelRef" class="glass-panel glass-card tree-panel mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl">
@@ -340,7 +342,7 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
-import { libraryApi } from '../../api'
+import { libraryApi, storageDirectoryApi } from '../../api'
 import { libraryEntryIconFor, libraryEntryMetaFor } from './_libraryFileKind'
 import { libraryIndexPathMatches, useLibraryIndexStateStore } from '../../stores/libraryIndexState'
 import { normalizeSuccessfulDeletePaths } from '../../utils/libraryRequestGuard'
@@ -350,7 +352,8 @@ const props = defineProps({
   libraryId: { type: String, default: '' },
   folderPath: { type: String, default: '' },
   folderName: { type: String, default: '' },
-  folderRoots: { type: Array, default: () => [] }
+  folderRoots: { type: Array, default: () => [] },
+  storageDirectoryKey: { type: String, default: '' }
 })
 
 const emit = defineEmits(['update:modelValue', 'mutated'])
@@ -392,6 +395,7 @@ const treeScrollbarWidth = ref(0)
 
 const folderRootEntries = computed(() => Array.isArray(props.folderRoots) ? props.folderRoots.filter(root => root?.path && root?.library_id) : [])
 const isMultiRootMode = computed(() => folderRootEntries.value.length > 0)
+const isStorageDirectoryMode = computed(() => Boolean(props.storageDirectoryKey))
 const canRunSingleRootTools = computed(() => !isMultiRootMode.value && Boolean(props.libraryId && props.folderPath))
 
 const TREE_ROW_HEIGHT = 46
@@ -459,7 +463,11 @@ const folderSelectedDeleteRoots = computed(() => {
   return roots
 })
 const folderSelectedDeletePaths = computed(() => folderSelectedDeleteRoots.value.map(row => resolveNodePath(row)).filter(Boolean))
-const folderSelectedDeleteSize = computed(() => folderSelectedDeleteRoots.value.reduce((sum, row) => sum + Number(row?.size || 0), 0))
+const folderSelectedDeleteSize = computed(() => {
+  const rows = folderSelectedDeleteRoots.value
+  if (isStorageDirectoryMode.value && rows.some(row => row?.type === 'dir' && row?.size == null)) return null
+  return rows.reduce((sum, row) => sum + Number(row?.size || 0), 0)
+})
 const selectedRepairRows = computed(() => repairPreviewRows.value.filter(row => row.selected))
 const isAllRepairRowsSelected = computed(() => repairPreviewRows.value.length > 0 && repairPreviewRows.value.every(row => row.selected))
 
@@ -566,7 +574,7 @@ function handleDialogKeydown (event) {
 }
 
 async function reload () {
-  if (!isMultiRootMode.value && (!props.folderPath || !props.libraryId)) return
+  if (!isMultiRootMode.value && ((!props.folderPath && !isStorageDirectoryMode.value) || (!props.libraryId && !isStorageDirectoryMode.value))) return
   const requestEpoch = ++folderRequestEpoch
   folderAbortController?.abort()
   const controller = new AbortController()
@@ -576,6 +584,28 @@ async function reload () {
   try {
     const previousExpanded = new Set([...expandedIds.value].map(id => String(id).replace(/^dir:/, '')))
     const previousSelected = new Set(selectedFileIds.value)
+    if (isStorageDirectoryMode.value) {
+      const data = await storageDirectoryApi.list(props.storageDirectoryKey, props.folderPath, { signal: controller.signal })
+      if (requestEpoch !== folderRequestEpoch || controller.signal.aborted || !visible.value) return
+      folderItems.value = (data.items || []).map(item => normalizeShallowItem(item, data.folder_path || props.folderPath))
+      folderContentsInfo.value = {
+        folderName: data.folder_name || props.folderName || '',
+        folderPath: data.folder_path || props.folderPath || '',
+        totalFiles: pickNonNegativeNumber(data.total_files, 0),
+        totalSize: pickNonNegativeNumber(data.total_size, 0),
+        totalFolderCount: pickNonNegativeNumber(data.total_folder_count, 0),
+        recursive: false,
+        viaIndex: false,
+      }
+      expandedIds.value = new Set([...previousExpanded].filter(path => folderItems.value.some(item => item.path === path)))
+      selectedFileIds.value = new Set([...previousSelected].filter(id => folderItems.value.some(item => item.id === id)))
+      folderLastSelectedId.value = ''
+      await nextTick()
+      treeRowVirtualizer.value.scrollToOffset(0)
+      treeRowVirtualizer.value.measure()
+      syncTreeScrollbarWidth()
+      return
+    }
     if (isMultiRootMode.value) {
       const roots = indexStateStore.filterRows('', folderRootEntries.value, {
         getLibraryId: root => root?.library_id,
@@ -731,6 +761,24 @@ async function deletePaths (paths, options = {}) {
   const effectivePreviewRow = previewRow || (paths.length === 1 && previewRows.length === 1 ? previewRows[0] : null)
   folderDeleting.value = true
   try {
+    if (isStorageDirectoryMode.value) {
+      const preview = await storageDirectoryApi.delete(props.storageDirectoryKey, paths, false)
+      await showSystemConfirm({
+        title: paths.length > 1 ? '批量删除确认' : '删除确认',
+        message: buildBatchDeletePreviewMessage(preview, previewRows.length ? previewRows : (previewRow ? [previewRow] : [])),
+        confirmText: '确定删除',
+        cancelText: '取消',
+        tone: 'danger',
+      })
+      const result = await storageDirectoryApi.delete(props.storageDirectoryKey, paths, true)
+      if (result.failed_paths?.length) ElMessage.warning(`删除完成：成功 ${result.success_count || 0} 项，失败 ${result.failed_paths.length} 项`)
+      else ElMessage.success(`已删除 ${result.success_count || 0} 项`)
+      emit('mutated', { storageDirectoryKey: props.storageDirectoryKey, result })
+      selectedFileIds.value = new Set()
+      folderLastSelectedId.value = ''
+      if (visible.value) await reload()
+      return
+    }
     if (isMultiRootMode.value) {
       const sourceRows = previewRows.length ? previewRows : (previewRow ? [previewRow] : [])
       const targets = sourceRows.map(row => ({ library_id: resolveNodeLibraryId(row), path: resolveNodePath(row) }))
@@ -1118,13 +1166,22 @@ async function toggleExpand (node) {
 async function loadDirectoryChildren (node) {
   const path = resolveNodePath(node)
   const libraryId = resolveNodeLibraryId(node)
-  if (!path || !libraryId || loadingDirectoryIds.value.has(node.id)) return false
+  if (!path || (!libraryId && !isStorageDirectoryMode.value) || loadingDirectoryIds.value.has(node.id)) return false
   const requestEpoch = folderRequestEpoch
   const controller = new AbortController()
   directoryAbortControllers.get(node.id)?.abort()
   directoryAbortControllers.set(node.id, controller)
   loadingDirectoryIds.value = new Set([...loadingDirectoryIds.value, node.id])
   try {
+    if (isStorageDirectoryMode.value) {
+      const data = await storageDirectoryApi.list(props.storageDirectoryKey, path, { signal: controller.signal })
+      if (requestEpoch !== folderRequestEpoch || controller.signal.aborted || !visible.value) return false
+      const items = (data.items || []).map(item => normalizeShallowItem(item, data.folder_path || path))
+      replaceTreeNodeChildren(node.id, items, data)
+      await nextTick()
+      treeRowVirtualizer.value.measure()
+      return true
+    }
     const data = await libraryApi.browserFolderContents(libraryId, path, {
       recursive: false,
       signal: controller.signal,
@@ -1260,7 +1317,7 @@ function queueBackgroundDirectorySummaries () {
 }
 
 function queueDirectorySummaries (rows = [], options = {}) {
-  if (!visible.value) return
+  if (!visible.value || isStorageDirectoryMode.value) return
   const additions = []
   let promotedQueuedItem = false
   const queued = new Set(queuedDirectorySummaryKeys.value)
@@ -1528,7 +1585,7 @@ async function toggleExpandAll () {
 }
 
 function onSearchInput () {
-  if (folderSearch.value.trim()) void expandAll()
+  if (folderSearch.value.trim() && !isStorageDirectoryMode.value) void expandAll()
 }
 
 function getFolderSelectableIds () {
@@ -1940,14 +1997,15 @@ function buildBatchDeletePreviewMessage (preview, rows = []) {
   const folderCount = Number(preview?.total_folder_count ?? rowCounts.folderCount)
   const fileCount = Number(preview?.total_file_count ?? rowCounts.fileCount)
   const size = resolveDeletePreviewSize(preview?.total_size, rows.reduce((sum, row) => sum + Number(row?.size || 0), 0))
-  return [
+  const lines = [
     `已选择 ${totalCount} 项待删除`,
     `文件夹：${folderCount} 个`,
     `文件：${fileCount} 个`,
-    `大小：${formatFileSize(size)}`,
-    '',
-    '此操作不可恢复，是否继续？'
-  ].join('\n')
+    `大小：${preview?.size_disabled ? '统计未完成' : formatFileSize(size)}`,
+  ]
+  if (preview?.size_disabled) lines.push('目录内容较多，数量为已扫描部分')
+  lines.push('', '此操作不可恢复，是否继续？')
+  return lines.join('\n')
 }
 
 function isTextInputElement (target) {
@@ -1974,6 +2032,14 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.window button:not(:disabled) {
+  cursor: pointer;
+}
+
+.window button:disabled {
+  cursor: not-allowed;
+}
+
 .custom-preview-modal :deep(.el-dialog__header) {
   display: none;
 }

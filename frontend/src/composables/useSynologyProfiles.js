@@ -133,69 +133,18 @@ export function useSynologyProfiles(config) {
     return ensurePrimaryProfile()
   }
 
-  function sameSynologyProfileFields(left = {}, right = {}) {
-    return SYNOLOGY_PROFILE_FIELDS.every(key => {
-      const leftValue = left?.[key]
-      const rightValue = right?.[key]
-      if (typeof leftValue === 'boolean' || typeof rightValue === 'boolean') {
-        return Boolean(leftValue) === Boolean(rightValue)
-      }
-      return String(leftValue ?? '') === String(rightValue ?? '')
-    })
-  }
-
-  function assignSynologyProfileToMatchingLibraries(profileId, effectiveSynology) {
-    let affected = 0
-    for (const library of libraries.value) {
-      if (library?.type !== 'synology_filestation') continue
-      const currentEffective = getEffectiveSynologyConfig(library)
-      if (!sameSynologyProfileFields(currentEffective, effectiveSynology)) continue
-      library.synology_profile_id = profileId
-      library.synology = {
-        root_path: currentEffective.root_path || library.synology?.root_path || library.path || '/'
-      }
-      library.path = library.synology.root_path
-      affected += 1
-    }
-    return affected
-  }
-
-  function extractSynologyProfileFromLibrary(library) {
-    if (library?.type !== 'synology_filestation') return null
-    syncRemoteLibraryPath(library)
-    const effective = getEffectiveSynologyConfig(library)
-    const primary = ensurePrimaryProfile()
-    Object.assign(primary, {
-      ...primary,
-      ...pickProfileFields(effective),
-      name: primary.name || '主群晖连接'
-    })
-    config.value.storage.synology_profiles = [normalizeSynologyProfile(primary, 1)]
-    const affected = assignSynologyProfileToMatchingLibraries(primary.id, effective)
-    ElMessage.success(`已收敛到主群晖连接，并同步到 ${affected} 个远程库存`)
-    return primary
-  }
-
-  function handleLibraryProfileChange(library) {
-    syncRemoteLibraryPath(library)
-    if (!library?.synology_profile_id) return
-    const effective = getEffectiveSynologyConfig(library)
-    library.synology = {
-      root_path: effective.root_path || library.synology?.root_path || library.path || '/'
-    }
-    library.path = library.synology.root_path
-  }
-
-  function addStorageLibrary(type = 'local') {
-    const nextIndex = libraries.value.length + 1
+  function addStorageLibrary({ type, path, name }) {
+    // 删除中间项后 length + 1 会撞已有 ID，这里递增到不冲突为止
+    const usedIds = new Set(libraries.value.map(item => item?.id))
+    let nextIndex = libraries.value.length + 1
+    while (usedIds.has(createDefaultLibrary(type, nextIndex).id)) nextIndex += 1
     const nextLibrary = createDefaultLibrary(type, nextIndex)
-    if (type === 'local' && !nextLibrary.path) {
-      nextLibrary.path = config.value.storage.library_path || ''
-    }
+    nextLibrary.path = path
+    nextLibrary.name = name || nextLibrary.name
     if (type === 'synology_filestation') {
       const firstProfile = ensurePrimaryProfile()
       if (firstProfile?.id) nextLibrary.synology_profile_id = firstProfile.id
-      nextLibrary.path = nextLibrary.synology.root_path
+      nextLibrary.synology = { root_path: path }
     }
     config.value.storage.libraries = [...libraries.value, nextLibrary]
     if (!config.value.storage.default_library_id) config.value.storage.default_library_id = nextLibrary.id
@@ -203,17 +152,28 @@ export function useSynologyProfiles(config) {
     return nextLibrary
   }
 
+  function pickFallbackLibraryId(excludeId = '') {
+    const candidates = libraries.value.filter(item => item?.id && item.id !== excludeId)
+    return (candidates.find(item => item.enabled) || candidates[0])?.id || ''
+  }
+
   function removeStorageLibrary(index) {
-    const next = [...libraries.value]
-    const removed = next[index]
-    next.splice(index, 1)
-    config.value.storage.libraries = next
-    if (removed?.id && config.value.storage.default_library_id === removed.id) {
-      config.value.storage.default_library_id = next[0]?.id || ''
+    const removed = libraries.value[index]
+    if (!removed) return
+    const fallbackId = pickFallbackLibraryId(removed.id)
+    config.value.storage.libraries = libraries.value.filter((_, i) => i !== index)
+    if (removed.id && config.value.storage.default_library_id === removed.id) {
+      config.value.storage.default_library_id = fallbackId
     }
-    if (removed?.id && config.value.storage.default_extract_library_id === removed.id) {
-      config.value.storage.default_extract_library_id = config.value.storage.default_library_id || next[0]?.id || ''
+    if (removed.id && config.value.storage.default_extract_library_id === removed.id) {
+      config.value.storage.default_extract_library_id = fallbackId
     }
+  }
+
+  function setDefaultLibrary({ kind, libraryId }) {
+    if (!libraryId || !libraries.value.some(item => item.id === libraryId)) return
+    if (kind === 'browse') config.value.storage.default_library_id = libraryId
+    else if (kind === 'extract') config.value.storage.default_extract_library_id = libraryId
   }
 
   function buildSynologyWebUrl(library) {
@@ -268,7 +228,11 @@ export function useSynologyProfiles(config) {
           library.synology.device_id = response.device_id
         }
       }
-      ElMessage.success(response.message || '目录访问成功')
+      if (response.ok === false) {
+        ElMessage.warning(response.message || '目录不可访问')
+      } else {
+        ElMessage.success(response.message || '目录访问成功')
+      }
     } catch (error) {
       ElMessage.error(error.response?.data?.detail || error.message || '目录访问失败')
     } finally {
@@ -298,6 +262,13 @@ export function useSynologyProfiles(config) {
       [key]: value
     }, index + 1)
     config.value.storage.libraries.splice(index, 1, next)
+    // 停用默认库存时，把默认值回退到其它已启用库存，避免默认引用指向已停用的库存
+    if (key === 'enabled' && value === false) {
+      const storage = config.value.storage
+      const fallbackId = pickFallbackLibraryId(libraryId)
+      if (storage.default_library_id === libraryId) storage.default_library_id = fallbackId
+      if (storage.default_extract_library_id === libraryId) storage.default_extract_library_id = fallbackId
+    }
   }
 
   function getProfileSummary(profile, index = 1) {
@@ -352,10 +323,9 @@ export function useSynologyProfiles(config) {
     getEffectiveSynologyConfig,
     buildEffectiveLibraryConfig,
     syncRemoteLibraryPath,
-    extractSynologyProfileFromLibrary,
-    handleLibraryProfileChange,
     addStorageLibrary,
     removeStorageLibrary,
+    setDefaultLibrary,
     buildSynologyWebUrl,
     testProfileConnection,
     testStorageLibrary,

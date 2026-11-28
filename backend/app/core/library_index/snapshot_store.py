@@ -1096,6 +1096,9 @@ class SnapshotStore:
                 for path in normalized_paths
             }
             stats_paths.update(normalized_paths)
+            # 祖先目录的 size/file_count 也会更新，其父级列表统计必须同步刷新。
+            for path in normalized_paths:
+                stats_paths.update(self._ancestor_relative_paths(path))
             self._refresh_directory_stats_in_session(
                 db,
                 library_id,
@@ -1624,6 +1627,42 @@ class SnapshotStore:
             "merged": max(0, merged),
             "deleted": max(0, int(delete_result.rowcount or 0)),
         }
+
+    def reconcile_entries_with_deltas_in_session(
+        self,
+        db: Session,
+        library_id: str,
+        entries: Sequence[IndexEntry],
+        *,
+        generation: int,
+        relative_path: str,
+        scope: str,
+        materialized_seq: int,
+    ) -> None:
+        """只比较本次路径前后差量；由调用者原子提交整条 ledger。"""
+        if not relative_path:
+            raise ValueError("增量 reconcile 不接受库存根目录")
+        query = self._subtree_query(
+            db, library_id, relative_path, generation=generation,
+        )
+        if scope == "exact":
+            query = query.filter(LibraryIndexEntry.relative_path == relative_path)
+        before = self._query_stats_delta(query)
+        self._reconcile_entries_in_session(
+            db, library_id, entries, generation=generation,
+            relative_path=relative_path, scope=scope,
+        )
+        after = self._query_stats_delta(query)
+        self._apply_ancestor_dir_delta(
+            db, library_id, relative_path,
+            size_delta=after[0] - before[0],
+            file_count_delta=after[3] - before[3],
+            generation=generation, materialized_seq=materialized_seq,
+        )
+        self._apply_status_delta(
+            db, library_id, size_delta=after[0] - before[0],
+            folder_delta=after[1] - before[1], entry_delta=after[2] - before[2],
+        )
 
     def reconcile_entries(
         self,
@@ -3279,6 +3318,48 @@ class SnapshotStore:
             conn.close()
 
     # ========== Entry 查询 ==========
+
+    def find_work_cover_files(
+        self, rjcode: str, main_pattern: str, cover_pattern: str, *, max_size: int,
+    ) -> list[tuple[str, str, str]]:
+        """从当前库存快照中查准确 RJ 的目录和候选封面，不遍历文件系统。"""
+        entry = LibraryIndexEntry
+        association = LibraryIndexRJEntry
+        with self._read_session() as db:
+            roots = self._active_view_query(db, db.query(
+                entry.library_id, entry.generation, entry.relative_path, entry.absolute_path,
+            ).join(association, and_(
+                association.library_id == entry.library_id,
+                association.generation == entry.generation,
+                association.relative_path == entry.relative_path,
+            ))).filter(
+                association.rjcode == rjcode,
+                association.materialized_seq <= LibraryIndexStatus.materialized_seq,
+                entry.entry_type == "dir",
+                entry.rjcode == rjcode,
+                entry.relative_path != "",
+            ).order_by(entry.depth, entry.relative_path, entry.library_id).limit(12).subquery()
+
+            prefix = roots.c.relative_path + "/"
+            main = entry.name.op("~*")(main_pattern)
+            rows = self._active_view_query(db, db.query(
+                roots.c.absolute_path, entry.absolute_path,
+                func.substr(entry.relative_path, func.length(prefix) + 1),
+            ).select_from(entry).join(roots, and_(
+                entry.library_id == roots.c.library_id,
+                entry.generation == roots.c.generation,
+                entry.relative_path >= prefix,
+                entry.relative_path < roots.c.relative_path + "0",
+                func.starts_with(entry.relative_path, prefix),
+            ))).filter(
+                entry.entry_type == "file",
+                entry.size.between(1, max_size),
+                or_(main, entry.name.op("~*")(cover_pattern)),
+            ).order_by(
+                main.desc(), (func.length(entry.relative_path) - func.length(prefix)).asc(),
+                entry.relative_path, entry.library_id,
+            ).limit(24).all()
+            return [tuple(row) for row in rows]
 
     def find_by_rjcode(
         self,

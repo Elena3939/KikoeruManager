@@ -22,8 +22,6 @@ logger = logging.getLogger(__name__)
 MASKED_SECRET = "********"
 AI_MATCH_MODES = {"rule", "ai_auto", "rule_ai_auto", "ai_assist"}
 AI_ACTIVE_MODES = {"ai_auto", "rule_ai_auto", "ai_assist"}
-_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
-_proxy_lock = asyncio.Lock()
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -253,23 +251,32 @@ def _ai_error_log_summary(error: Dict[str, str]) -> Dict[str, str]:
 
 
 @asynccontextmanager
-async def _temporary_proxy(proxy_url: str):
+async def _completion_client(kwargs: Dict[str, Any], proxy_url: str):
     proxy = _safe_text(proxy_url)
     if not proxy:
-        yield
+        yield kwargs
         return
-    async with _proxy_lock:
-        previous = {key: os.environ.get(key) for key in _PROXY_ENV_KEYS}
-        try:
-            for key in _PROXY_ENV_KEYS:
-                os.environ[key] = proxy
-            yield
-        finally:
-            for key, value in previous.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+
+    import httpx
+    from openai import AsyncAzureOpenAI, AsyncOpenAI
+
+    async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(proxy=proxy)) as http_client:
+        options = {
+            "api_key": kwargs["api_key"],
+            "timeout": kwargs["timeout"],
+            "max_retries": kwargs["num_retries"],
+            "organization": kwargs.get("organization"),
+            "http_client": http_client,
+        }
+        if _is_azure_config(kwargs) or kwargs["model"].startswith(("azure/", "azure_ai/")):
+            client = AsyncAzureOpenAI(
+                azure_endpoint=kwargs.get("api_base"),
+                api_version=kwargs.get("api_version"),
+                **options,
+            )
+        else:
+            client = AsyncOpenAI(base_url=kwargs.get("api_base"), **options)
+        yield {**kwargs, "client": client}
 
 
 def _response_diagnostics(response: Any, *, streaming: bool = False) -> Dict[str, Any]:
@@ -462,15 +469,27 @@ class AISubtitleMatchService:
         request_label: str,
         stream_timeout_seconds: Optional[int] = None,
     ) -> Tuple[str, Dict[str, int], bool]:
+        async with _completion_client(kwargs, proxy_url) as request_kwargs:
+            return await self._complete_with_stream(
+                litellm, request_kwargs, request_label=request_label, stream_timeout_seconds=stream_timeout_seconds,
+            )
+
+    async def _complete_with_stream(
+        self,
+        litellm: Any,
+        kwargs: Dict[str, Any],
+        *,
+        request_label: str,
+        stream_timeout_seconds: Optional[int],
+    ) -> Tuple[str, Dict[str, int], bool]:
         try:
-            async with _temporary_proxy(proxy_url):
-                if stream_timeout_seconds and stream_timeout_seconds > 0:
-                    content, usage = await asyncio.wait_for(
-                        self._complete_streaming(litellm, kwargs, request_label=request_label),
-                        timeout=stream_timeout_seconds,
-                    )
-                else:
-                    content, usage = await self._complete_streaming(litellm, kwargs, request_label=request_label)
+            if stream_timeout_seconds and stream_timeout_seconds > 0:
+                content, usage = await asyncio.wait_for(
+                    self._complete_streaming(litellm, kwargs, request_label=request_label),
+                    timeout=stream_timeout_seconds,
+                )
+            else:
+                content, usage = await self._complete_streaming(litellm, kwargs, request_label=request_label)
             return content, usage, True
         except Exception as exc:
             stream_timed_out = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
@@ -487,8 +506,7 @@ class AISubtitleMatchService:
                 "timeout" if stream_timed_out else "unsupported",
                 sanitize_text_for_log(raw_error, max_length=240),
             )
-        async with _temporary_proxy(proxy_url):
-            content, usage = await self._complete_non_streaming(litellm, kwargs, request_label=request_label)
+        content, usage = await self._complete_non_streaming(litellm, kwargs, request_label=request_label)
         return content, usage, False
 
     async def _call_model(self, config: Dict[str, Any], payload: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, int]]:
@@ -558,14 +576,11 @@ class AISubtitleMatchService:
             config.get("model", ""),
         )
         try:
-            content, usage = await asyncio.wait_for(
-                self._complete_non_streaming(
-                    litellm,
-                    kwargs,
-                    request_label=request_label,
-                ),
-                timeout=hard_timeout,
-            )
+            async with _completion_client(kwargs, config.get("proxy_url", "")) as request_kwargs:
+                content, usage = await asyncio.wait_for(
+                    self._complete_non_streaming(litellm, request_kwargs, request_label=request_label),
+                    timeout=hard_timeout,
+                )
         except asyncio.TimeoutError as exc:
             raise TimeoutError(f"连接测试超过 {hard_timeout} 秒仍未完成，模型服务或代理响应过慢") from exc
         response_text = _safe_text(content)
@@ -672,13 +687,13 @@ class AISubtitleMatchService:
                 timeout_seconds,
             )
             request_started = time.perf_counter()
-            async with _temporary_proxy(config.get("proxy_url", "")):
-                async with httpx.AsyncClient(
-                    timeout=httpx.Timeout(timeout_seconds, connect=min(5, timeout_seconds)),
-                    trust_env=True,
-                    follow_redirects=True,
-                ) as client:
-                    response = await client.get(url, headers=headers)
+            proxy = config.get("proxy_url")
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout_seconds, connect=min(5, timeout_seconds)),
+                transport=httpx.AsyncHTTPTransport(proxy=proxy) if proxy else None,
+                follow_redirects=True,
+            ) as client:
+                response = await client.get(url, headers=headers)
             logger.info(
                 "[AI字幕] 获取模型列表响应: status_code=%s duration_ms=%s endpoint=%s",
                 response.status_code,

@@ -190,6 +190,11 @@ async function handleClick(event) {
   errorVisible.value = false
 
   try {
+    // 连续翻页等操作设为 0：立即执行，完成后立即释放，不等待结果动画。
+    if (props.successHold === 0) {
+      await runClickHandlers(event)
+      return
+    }
     await nextFrame()
     const results = await runClickHandlers(event)
     if (currentSequence !== sequenceId) return
@@ -208,6 +213,7 @@ async function handleClick(event) {
     checkVisible.value = false
     errorVisible.value = false
   } catch (error) {
+    if (props.successHold === 0) throw error
     if (currentSequence !== sequenceId) throw error
     loaderVisible.value = false
     await nextFrame()
@@ -218,6 +224,7 @@ async function handleClick(event) {
     throw error
   } finally {
     if (currentSequence === sequenceId) {
+      if (props.successHold === 0) loaderVisible.value = false
       running.value = false
     }
   }

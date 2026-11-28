@@ -1164,7 +1164,8 @@ export function useSubtitleTask ({
   function syncSubtitleSelectionState () {
     if (!subtitleDialogSelection.value.length) return
     const tasksBySelectionKey = new Map(sortSubtitleTasksByCreatedAt(effectiveSubtitleTasks.value).map(task => [buildSubtitleTaskSelectionKey(task), task]))
-    subtitleDialogSelection.value = subtitleDialogSelection.value
+    const previousItems = subtitleDialogSelection.value
+    const nextItems = previousItems
       .map(item => {
         const task = tasksBySelectionKey.get(buildSubtitleSelectionKey(item))
         if (!task) return item
@@ -1174,8 +1175,7 @@ export function useSubtitleTask ({
           Number(estimateSubtitleTaskExistingCount(task) || 0),
           subtitleInspectorInfo.value.folderPath === item.folder_path ? Number(subtitleInspectorInfo.value.totalFiles || 0) : 0
         )
-        return {
-          ...item,
+        const state = {
           task_id: task.id,
           queue_state: item.queue_state === 'create_failed'
             ? item.queue_state
@@ -1196,7 +1196,9 @@ export function useSubtitleTask ({
           awaiting_manual_match: Boolean(task.awaiting_manual_match) && !task.manual_match_completed,
           status: nextExistingCount > 0 ? 'existing' : (item.status || '')
         }
+        return Object.keys(state).every(key => Object.is(item[key], state[key])) ? item : { ...item, ...state }
       })
+    if (nextItems.some((item, index) => item !== previousItems[index])) subtitleDialogSelection.value = nextItems
   }
 
   function upsertSubtitleTaskLocal (task) {
@@ -1663,21 +1665,26 @@ export function useSubtitleTask ({
     syncSubtitleTaskListState()
   })
 
-  watch(visibleSubtitleTasks, tasks => {
+  // 清理会重建检查器和派生任务数组，只监听数量，避免空列表的引用变化反复触发清理。
+  watch(() => visibleSubtitleTasks.value.length, count => {
     if (!subtitleDialogVisible.value) return
-    if (tasks.length) return
+    if (count) return
     clearSubtitleInspectorState()
-  }, { deep: true })
+  })
 
-  watch(activeSubtitleTask, task => {
-    subtitleTaskDetailPanels.value = buildDefaultSubtitleTaskDetailPanels(task)
+  // 进度轮询会替换任务对象，只有任务身份或面板种类变化时才重置展开状态。
+  watch([
+    () => activeSubtitleTask.value?.id,
+    () => buildDefaultSubtitleTaskDetailPanels(activeSubtitleTask.value).join('|')
+  ], () => {
+    subtitleTaskDetailPanels.value = buildDefaultSubtitleTaskDetailPanels(activeSubtitleTask.value)
   }, { immediate: true })
 
-  watch(inspectableSubtitleTasks, tasks => {
+  watch(() => inspectableSubtitleTasks.value.length, count => {
     if (!subtitleDialogVisible.value) return
-    if (tasks.length) return
+    if (count) return
     clearSubtitleInspectorState()
-  }, { deep: true })
+  })
 
   // ─── Public API ──────────────────────────────────────────────────────────
   return {

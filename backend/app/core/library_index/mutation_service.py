@@ -1076,6 +1076,11 @@ class LibraryIndexMutationService:
         ledger.applied_at = get_local_now()
         ledger.error = None
         ledger.next_retry_at = None
+        db.query(LibraryIndexPendingMask).filter(
+            LibraryIndexPendingMask.library_id == library_id,
+            LibraryIndexPendingMask.ledger_seq == seq,
+        ).delete(synchronize_session=False)
+        db.flush()
         self._refresh_derived_tables_in_session(
             db,
             effects or (),
@@ -1083,10 +1088,6 @@ class LibraryIndexMutationService:
             generation_by_library={library_id: generation},
             materialized_seq_by_library={library_id: seq},
         )
-        db.query(LibraryIndexPendingMask).filter(
-            LibraryIndexPendingMask.library_id == library_id,
-            LibraryIndexPendingMask.ledger_seq == seq,
-        ).delete(synchronize_session=False)
         status.materialized_seq = int(seq)
         status.state_revision = int(status.state_revision or 0) + 1
         status.view_revision = int(status.view_revision or 0) + 1
@@ -1096,6 +1097,85 @@ class LibraryIndexMutationService:
         status.catchup_error = None
         status.materializer_lease_until = get_local_now() + timedelta(seconds=LEASE_SECONDS)
         status.updated_at = int(time.time() * 1000)
+
+    def _apply_targeted_reconcile_batch(
+        self,
+        library_id: str,
+        *,
+        epoch: int,
+        generation: int,
+        expected_seq: int,
+        ledger_id: int,
+        effects: list[LibraryIndexMutationEffect],
+    ) -> bool:
+        """小批量核对按实际路径计算差量，扫描期间不持有数据库状态行锁。"""
+        if not self._fast_path_enabled or not effects or len(effects) > FAST_PATH_MAX_EFFECTS:
+            return False
+        if any(
+            effect.kind not in {"reconcile", "upsert", "replace"}
+            or not effect.relative_path or effect.target_path is not None
+            for effect in effects
+        ):
+            return False
+        from ..library_manager import get_library_manager
+
+        library = get_library_manager().get_library_definition(library_id)
+        if library.type != "local":
+            return False
+        root = os.path.abspath(library.root_path or "")
+        snapshots: list[tuple[LibraryIndexMutationEffect, list[IndexEntry]]] = []
+        total_rows = 0
+        with self._materializer_heartbeat(
+            library_id, epoch=epoch, generation=generation, expected_seq=expected_seq,
+        ) as assert_fence:
+            with get_resource_budget_service().acquire_sync(
+                "disk_io_local", reason="library_index.reconcile_scan",
+            ):
+                for effect in effects:
+                    target = os.path.abspath(os.path.join(root, *effect.relative_path.split("/")))
+                    if os.path.normcase(os.path.commonpath([root, target])) != os.path.normcase(root):
+                        raise ValueError("reconcile 路径越出库存根")
+                    entries: list[IndexEntry] = []
+                    if not should_skip_relative_path(effect.relative_path) and os.path.exists(target):
+                        for entry in LocalScanner().scan_subtree(library_id, root, target):
+                            assert_fence()
+                            if effect.scope == "exact" and entry.relative_path != effect.relative_path:
+                                continue
+                            entry.materialized_seq = expected_seq
+                            entry.generation = generation
+                            entries.append(entry)
+                            total_rows += 1
+                            if total_rows > TARGETED_RECONCILE_MAX_ROWS:
+                                return False
+                    snapshots.append((effect, entries))
+            assert_fence()
+            with get_resource_budget_service().acquire_sync(
+                "library_index_write", reason="library_index.materialize.reconcile_delta",
+            ):
+                db = self._materializer_session()
+                try:
+                    self._validate_chunk_fence(
+                        db, library_id, owner=self._consumer_name, epoch=epoch,
+                        generation=generation, materialized_seq=expected_seq,
+                    )
+                    store = self._materializer_store()
+                    for effect, entries in snapshots:
+                        store.reconcile_entries_with_deltas_in_session(
+                            db, library_id, entries, generation=generation,
+                            relative_path=effect.relative_path, scope=effect.scope,
+                            materialized_seq=expected_seq,
+                        )
+                    self._complete_seq_without_recompute(
+                        db, library_id, expected_seq, ledger_id, epoch, generation, effects,
+                    )
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
+                finally:
+                    db.close()
+        self._broadcast_libraries({library_id}, "mutation_materialized_reconcile_delta")
+        return True
 
     def _apply_fast_path_batch(
         self,
@@ -1966,6 +2046,11 @@ class LibraryIndexMutationService:
                 return True
             if fast_path_applied:
                 return True
+            if self._apply_targeted_reconcile_batch(
+                library_id, epoch=epoch, generation=generation,
+                expected_seq=expected_seq, ledger_id=ledger_id, effects=effects,
+            ):
+                return True
             if any(
                 effect.kind == "reconcile"
                 and str(effect.relative_path or "") == ""
@@ -2121,13 +2206,6 @@ class LibraryIndexMutationService:
         ledger.applied_at = get_local_now()
         ledger.error = None
         ledger.next_retry_at = None
-        self._refresh_derived_tables_in_session(
-            db,
-            effects,
-            default_library_id=library_id,
-            generation_by_library={library_id: generation},
-            materialized_seq_by_library={library_id: seq},
-        )
         ancestors = sorted({
             ancestor
             for effect in effects
@@ -2194,6 +2272,14 @@ class LibraryIndexMutationService:
             LibraryIndexPendingMask.library_id == library_id,
             LibraryIndexPendingMask.ledger_seq == seq,
         ).delete(synchronize_session=False)
+        db.flush()
+        self._refresh_derived_tables_in_session(
+            db,
+            effects,
+            default_library_id=library_id,
+            generation_by_library={library_id: generation},
+            materialized_seq_by_library={library_id: seq},
+        )
         status.materialized_seq = seq
         status.state_revision = int(status.state_revision or 0) + 1
         status.view_revision = int(status.view_revision or 0) + 1

@@ -1248,6 +1248,7 @@
       @resume-task="resumeUploadWorkbenchTask"
 
       @cancel-task="cancelUploadWorkbenchTask"
+      @retry-task="retryUploadWorkbenchTask"
 
     />
 
@@ -1966,6 +1967,7 @@ const LibraryPdfReader = defineAsyncComponent(() => import('../components/librar
 const LibraryTextReader = defineAsyncComponent(() => import('../components/library/LibraryTextReader.vue'))
 
 import { useSubtitlePairingLog } from '../composables/useSubtitlePairingLog'
+import { subtitlePairingKey, useSubtitlePairingRequests } from '../composables/useSubtitlePairingRequests'
 import { buildSubtitleRuleCandidates } from '../utils/subtitleRulePairs'
 import { aiSubtitleMatchApi, asmrSyncApi, baiduNetdiskApi, configApi, isCanceledApiRequest, libraryApi, localUploadApi, rjSubtitleApi, taskApi, taskCenterApi, synologyOtpRequired } from '../api'
 
@@ -4181,8 +4183,12 @@ const subtitleSelectedManualPairId = ref('')
 
 const subtitlePairApplying = ref(false)
 
-const { pairingLogs, logPairing, aiDiagnostics, capturePairingAudit } = useSubtitlePairingLog(() => subtitleInspectorInfo.value.subtitleDir)
-const subtitleAutoPairing = ref(false)
+const subtitlePairingContext = computed(() => subtitlePairingKey(subtitleInspectorInfo.value))
+const { pairingLogs, logPairing, aiDiagnostics, capturePairingAudit } = useSubtitlePairingLog(subtitlePairingContext)
+const { busy: subtitleAutoPairing, start: startSubtitlePairing } = useSubtitlePairingRequests(
+  subtitlePairingContext,
+  () => subtitleInspectorLoading.value
+)
 
 const subtitleRenameDialogVisible = ref(false)
 
@@ -6960,6 +6966,7 @@ const subtitleInspectorSomeSelected = computed(() => !subtitleInspectorAllSelect
 const subtitleInspectorSelectedRows = computed(() => subtitleInspectorFlatTree.value.filter(row => subtitleInspectorSelectedIds.value.has(row.id)))
 
 const subtitleWorkbenchCtx = computed(() => ({
+  subtitlePairingContext: subtitlePairingContext.value,
 
   subtitleInspectorInfo: subtitleInspectorInfo.value,
 
@@ -8458,11 +8465,12 @@ watch(() => subtitleOptions.value.namingStrategy, () => {
 
 
 
-watch(subtitleTasks, tasks => {
+// 这里只补入缺失目录，进度、日志和文件树变化不需要重新遍历整条任务。
+watch(() => subtitleTasks.value.map(task => [task.id, task.library_id, task.folder_path, task.rjcode, task.actual_rjcode]), () => {
 
-  hydrateSubtitleSelectionFromTasks(tasks, { sync: true })
+  hydrateSubtitleSelectionFromTasks(subtitleTasks.value, { sync: true })
 
-}, { deep: true })
+})
 
 
 
@@ -11961,6 +11969,16 @@ async function submitBaiduUpload () {
         ? baiduUploadSelectedItems.value[0].name
         : `百度网盘上传 ${baiduUploadSelectedItems.value.length} 项`
     })
+    const taskIds = (result?.tasks || [result?.task])
+      .map(item => String(item?.task_id || item?.id || '').trim())
+      .filter(Boolean)
+    taskIds.forEach(rememberUploadTaskId)
+    if (taskIds.length) {
+      uploadWorkbenchVisible.value = true
+      uploadWorkbenchBackgroundActive.value = false
+      persistUploadWorkbenchState()
+      await refreshUploadWorkbench({ silent: true })
+    }
     ElMessage.success(result?.message || '百度网盘上传任务已创建')
     baiduUploadDialogVisible.value = false
     pendingBaiduUploadOverrideRows.value = null
@@ -12282,7 +12300,7 @@ function withBackendUploadSpeeds (tasks) {
 
 function patchUploadTaskFromRealtimeEvent (payload = {}) {
 
-  if (payload?.type !== 'task_center_changed' || String(payload?.domain || '') !== 'upload') return false
+  if (payload?.type !== 'task_center_changed' || !['upload', 'baidu_netdisk'].includes(String(payload?.domain || ''))) return false
 
   const taskId = String(payload.engine_task_id || payload.task_id || '').trim()
 
@@ -12305,6 +12323,7 @@ function patchUploadTaskFromRealtimeEvent (payload = {}) {
     current_step: payload.current_step ?? current.current_step,
     updated_at: payload.updated_at || current.updated_at,
     upload_runtime: runtime,
+    upload_file_changes: payload.upload_file_changes,
   })])[0]
 
   trackedUploadTasks.value = trackedUploadTasks.value.map((task, taskIndex) => taskIndex === index ? next : task)
@@ -12514,13 +12533,20 @@ async function closeUploadWorkbench () {
 
 
 
+async function retryUploadWorkbenchTask (task) {
+  const taskId = String(task?.active_task_id || task?.id || '').trim()
+  if (!taskId || (task.task_type || task.task_metadata?.task_kind) !== 'baidu_netdisk_upload') return
+  await baiduNetdiskApi.retry(taskId)
+  await refreshUploadWorkbench({ silent: true })
+}
+
 async function pauseUploadWorkbenchTask (task) {
 
   const taskId = String(task?.active_task_id || task?.id || '').trim()
 
   if (!taskId) return
 
-  await taskApi.pause(taskId)
+  await ((task.task_type || task.task_metadata?.task_kind) === 'baidu_netdisk_upload' ? baiduNetdiskApi : taskApi).pause(taskId)
 
   await refreshUploadWorkbench({ silent: true })
 
@@ -12534,7 +12560,7 @@ async function resumeUploadWorkbenchTask (task) {
 
   if (!taskId) return
 
-  await taskApi.resume(taskId)
+  await ((task.task_type || task.task_metadata?.task_kind) === 'baidu_netdisk_upload' ? baiduNetdiskApi : taskApi).resume(taskId)
 
   await refreshUploadWorkbench({ silent: true })
 
@@ -12548,7 +12574,7 @@ async function cancelUploadWorkbenchTask (task) {
 
   if (!taskId) return
 
-  await taskApi.cancel(taskId)
+  await ((task.task_type || task.task_metadata?.task_kind) === 'baidu_netdisk_upload' ? baiduNetdiskApi : taskApi).cancel(taskId)
 
   trackedUploadTaskIds.value = trackedUploadTaskIds.value.filter(id => String(id || '').trim() !== taskId)
 
@@ -14806,7 +14832,7 @@ function getSubtitleRouteFocusPayload () {
 
     stage,
 
-    focusKey: shouldOpen ? `${subtitleDialog}:${taskId}:${libraryId}:${folderPath}:${stage}` : ''
+    focusKey: shouldOpen ? JSON.stringify([taskId, libraryId, folderPath, rjcode, stage, sourceLabel, summary, restoredAt]) : ''
 
   }
 
@@ -15798,6 +15824,28 @@ async function consumeSubtitleRouteFocus () {
 
 
   subtitleRouteFocusKey.value = focusKey
+
+  // 社团跳转只定位实时任务；没有产出目录时仍可查看任务进度或实际错误。
+  if (taskId && !sourceLabel && !summary && !restoredAt) {
+    subtitleDialogBackgroundActive.value = false
+    subtitleDialogVisible.value = true
+    setSubtitleWorkbenchRailMode('tasks')
+    setActiveSubtitleWorkbenchStage('overview')
+    setSubtitleTaskFilter('all')
+    setSubtitleTaskManualFilter('all')
+    await nextTick()
+    await refreshRJSubtitleStatus(false, { silent: true })
+    const task = findSubtitleWorkbenchTaskById(taskId)
+    if (task) {
+      await handleSubtitleWorkbenchSelectTask(task, {
+        stage: task.subtitle_dir ? stage || undefined : 'overview'
+      })
+    } else {
+      ElMessage.warning('未找到该字幕任务，请刷新任务列表后重试')
+    }
+    await clearSubtitleRouteFocusQuery()
+    return
+  }
 
   let effectiveFolderPath = looksLikeSubtitleTargetFolderPath(folderPath) ? folderPath : ''
 
@@ -17622,20 +17670,18 @@ function buildSubtitlePairFromAIMatch (match, audioByPath, subtitleByPath, subti
 
 async function buildAISubtitlePairs () {
 
-  if (subtitleAutoPairing.value) return false
-
   const audioList = [...subtitleInspectorAudioFiles.value]
 
   const subtitleList = [...subtitleInspectorSubtitleFiles.value]
 
   if (!audioList.length || !subtitleList.length) return false
 
-  const pairingContext = subtitleInspectorInfo.value.subtitleDir
-  subtitleAutoPairing.value = true
+  const pairing = startSubtitlePairing()
+  if (!pairing) return false
   logPairing(`AI 请求开始：${audioList.length} 条音频 / ${subtitleList.length} 个字幕；译名含义优先，轨号辅助，检查版本差异`)
   subtitleManualPairs.value = []
   const waitTimer = setInterval(() => {
-    if (pairingContext === subtitleInspectorInfo.value.subtitleDir) logPairing('正在等待模型返回配对结果…')
+    if (pairing.isCurrent()) logPairing('正在等待模型返回配对结果…')
   }, 10000)
 
   try {
@@ -17676,86 +17722,85 @@ async function buildAISubtitlePairs () {
 
     })
 
-    if (pairingContext !== subtitleInspectorInfo.value.subtitleDir) return false
-    if (data?.status === 'disabled' || data?.status === 'skipped' || data?.status === 'failed' || data?.success === false) {
-
-      logPairing(`AI 配对失败：${data?.error?.message || data?.error?.title || data?.status || '未知错误'}`, 'error')
-      if (data?.error?.message) ElMessage.warning(`AI 配对不可用：${data.error.message}`)
-
-      return false
-
-    }
-
-    aiDiagnostics.value = data?.metadata?.ai_diagnostics || null
-    const audioByPath = new Map(audioList.map(item => [String(item.path || ''), item]))
-
-    const subtitleByPath = new Map(subtitleList.map(item => [String(item.path || ''), item]))
-
-    const subtitleByName = new Map()
-
-    subtitleList.forEach(item => {
-
-      const name = String(item.name || '')
-
-      if (name && !subtitleByName.has(name)) subtitleByName.set(name, item)
-
-    })
-
-    const pairs = []
-
-    const usedAudio = new Set()
-
-    const usedSubtitle = new Set()
-
-    for (const match of data?.match_result?.matches || []) {
-
-      const pair = buildSubtitlePairFromAIMatch(match, audioByPath, subtitleByPath, subtitleByName)
-
-      if (!pair || usedAudio.has(pair.audio_path) || usedSubtitle.has(pair.subtitle_path)) continue
-
-      usedAudio.add(pair.audio_path)
-
-      usedSubtitle.add(pair.subtitle_path)
-
-      pairs.push(pair)
-
-    }
-
-    for (const pair of pairs) logPairing(`${pair.audio_name} → ${pair.subtitle_name}；${pair.matchReason}`)
-    const result = data?.match_result || {}
-    logPairing(`AI 返回：${pairs.length} 组；未配音频 ${(result.unmatched_audio || []).length} 条，未配字幕 ${(result.unmatched_subtitles || []).length} 个`, pairs.length ? 'success' : 'warning')
-    for (const name of result.unmatched_audio || []) logPairing(`未配音频：${name}`, 'warning')
-    for (const name of result.unmatched_subtitles || []) logPairing(`未配字幕：${name}`, 'warning')
-    for (const reason of result.ai_validation_errors || []) logPairing(`配对校验：${reason}`, 'warning')
-    if (!pairs.length) {
-      ElMessage.warning('AI 没有生成可用配对草稿')
-      return false
-    }
-
-    subtitleManualPairs.value = pairs
-
-    subtitleLastPairBuildMode.value = 'ai'
-
-    subtitleSelectedManualPairId.value = pairs[0]?.id || ''
-
-    ElMessage.success(`AI 已生成 ${pairs.length} 组配对草稿`)
-
-    return true
-
+    return pairing.publish(() => deliverAISubtitlePairs(data, audioList, subtitleList))
   } catch (error) {
-    if (pairingContext === subtitleInspectorInfo.value.subtitleDir) logPairing(`AI 请求失败：${error.response?.data?.detail || error.message}`, 'error')
+    return pairing.publish(() => {
+      const detail = error.response?.data?.detail || error.message
+      logPairing(`AI 请求失败：${detail}`, 'error')
+      ElMessage.warning(`AI 配对不可用: ${detail}`)
+      return false
+    })
+  } finally {
+    clearInterval(waitTimer)
+    pairing.finish()
+  }
+}
 
-    ElMessage.warning('AI 配对不可用: ' + (error.response?.data?.detail || error.message))
+function deliverAISubtitlePairs(data, audioList, subtitleList) {
+  if (data?.status === 'disabled' || data?.status === 'skipped' || data?.status === 'failed' || data?.success === false) {
+
+    logPairing(`AI 配对失败：${data?.error?.message || data?.error?.title || data?.status || '未知错误'}`, 'error')
+    if (data?.error?.message) ElMessage.warning(`AI 配对不可用：${data.error.message}`)
 
     return false
 
-  } finally {
+  }
 
-    clearInterval(waitTimer)
-    subtitleAutoPairing.value = false
+  aiDiagnostics.value = data?.metadata?.ai_diagnostics || null
+  const audioByPath = new Map(audioList.map(item => [String(item.path || ''), item]))
+
+  const subtitleByPath = new Map(subtitleList.map(item => [String(item.path || ''), item]))
+
+  const subtitleByName = new Map()
+
+  subtitleList.forEach(item => {
+
+    const name = String(item.name || '')
+
+    if (name && !subtitleByName.has(name)) subtitleByName.set(name, item)
+
+  })
+
+  const pairs = []
+
+  const usedAudio = new Set()
+
+  const usedSubtitle = new Set()
+
+  for (const match of data?.match_result?.matches || []) {
+
+    const pair = buildSubtitlePairFromAIMatch(match, audioByPath, subtitleByPath, subtitleByName)
+
+    if (!pair || usedAudio.has(pair.audio_path) || usedSubtitle.has(pair.subtitle_path)) continue
+
+    usedAudio.add(pair.audio_path)
+
+    usedSubtitle.add(pair.subtitle_path)
+
+    pairs.push(pair)
 
   }
 
+  for (const pair of pairs) logPairing(`${pair.audio_name} → ${pair.subtitle_name}；${pair.matchReason}`)
+  const result = data?.match_result || {}
+  logPairing(`AI 返回：${pairs.length} 组；未配音频 ${(result.unmatched_audio || []).length} 条，未配字幕 ${(result.unmatched_subtitles || []).length} 个`, pairs.length ? 'success' : 'warning')
+  for (const name of result.unmatched_audio || []) logPairing(`未配音频：${name}`, 'warning')
+  for (const name of result.unmatched_subtitles || []) logPairing(`未配字幕：${name}`, 'warning')
+  for (const reason of result.ai_validation_errors || []) logPairing(`配对校验：${reason}`, 'warning')
+  if (!pairs.length) {
+    ElMessage.warning('AI 没有生成可用配对草稿')
+    return false
+  }
+
+  subtitleManualPairs.value = pairs
+
+  subtitleLastPairBuildMode.value = 'ai'
+
+  subtitleSelectedManualPairId.value = pairs[0]?.id || ''
+
+  ElMessage.success(`AI 已生成 ${pairs.length} 组配对草稿`)
+
+  return true
 }
 
 
@@ -20746,7 +20791,7 @@ async function inspectSubtitleSelectionFolder (item, options = {}) {
     if (loadSeq !== subtitleInspectorLoadSeq.value) return
 
     subtitleInspectorLoading.value = false
-    await buildAutoSubtitlePairs({ silent: true })
+    void buildAutoSubtitlePairs({ silent: true })
 
   } catch (error) {
 
@@ -20946,7 +20991,7 @@ async function inspectSubtitleTask (task, options = {}) {
     if (loadSeq !== subtitleInspectorLoadSeq.value) return
 
     subtitleInspectorLoading.value = false
-    await buildAutoSubtitlePairs({ silent: true })
+    void buildAutoSubtitlePairs({ silent: true })
 
   } catch (error) {
 
@@ -25325,7 +25370,9 @@ function statsStatusTextDisplay (stats) {
 
 usePersistentTaskWorkbench(route, 'upload', trackedUploadTaskIds, uploadWorkbenchVisible, uploadWorkbenchBackgroundActive, refreshUploadWorkbench, { tasks: trackedUploadTasks, id: 'library-upload', title: '库存上传任务', consumeEvents: false })
 const persistentSubtitleIds = ref(subtitleTasks.value.map(task => String(task.id)))
-watch(subtitleTasks, tasks => { persistentSubtitleIds.value = tasks.map(task => String(task.id)) }, { deep: true })
+watch(() => subtitleTasks.value.map(task => String(task.id)), ids => {
+  if (ids.length !== persistentSubtitleIds.value.length || ids.some((id, index) => id !== persistentSubtitleIds.value[index])) persistentSubtitleIds.value = ids
+})
 usePersistentTaskWorkbench(route, 'subtitle', persistentSubtitleIds, subtitleDialogVisible, subtitleDialogBackgroundActive, () => refreshRJSubtitleStatus(false, { silent: true }), { tasks: subtitleTasks, cardProps: subtitleBackgroundCardProps })
 </script>
 

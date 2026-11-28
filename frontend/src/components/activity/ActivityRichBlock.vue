@@ -140,7 +140,10 @@
         </div>
       </div>
       <details class="pair-ai-section" :open="Boolean(pairResult.ai.reasoning)">
-        <summary>AI 思考过程（接口返回）</summary>
+        <summary>
+          <ChevronRight class="pair-ai-chevron" :size="12" :stroke-width="2" aria-hidden="true" />
+          <span>AI 思考过程（接口返回）</span>
+        </summary>
         <pre class="pair-ai-text">{{ pairResult.ai.reasoning || '本次接口未返回思考内容；下方展示模型返回的逐组配对依据。' }}</pre>
       </details>
       <div v-for="(item, idx) in pairResult.ai.items" :key="`ai-reason-${idx}`" class="pair-change-row text-[11.5px] my-1">
@@ -148,7 +151,10 @@
       </div>
       <div v-for="(error, idx) in pairResult.ai.errors" :key="`ai-error-${idx}`" class="text-[12px] text-amber-600 break-words">校验：{{ error }}</div>
       <details class="pair-ai-section">
-        <summary>AI 原始输出</summary>
+        <summary>
+          <ChevronRight class="pair-ai-chevron" :size="12" :stroke-width="2" aria-hidden="true" />
+          <span>AI 原始输出</span>
+        </summary>
         <pre class="pair-ai-text">{{ pairResult.ai.rawOutput || '本次未记录原始输出' }}</pre>
       </details>
     </div>
@@ -1527,15 +1533,35 @@ function formatBytes(size) {
 }
 
 .pair-ai-section summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   cursor: pointer;
-  padding: 6px 0;
-  transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+  padding: 6px;
+  border-radius: 5px;
+  list-style: none;
+  /* 标题保持静止，避免整行缩放造成文字抖动。 */
+  transition: background-color 0.16s ease;
 }
 
-.pair-ai-section summary:hover { transform: translateY(-2px) scale(1.02); }
-.pair-ai-section summary:active { transform: scale(0.96); }
+.pair-ai-section summary::-webkit-details-marker { display: none; }
+.pair-ai-section summary:hover { background-color: rgba(148, 163, 184, 0.08); }
+.pair-ai-section summary:active { background-color: rgba(148, 163, 184, 0.12); }
 .pair-ai-section summary:focus,
 .pair-ai-section summary:focus-visible { outline: none; box-shadow: none; }
+
+.pair-ai-chevron {
+  flex-shrink: 0;
+  opacity: 0.65;
+  transition: transform 0.16s ease;
+}
+
+.pair-ai-section[open] > summary .pair-ai-chevron { transform: rotate(90deg); }
+
+@media (prefers-reduced-motion: reduce) {
+  .pair-ai-section summary,
+  .pair-ai-chevron { transition: none; }
+}
 
 .pair-ai-text {
   white-space: pre-wrap;

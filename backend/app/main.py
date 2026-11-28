@@ -108,6 +108,9 @@ def main():
         host="0.0.0.0",
         port=port,
         log_level="info",
+        # 请求日志由应用中间件记录，避免 Uvicorn 重新安装同步输出 handler。
+        access_log=False,
+        log_config=None,
         reload=reload_mode,
         limit_concurrency=limit_concurrency,
         timeout_keep_alive=15,

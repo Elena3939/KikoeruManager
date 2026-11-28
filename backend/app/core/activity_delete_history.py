@@ -5,7 +5,7 @@ import stat
 from .activity_log_lite import format_bytes_short
 
 
-def local_delete_snapshot(path):
+def local_delete_snapshot(path, *, files_only=False):
     """只读取目录项和 stat，不读取文件内容，也不跟随符号链接。"""
     items = []
     pending = [path]
@@ -13,6 +13,8 @@ def local_delete_snapshot(path):
         current = pending.pop()
         info = os.lstat(current)
         is_dir = stat.S_ISDIR(info.st_mode)
+        if files_only and is_dir:
+            raise IsADirectoryError("预审文件已变为目录，请重新扫描")
         items.append({"path": current, "type": "dir" if is_dir else "file",
                       "size": 0 if is_dir else info.st_size})
         if is_dir:
@@ -21,12 +23,14 @@ def local_delete_snapshot(path):
     return items
 
 
-async def remote_delete_snapshot(client, path):
+async def remote_delete_snapshot(client, path, *, files_only=False):
     """FileStation 分页读取元数据，串行遍历，避免对 NAS 并发递归轰炸。"""
     info = await client.stat(path)
     files = info.get("files") or []
     if not files:
         raise FileNotFoundError(path)
+    if files_only and files[0].get("isdir"):
+        raise IsADirectoryError("预审文件已变为目录，请重新扫描")
     pending = [(path, files[0])]
     items = []
     while pending:

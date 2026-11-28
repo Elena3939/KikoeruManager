@@ -3,7 +3,8 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 root = Path(SPECPATH).parents[1]
 datas = [(str(root / 'frontend/dist'), 'frontend/dist'),
-         (str(root / 'frontend/src/assets/icon/webIcon.png'), 'backend')]
+         (str(root / 'frontend/src/assets/icon/webIcon.png'), 'backend'),
+         (str(root / 'backend/folder_picker.ico'), 'backend')]
 binaries = []
 hiddenimports = collect_submodules('backend.app')
 for package in ('psycopg', 'psycopg_binary', 'redis', 'uvicorn', 'opencc', 'litellm', 'tiktoken'):

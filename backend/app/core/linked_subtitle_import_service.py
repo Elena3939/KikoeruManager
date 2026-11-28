@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -493,11 +494,13 @@ class LinkedSubtitleImportService:
                     max_workers=copy_workers,
                     thread_name_prefix="subtitle-archive-stage",
                 ) as executor:
-                    return list(executor.map(copy_one, copy_plans))
+                    context = copy_context()
+                    return list(executor.map(lambda plan: context.copy().run(copy_one, plan), copy_plans))
 
             # ThreadPoolExecutor 本身虽然并发，但不能在 async 协程里直接 with；
             # 否则 executor.map 会阻塞事件循环，拖慢同一时间的删除和任务状态请求。
-            staged_subtitles = await asyncio.to_thread(copy_all)
+            # 取消预检时先等复制线程退出，避免清理与字幕发布同时操作目录。
+            staged_subtitles = await run_file_operation_async(copy_all)
 
             logger.info(
                 "[字幕补配预检] 临时解包扫描到字幕并已复制到工作区: source=%s extracted_dir=%s stage_dir=%s subtitle_count=%s",
@@ -4164,18 +4167,7 @@ class LinkedSubtitleImportService:
         finally:
             db.close()
 
-    async def list_pending_imports(
-        self,
-        *,
-        refresh_candidates: bool = True,
-        force_refresh_candidates: bool = False,
-        refresh_min_interval_seconds: int = PENDING_REFRESH_MIN_INTERVAL_SECONDS,
-    ) -> List[Dict[str, Any]]:
-        # ★ 性能重构：原来一个 db session 跨整个循环 + 多次 await（_repair_cached_preview_rj_fields
-        # 和 _refresh_pending_preview_candidates 都是 HTTP IO），同时被字幕补配工作台
-        # 高频调用（前端轮询），导致占用 connection pool。改为：
-        # Phase A 短读 expunge → Phase B 无 session 跑 IO 算决策 → Phase C 短写落库。
-        # Phase A: 短读
+    def _load_pending_import_rows(self) -> List[ConflictWork]:
         db = next(get_db())
         try:
             rows = db.query(ConflictWork).filter(
@@ -4184,11 +4176,22 @@ class LinkedSubtitleImportService:
             ).order_by(ConflictWork.created_at.desc()).all()
             for row in rows:
                 db.expunge(row)
+            return rows
         finally:
             db.close()
 
-        # Phase B: 无 session 跑 IO，算每行的决策
-        current_index_view_token = self._current_candidate_index_view_token()
+    async def list_pending_imports(
+        self,
+        *,
+        refresh_candidates: bool = True,
+        force_refresh_candidates: bool = False,
+        refresh_min_interval_seconds: int = PENDING_REFRESH_MIN_INTERVAL_SECONDS,
+    ) -> List[Dict[str, Any]]:
+        # 短读和短写在线程池执行；异步探测阶段不持有数据库连接。
+        rows = await asyncio.to_thread(self._load_pending_import_rows)
+        if not rows:
+            return []
+        current_index_view_token = await asyncio.to_thread(self._current_candidate_index_view_token)
         items: List[Dict[str, Any]] = []
         decisions: List[Dict[str, Any]] = []
         for row in rows:
@@ -4321,51 +4324,53 @@ class LinkedSubtitleImportService:
                     "can_execute": False,
                 })
 
-        # Phase C: 短写 —— 应用决策
         if decisions:
-            write_db = next(get_db())
-            try:
-                for decision in decisions:
-                    record_id = decision["record_id"]
-                    fresh = write_db.query(ConflictWork).filter(
-                        ConflictWork.id == record_id,
-                    ).with_for_update().first()
-                    if not fresh:
-                        continue  # 期间已被并发清理
-                    action = decision["action"]
-                    if fresh.conflict_type != self.PENDING_CONFLICT_TYPE:
-                        continue
-                    if action == "convert_extract_failure":
-                        if str(fresh.status or "").upper() == "PENDING":
-                            self._convert_pending_extract_problem(fresh, decision["preview"])
-                    elif action == "refresh_preview":
-                        fresh.analysis_info = decision["next_analysis_info"]
-                        fresh.linked_works_info = decision["linked_works_info"]
-                    elif action == "recover_execution":
-                        if str(fresh.status or "").upper() == self.PENDING_EXECUTING_STATUS:
-                            fresh.status = "PENDING"
-                            fresh.analysis_info = decision["next_analysis_info"]
-                    elif action == "convert_existing_subtitle":
-                        upserted = self._upsert_existing_subtitle_conflict(
-                            write_db,
-                            source_path=decision["source_path"],
-                            preview=decision["preview"],
-                            task_id=decision["task_id"],
-                            queue_origin=decision["queue_origin"],
-                        )
-                        if upserted is None:
-                            write_db.delete(fresh)
-                            continue
-                        # upsert 内部按 path+PENDING 查询，正常情况下命中 fresh 本体
-                        if upserted is not fresh and getattr(upserted, "id", None) != getattr(fresh, "id", None):
-                            write_db.delete(fresh)
-                    elif action == "delete":
-                        write_db.delete(fresh)
-                write_db.commit()
-            finally:
-                write_db.close()
+            await asyncio.to_thread(self._apply_pending_import_decisions, decisions)
 
         return items
+
+    def _apply_pending_import_decisions(self, decisions: List[Dict[str, Any]]) -> None:
+        write_db = next(get_db())
+        try:
+            for decision in decisions:
+                record_id = decision["record_id"]
+                fresh = write_db.query(ConflictWork).filter(
+                    ConflictWork.id == record_id,
+                ).with_for_update().first()
+                if not fresh:
+                    continue  # 期间已被并发清理
+                action = decision["action"]
+                if fresh.conflict_type != self.PENDING_CONFLICT_TYPE:
+                    continue
+                if action == "convert_extract_failure":
+                    if str(fresh.status or "").upper() == "PENDING":
+                        self._convert_pending_extract_problem(fresh, decision["preview"])
+                elif action == "refresh_preview":
+                    fresh.analysis_info = decision["next_analysis_info"]
+                    fresh.linked_works_info = decision["linked_works_info"]
+                elif action == "recover_execution":
+                    if str(fresh.status or "").upper() == self.PENDING_EXECUTING_STATUS:
+                        fresh.status = "PENDING"
+                        fresh.analysis_info = decision["next_analysis_info"]
+                elif action == "convert_existing_subtitle":
+                    upserted = self._upsert_existing_subtitle_conflict(
+                        write_db,
+                        source_path=decision["source_path"],
+                        preview=decision["preview"],
+                        task_id=decision["task_id"],
+                        queue_origin=decision["queue_origin"],
+                    )
+                    if upserted is None:
+                        write_db.delete(fresh)
+                        continue
+                    # upsert 内部按 path+PENDING 查询，正常情况下命中 fresh 本体
+                    if upserted is not fresh and getattr(upserted, "id", None) != getattr(fresh, "id", None):
+                        write_db.delete(fresh)
+                elif action == "delete":
+                    write_db.delete(fresh)
+            write_db.commit()
+        finally:
+            write_db.close()
 
     async def clear_pending_imports(
         self,

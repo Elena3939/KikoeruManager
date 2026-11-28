@@ -8,7 +8,7 @@
     modal-class="custom-preview-overlay"
   >
     <div
-      class="window panel-enter glass-shell relative flex w-full max-w-[1536px] aspect-[16/10] flex-col overflow-hidden rounded-3xl"
+      class="window glass-shell relative flex w-full max-w-[1536px] aspect-[16/10] flex-col overflow-hidden rounded-3xl"
     >
       <div class="window-header flex items-center justify-between px-6 py-4">
         <div class="fm-header-main min-w-0">
@@ -56,8 +56,7 @@
         </div>
 
         <div class="filter-delete-summary flex flex-wrap gap-2 mb-3">
-          <span class="fd-chip">{{ text.statusLabel }} {{ filterDeletePreviewInfo.status || 'idle' }}</span>
-          <span class="fd-chip">{{ text.hitLabel }} {{ filterDeletePreviewInfo.selectedCount }} {{ text.itemSuffix }}</span>
+          <span v-if="filterDeletePreviewInfo.status !== 'completed'" class="fd-chip">{{ filterDeleteStatusLabel }}</span>
           <span class="fd-chip">{{ filterDeleteScanText }}</span>
           <span v-if="filterDeletePreviewInfo.pendingDirectories" class="fd-chip">{{ text.pendingDirectoryLabel }} {{ filterDeletePreviewInfo.pendingDirectories }}</span>
           <span v-if="filterDeleteBasicTreeOnly" class="fd-chip">{{ text.basicTreeOnly }}</span>
@@ -68,7 +67,7 @@
           </template>
         </div>
 
-        <div v-if="filterDeletePreviewInfo.progressMessage || filterDeletePreviewInfo.currentPath" class="fd-progress text-[12px] text-slate-500 mb-2">
+        <div v-if="filterDeleteBusy || filterDeletePreviewInfo.deleteTotal" class="fd-progress truncate text-[12px] text-slate-500 mb-2">
           {{ filterDeletePreviewInfo.progressMessage || text.loadingPreview }}
           <span v-if="filterDeletePreviewInfo.discoveredEntries"> | {{ filterDeleteScanText }}</span>
           <span v-if="filterDeletePreviewInfo.currentPath"> | {{ displayFilterDeletePath(filterDeletePreviewInfo.currentPath) }}</span>
@@ -144,11 +143,6 @@
           </div>
         </div>
 
-        <div v-if="filterDeleteDeletePlan.items.length" class="selection-card selection-inline mt-3 flex items-center gap-5 text-sm text-slate-600">
-          <span>{{ text.selectedLabel }} <span class="text-slate-900 font-semibold">{{ filterDeleteDeletePlan.items.length }}</span> {{ text.pendingDeleteSuffix }}</span>
-          <span class="text-xs text-slate-400">{{ text.selectionTip }}</span>
-        </div>
-
         <section class="glass-panel glass-card tree-panel mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl">
           <div class="tree-head fd-tree-grid items-center gap-3 border-b border-slate-200/70 px-4 py-2.5 text-xs font-semibold uppercase tracking-[0.12em] text-slate-400" :style="{ paddingRight: `calc(16px + ${filterDeleteScrollbarWidth}px)` }">
             <div class="flex items-center gap-2">
@@ -181,8 +175,8 @@
 
           <div
             ref="filterDeleteScrollRef"
-            class="tree-scroll flex-1 overflow-auto px-4 py-2 no-scrollbar"
-            @scroll="onFilterDeleteScroll"
+            class="tree-scroll flex-1 overflow-auto no-scrollbar"
+            @scroll.passive="onFilterDeleteScroll"
           >
             <div v-if="!filterDeleteLoading && filterDeleteFlatTree.length === 0" class="preview-empty">
               {{ filterDeleteSearch ? text.noMatchedItems : text.noFilterHits }}
@@ -190,7 +184,7 @@
             <template v-else>
               <div v-if="filterDeleteVirtualTopPadding" class="fm-virtual-spacer" :style="{ height: `${filterDeleteVirtualTopPadding}px` }"></div>
 
-              <div class="tree-list space-y-0.5">
+              <div class="tree-list">
               <div
                 v-for="row in filterDeleteVisibleRows"
                 :key="row.id"
@@ -209,10 +203,11 @@
                       v-if="row.type === 'dir'"
                       type="button"
                       class="tree-expander rounded p-0.5 transition-colors cursor-pointer"
+                      :aria-expanded="filterDeleteExpandedIds.has(row.id)"
+                      :aria-label="row.name"
                       @click.stop="toggleFilterDeleteExpand(row)"
                     >
-                      <ChevronDown v-if="filterDeleteExpandedIds.has(row.id)" :size="17" class="text-slate-400" />
-                      <ChevronRight v-else :size="17" class="text-slate-400" />
+                      <ChevronRight :size="17" class="tree-chevron text-slate-400" />
                     </button>
                     <span v-else class="expander-spacer" />
 
@@ -232,8 +227,7 @@
                     <component :is="resolveFilterDeleteTreeIcon(row)" :size="17" class="tree-icon" :style="resolveFilterDeleteTreeIconStyle(row)" />
 
                     <div class="min-w-0 flex-1">
-                      <div class="tree-name truncate text-[13px] font-medium text-slate-800">{{ row.name }}</div>
-                      <div class="tree-sub truncate text-[11px] text-slate-400" :title="getFilterDeleteRowSubText(row)">{{ getFilterDeleteRowSubText(row) }}</div>
+                      <div class="tree-name truncate text-[13px] font-medium text-slate-800" :title="getFilterDeleteRowSubText(row)">{{ row.name }}</div>
                     </div>
                   </div>
 
@@ -289,7 +283,6 @@ import { ElMessage } from 'element-plus'
 import { showSystemConfirm } from '../../composables/useSystemPrompt'
 import { 
   Check, 
-  ChevronDown, 
   ChevronRight, 
   Folder, 
   FolderOpen, 
@@ -328,7 +321,7 @@ const text = {
   loadingPreview: '\u6b63\u5728\u5904\u7406\u5220\u9664\u9884\u5ba1\u2026',
   deleteProgress: '\u5220\u9664\u8fdb\u5ea6',
   failedLabel: '\u5931\u8d25',
-  tipReview: '\u5148\u5ba1\u9605\u547d\u4e2d\u8fc7\u6ee4\u89c4\u5219\u7684\u6587\u4ef6\u548c\u76ee\u5f55\uff0c\u53d6\u6d88\u52fe\u9009\u53ef\u4fdd\u7559\u8bef\u5224\u9879\u3002\u52fe\u9009\u76ee\u5f55\u53ea\u4f1a\u6279\u91cf\u9009\u4e2d\u5df2\u5c55\u793a\u7684\u5b50\u6587\u4ef6\uff1b\u786e\u8ba4\u5220\u9664\u65f6\u4e0d\u4f1a\u5220\u9664\u672a\u5c55\u793a\u5185\u5bb9\u6216\u76ee\u5f55\u672c\u8eab\u3002',
+  tipReview: '只删除勾选的文件，并清理因此变空的下级目录。',
   tipTruncated: '\u8fdc\u7a0b\u76ee\u5f55\u8fc7\u5927\uff0c\u5f53\u524d\u4ec5\u5c55\u793a\u90e8\u5206\u9884\u5ba1\u7ed3\u679c\u3002',
   backgroundHint: '\u53ef\u4ee5\u5148\u5173\u95ed\u8fd9\u4e2a\u7a97\u53e3\uff0c\u9884\u5ba1\u6216\u5220\u9664\u4f1a\u5728\u5f53\u524d\u9875\u9762\u540e\u53f0\u7ee7\u7eed\u6267\u884c\u3002',
   confirmDelete: '\u786e\u8ba4\u5220\u9664\u9009\u4e2d',
@@ -535,21 +528,18 @@ const filterDeleteTypeRowIds = computed(() => {
 })
 const filterDeleteFilteredRoot = computed(() => {
   const keyword = filterDeleteSearch.value.trim().toLowerCase()
-  return filterExplicitTree(filterDeleteTreeRoot.value, { keyword })
+  return keyword ? filterExplicitTree(filterDeleteTreeRoot.value, { keyword }) : filterDeleteTreeRoot.value
 })
 const filterDeleteSortedRoot = computed(() => sortFilterDeleteTree(filterDeleteFilteredRoot.value, filterDeleteSortBy.value, filterDeleteSortOrder.value))
-const filterDeleteFlatTree = computed(() => {
-  const rows = flattenTree(filterDeleteSortedRoot.value, 0, filterDeleteExpandedIds.value)
-  if (rows.length || filterDeleteSearch.value.trim() || !filterDeleteItems.value.length) return rows
-  return filterDeleteItems.value.map(item => ({ ...item, depth: 0, children: [] }))
-})
+const filterDeleteFlatTree = computed(() => flattenTree(filterDeleteSortedRoot.value, 0, filterDeleteExpandedIds.value))
 const filterDeleteUseVirtual = computed(() => filterDeleteFlatTree.value.length > FILTER_DELETE_VIRTUAL_THRESHOLD)
 const filterDeleteVirtualRange = computed(() => {
   const total = filterDeleteFlatTree.value.length
   if (!filterDeleteUseVirtual.value) return { start: 0, end: total }
   if (!total) return { start: 0, end: 0 }
   const viewport = Math.max(filterDeleteViewportHeight.value || 420, FILTER_DELETE_ROW_HEIGHT)
-  const start = Math.max(0, Math.floor(filterDeleteScrollTop.value / FILTER_DELETE_ROW_HEIGHT) - FILTER_DELETE_OVERSCAN)
+  const offset = Math.min(filterDeleteScrollTop.value, Math.max(0, total * FILTER_DELETE_ROW_HEIGHT - viewport))
+  const start = Math.max(0, Math.floor(offset / FILTER_DELETE_ROW_HEIGHT) - FILTER_DELETE_OVERSCAN)
   const visibleCount = Math.ceil(viewport / FILTER_DELETE_ROW_HEIGHT) + FILTER_DELETE_OVERSCAN * 2
   return { start, end: Math.min(total, start + visibleCount) }
 })
@@ -599,8 +589,11 @@ const filterDeleteSessionKey = computed(() => JSON.stringify({
 }))
 const showFilterDeleteProgressBar = computed(() => {
   if (filterDeleteDeleting.value) return Number(filterDeletePreviewInfo.value.deleteTotal || 0) > 0
-  return ['pending', 'running', 'completed', 'canceled', 'error'].includes(filterDeletePreviewInfo.value.status || 'idle')
+  return ['pending', 'running'].includes(filterDeletePreviewInfo.value.status)
 })
+const filterDeleteStatusLabel = computed(() => ({
+  pending: '等待扫描', running: '扫描中', canceled: '已取消', error: '扫描失败'
+})[filterDeletePreviewInfo.value.status] || '等待扫描')
 const filterDeleteProgressPercent = computed(() => {
   if (filterDeleteDeleting.value) {
     const total = Math.max(0, Number(filterDeletePreviewInfo.value.deleteTotal || 0))
@@ -1381,12 +1374,8 @@ function normalizeFilterDeletePreviewItems (items) {
       const deletePath = String(item.delete_path || path || '').trim()
       const baseIdSource = normalizeFilterDeleteComparePath(deletePath || path || relativePath) || `${type}:${index}`
       const baseId = `${libraryId}:${type}:${baseIdSource}`
-      let id = baseId
-      let duplicateIndex = 2
-      while (usedIds.has(id)) {
-        id = `${baseId}#${duplicateIndex}`
-        duplicateIndex += 1
-      }
+      const id = baseId
+      if (usedIds.has(id)) return null
       usedIds.add(id)
       return {
         ...item,
@@ -1464,43 +1453,6 @@ function filterDeleteItemKey (item = {}) {
   })
 }
 
-function isFilterDeletePathRemoved (candidate, removedTargets) {
-  const candidateLibraryId = String(candidate?.library_id || props.libraryId || '').trim()
-  const normalizedCandidate = normalizeFilterDeleteComparePath(candidate?.path || candidate?.delete_path || candidate || '')
-  return (removedTargets || []).some(target => {
-    const baseLibraryId = String(target?.library_id || props.libraryId || '').trim()
-    if (candidateLibraryId && baseLibraryId && candidateLibraryId !== baseLibraryId) return false
-    const basePath = normalizeFilterDeleteComparePath(target?.path || target?.delete_path || target || '')
-    return (
-    normalizedCandidate === basePath
-    || normalizedCandidate.startsWith(`${basePath}/`)
-    )
-  })
-}
-
-function pruneFilterDeleteEmptyPreviewDirectories (items = []) {
-  const remainingDeleteTargets = (items || [])
-    .filter(item => canFilterDeleteDeleteRow(item))
-    .map(item => ({
-      library_id: item.library_id || props.libraryId,
-      path: resolveFilterDeleteDeleteTarget(item),
-    }))
-  return (items || []).filter(item => {
-    if (item?.type !== 'dir') return true
-    const dirTarget = {
-      library_id: item.library_id || props.libraryId,
-      path: item.path || item.delete_path || '',
-    }
-    const dirPath = normalizeFilterDeleteComparePath(dirTarget.path)
-    if (!dirPath) return false
-    return remainingDeleteTargets.some(target => {
-      if (String(target.library_id || '').trim() !== String(dirTarget.library_id || '').trim()) return false
-      const path = normalizeFilterDeleteComparePath(target.path)
-      return path !== dirPath && path.startsWith(`${dirPath}/`)
-    })
-  })
-}
-
 function applyFilterDeletePostDelete (deletedPaths, options = {}) {
   const {
     deletedBytes = 0,
@@ -1515,19 +1467,14 @@ function applyFilterDeletePostDelete (deletedPaths, options = {}) {
     .filter(item => item && (item.path || item.delete_path))
   if (!deletedTargets.length) return
 
-  const nextItems = pruneFilterDeleteEmptyPreviewDirectories(
-    filterDeleteItems.value.filter(item => !isFilterDeletePathRemoved({
-      library_id: item.library_id || props.libraryId,
-      path: resolveFilterDeleteDeleteTarget(item),
-    }, deletedTargets))
-  )
-  const nextItemIds = new Set(nextItems.map(item => item.id))
+  const deletedKeys = new Set(deletedTargets.map(filterDeleteTargetKey))
+  const nextItems = filterDeleteItems.value.filter(item => !deletedKeys.has(filterDeleteItemKey(item)))
   filterDeleteItems.value = nextItems
   filterDeleteSelectedIds.value = new Set()
   filterDeleteLastSelectedId.value = ''
-  filterDeleteExpandedIds.value = new Set([...filterDeleteExpandedIds.value].filter(id => nextItemIds.has(id)))
+  filterDeleteExpandedIds.value = new Set([...filterDeleteExpandedIds.value].filter(id => filterDeleteNodeById.value.has(id)))
 
-  const remainingSelectableItems = nextItems.filter(item => item?.selectable)
+  const remainingSelectableItems = nextItems.filter(canFilterDeleteDeleteRow)
   const remainingSelectedSize = remainingSelectableItems.reduce((sum, item) => sum + Number(item?.size || 0), 0)
   filterDeletePreviewInfo.value = {
     ...filterDeletePreviewInfo.value,
@@ -1588,34 +1535,18 @@ async function confirmFilterDeleteSelection () {
     const deleteTargets = activeDeletePlan.items.map(item => ({
       library_id: item.libraryId || props.libraryId,
       path: item.deleteTarget,
+      cleanup_root: item.row.target_root_path || filterDeletePreviewInfo.value.folderPath,
     }))
     const executionKey = `${filterDeleteSessionKey.value}::${deleteStartedAt}::${deleteTargets.length}`
     const sizeByKey = new Map(activeDeletePlan.items.map(item => [filterDeleteTargetKey({ library_id: item.libraryId, path: item.deleteTarget }), Number(item.size || 0)]))
     const planItemByKey = new Map(activeDeletePlan.items.map(item => [filterDeleteTargetKey({ library_id: item.libraryId, path: item.deleteTarget }), item]))
-    const normalizedItemMeta = filterDeleteItems.value.map(item => ({
-      library_id: item.library_id || props.libraryId,
-      path: normalizeFilterDeleteComparePath(item.path || item.delete_path),
-      type: item.type
-    }))
     const attemptedItems = buildFilterDeleteLogItemsByTargets(filterDeleteItems.value, deleteTargets)
     const selectedRootItems = activeDeletePlan.items.map(buildFilterDeletePlanLogItem).filter(Boolean)
-    const folderCountByKey = new Map(activeDeletePlan.items.map(item => {
-      const rawPath = item.deleteTarget
-      const normalizedPath = normalizeFilterDeleteComparePath(rawPath)
-      const itemLibraryId = String(item.libraryId || props.libraryId || '').trim()
-      const key = filterDeleteTargetKey({ library_id: itemLibraryId, path: rawPath })
-      if (item.row?.type !== 'dir') return [key, 0]
-      const folderCount = normalizedItemMeta.filter(candidate => (
-        String(candidate.library_id || '').trim() === itemLibraryId
-        && candidate.type === 'dir'
-        && (candidate.path === normalizedPath || candidate.path.startsWith(`${normalizedPath}/`))
-      )).length
-      return [key, folderCount]
-    }))
     let successCount = 0
     let failedCount = 0
     let deletedBytes = 0
-    let deletedFolderCount = 0
+    let cleanedDirs = []
+    let cleanupFailures = []
     const batchId = `filter-delete-${filterDeleteSessionKey.value || Date.now()}`
     const succeededPaths = []
     const failedItems = []
@@ -1630,6 +1561,7 @@ async function confirmFilterDeleteSelection () {
       }
       try {
         const result = await libraryApi.browserBatchDeleteTargets(deleteTargets, true, {
+          filterDelete: true,
           skipActivityLog: true,
           skipIndexMutation: true,
           batchId,
@@ -1657,10 +1589,11 @@ async function confirmFilterDeleteSelection () {
           successCount += 1
           succeededPaths.push(target)
           deletedBytes += Number(sizeByKey.get(key) || 0)
-          deletedFolderCount += Number(folderCountByKey.get(key) || 0)
         })
+        cleanedDirs = result?.cleaned_dirs || []
+        cleanupFailures = result?.cleanup_failures || []
         libraryIndexStateStore.registerMutationResponse(result, {
-          deletedPaths: succeededPaths.map(target => ({
+          deletedPaths: [...succeededPaths, ...cleanedDirs].map(target => ({
             libraryId: target.library_id,
             path: target.path,
             scope: 'subtree',
@@ -1698,9 +1631,9 @@ async function confirmFilterDeleteSelection () {
         : `\u5220\u9664\u5b8c\u6210\uff0c\u6210\u529f ${successCount} / ${deleteTargets.length}`
     }
     if (successCount > 0) {
-      applyFilterDeletePostDelete(succeededPaths, {
+      applyFilterDeletePostDelete([...succeededPaths, ...cleanedDirs], {
         deletedBytes,
-        deletedFolderCount,
+        deletedFolderCount: cleanedDirs.length,
         successCount,
         failedCount,
         progressMessage: filterDeleteDeleteCancelRequested.value
@@ -1709,13 +1642,16 @@ async function confirmFilterDeleteSelection () {
         mutations: completedMutations
       })
     }
-    const succeededItems = buildFilterDeleteLogItemsByTargets(attemptedItems, succeededPaths)
+    const succeededItems = [
+      ...succeededPaths.map(target => buildFilterDeletePlanLogItem(planItemByKey.get(filterDeleteTargetKey(target)))).filter(Boolean),
+      ...cleanedDirs.map(item => ({ ...item, name: getFileName(item.path), type: 'dir', size: 0 }))
+    ]
     await writeFilterDeleteApplyActivityLog({
       session_key: filterDeleteSessionKey.value,
       execution_key: executionKey,
       status: filterDeleteDeleteCancelRequested.value
         ? 'cancelled'
-        : (successCount > 0 && failedCount > 0 ? 'partial_success' : (failedCount > 0 ? 'failed' : 'success')),
+        : (successCount > 0 && (failedCount || cleanupFailures.length) ? 'partial_success' : (failedCount > 0 ? 'failed' : 'success')),
       scope_label: props.scopeLabel || getFileName(props.currentPath) || text.currentFolder,
       folder_name: filterDeletePreviewInfo.value.folderName || '',
       folder_path: props.currentPath || filterDeletePreviewInfo.value.folderPath || '',
@@ -1724,15 +1660,16 @@ async function confirmFilterDeleteSelection () {
       success_count: successCount,
       failed_count: failedCount,
       deleted_bytes: deletedBytes,
-      deleted_folder_count: deletedFolderCount,
+      deleted_folder_count: cleanedDirs.length,
       attempted_items: attemptedItems,
       succeeded_items: succeededItems,
-      failed_items: failedItems,
+      failed_items: [...failedItems, ...cleanupFailures.map(item => ({ ...item, type: 'dir', status: 'failed' }))],
       batch_id: batchId
     })
     if (filterDeleteDeleteCancelRequested.value) ElMessage.warning(`\u8fc7\u6ee4\u5220\u9664\u5df2\u505c\u6b62\uff1a\u6210\u529f ${successCount} \u9879\uff0c\u5931\u8d25 ${failedCount} \u9879`)
     else if (failedCount > 0) ElMessage.warning(`\u8fc7\u6ee4\u5220\u9664\u5b8c\u6210\uff1a\u6210\u529f ${successCount} \u9879\uff0c\u5931\u8d25 ${failedCount} \u9879`)
-    else ElMessage.success(`\u8fc7\u6ee4\u5220\u9664\u5b8c\u6210\uff1a\u6210\u529f ${successCount} \u9879`)
+    else if (cleanupFailures.length) ElMessage.warning(`已删除 ${successCount} 个文件，${cleanupFailures.length} 个目录清理失败`)
+    else ElMessage.success(`已删除 ${successCount} 个文件${cleanedDirs.length ? `，清理 ${cleanedDirs.length} 个空目录` : ''}`)
   } catch (error) {
     await writeFilterDeleteApplyActivityLog({
       session_key: filterDeleteSessionKey.value,
@@ -1813,16 +1750,7 @@ function canFilterDeleteDeleteRow (row) {
 }
 
 function canFilterDeleteToggleRow (row) {
-  if (!row?.id) return false
-  if (canFilterDeleteDeleteRow(row)) return true
-  return row?.type === 'dir' && hasFilterDeleteDeletableDescendant(row)
-}
-
-function hasFilterDeleteDeletableDescendant (row) {
-  for (const child of row?.children || []) {
-    if (canFilterDeleteDeleteRow(child) || hasFilterDeleteDeletableDescendant(child)) return true
-  }
-  return false
+  return Boolean(filterDeleteSelectionStateById.value.get(row?.id)?.total)
 }
 
 function resolveFilterDeleteDeleteTarget (row) {
@@ -1860,7 +1788,7 @@ function buildFilterDeleteDeletePlan (nodes = []) {
 }
 
 function getFilterDeletePlanConfirmHint () {
-  return '\u5c06\u53ea\u5220\u9664\u5df2\u660e\u786e\u9884\u5ba1\u5e76\u52fe\u9009\u7684\u6587\u4ef6\u9879\uff1b\u52fe\u9009\u4e0a\u5c42\u76ee\u5f55\u53ea\u4f1a\u6279\u91cf\u9009\u4e2d\u5df2\u663e\u793a\u5b50\u9879\uff0c\u4e0d\u4f1a\u5220\u9664\u672a\u5c55\u793a\u5185\u5bb9\u6216\u76ee\u5f55\u672c\u8eab\u3002'
+  return '删除勾选的文件后，会逐级清理实际变空的下级目录。扫描根目录和仍有内容的目录会保留。'
 }
 
 function getFilterDeleteRowPath (row) {
@@ -2058,17 +1986,9 @@ function buildFilterDeletePlanLogItem (item) {
 }
 
 function buildFilterDeleteLogItemsByTargets (items, targetPaths = []) {
-  const normalizedTargets = (targetPaths || [])
-    .map(item => typeof item === 'string' ? { library_id: props.libraryId, path: item } : item)
-    .filter(item => item && (item.path || item.delete_path))
+  const targetKeys = new Set(targetPaths.map(filterDeleteTargetKey))
   return (items || [])
-    .filter(item => {
-      if (!normalizedTargets.length) return true
-      return isFilterDeletePathRemoved({
-        library_id: item.library_id || props.libraryId,
-        path: resolveFilterDeleteDeleteTarget(item),
-      }, normalizedTargets)
-    })
+    .filter(item => !targetKeys.size || targetKeys.has(filterDeleteItemKey(item)))
     .map(buildFilterDeleteLogItem)
     .filter(Boolean)
 }
@@ -2128,7 +2048,9 @@ function getFilterDeleteNameCellStyle (row) {
 function buildExplicitTree (items) {
   const root = []
   const dirNodeByRelativePath = new Map()
+  const libraryGroups = new Map()
   const rootSet = new Set()
+  const groupTargets = items.some(item => item.target_display_prefix)
   const sorted = [...items].sort((left, right) => {
     const leftDepth = String(left.relative_path || '').split('/').filter(Boolean).length
     const rightDepth = String(right.relative_path || '').split('/').filter(Boolean).length
@@ -2144,7 +2066,23 @@ function buildExplicitTree (items) {
 
   const attachChild = (parent, child) => {
     if (!parent || !child?.id) return
-    if (!parent.children.some(item => item.id === child.id)) parent.children.push(child)
+    parent.children.push(child)
+  }
+
+  const getLibraryGroup = sample => {
+    if (!groupTargets || !sample.library_name) return null
+    const libraryId = sample.library_id
+    if (!libraryGroups.has(libraryId)) {
+      const node = {
+        id: `library-group:${libraryId}`,
+        name: sample.library_name,
+        type: 'dir',
+        children: []
+      }
+      libraryGroups.set(libraryId, node)
+      pushRoot(node)
+    }
+    return libraryGroups.get(libraryId)
   }
 
   const ensureVirtualDir = (relativePath, sample = {}) => {
@@ -2174,7 +2112,7 @@ function buildExplicitTree (items) {
       children: []
     }
     dirNodeByRelativePath.set(mapKey, node)
-    const parentNode = parentRelativePath ? ensureVirtualDir(parentRelativePath, sample) : null
+    const parentNode = parentRelativePath ? ensureVirtualDir(parentRelativePath, sample) : getLibraryGroup(sample)
     if (parentNode) attachChild(parentNode, node)
     else pushRoot(node)
     return node
@@ -2182,40 +2120,33 @@ function buildExplicitTree (items) {
 
   for (const item of sorted) {
     const node = { ...item, children: [] }
-    const relativePath = String(item.relative_path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    const treePath = groupTargets && item.target_root_name
+      ? `${item.target_root_name}/${item.original_relative_path || item.relative_path}`
+      : item.relative_path
+    const relativePath = String(treePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
     const nodeMapKey = `${String(node.library_id || props.libraryId || '').trim()}::${String(node.target_key || '').trim()}::${relativePath}`
     if (node.type === 'dir') dirNodeByRelativePath.set(nodeMapKey, node)
     const parentRelativePath = relativePath.includes('/') ? relativePath.slice(0, relativePath.lastIndexOf('/')) : ''
     if (!parentRelativePath) {
-      pushRoot(node)
+      const group = getLibraryGroup(node)
+      if (group) attachChild(group, node)
+      else pushRoot(node)
       continue
     }
     const parentNode = ensureVirtualDir(parentRelativePath, node)
     if (parentNode) attachChild(parentNode, node)
     else pushRoot(node)
   }
-  return hydrateFilterDeleteTreeDirectorySizes(root)
+  return pruneFilterDeleteTree(root)
 }
 
-function hydrateFilterDeleteTreeDirectorySizes (nodes = []) {
-  const walk = node => {
-    if (!node) return 0
-    const children = (node.children || []).map(child => {
-      walk(child)
-      return child
-    })
-    const childSize = children.reduce((sum, child) => sum + Number(child?.size || 0), 0)
-    if (node.type !== 'dir') return Number(node.size || 0)
-
-    const ownSize = Number(node.size || 0)
-    const shouldUseChildSize = node.selectable === false || ownSize <= 0
-    node.size = shouldUseChildSize ? childSize : ownSize
-    return Number(node.size || 0)
-  }
-  for (const node of nodes || []) {
-    walk(node)
-  }
-  return nodes
+function pruneFilterDeleteTree (nodes) {
+  return nodes.filter(node => {
+    if (node.type !== 'dir') return canFilterDeleteDeleteRow(node)
+    node.children = pruneFilterDeleteTree(node.children)
+    node.size = node.children.reduce((sum, child) => sum + Number(child.size || 0), 0)
+    return node.children.length > 0
+  })
 }
 
 function filterExplicitTree (nodes, options = {}) {
@@ -2225,7 +2156,7 @@ function filterExplicitTree (nodes, options = {}) {
     const children = filterExplicitTree(node.children || [], options)
     const textMatched = !keyword || [node.name, node.relative_path, ...(node.matched_rules || [])].some(value => String(value || '').toLowerCase().includes(keyword))
     if (node.type === 'dir') {
-      if (textMatched || children.length) {
+      if (children.length) {
         result.push({ ...node, children })
       }
       continue
@@ -2313,17 +2244,11 @@ onBeforeUnmount(() => {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.42),
     0 22px 60px rgba(15, 23, 42, 0.09);
-  backdrop-filter: blur(22px) saturate(145%);
 }
 
 .glass-shell {
   position: relative;
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.58), rgba(255, 255, 255, 0.34)),
-    radial-gradient(circle at top left, rgba(245, 158, 11, 0.1), transparent 34%),
-    radial-gradient(circle at top right, rgba(148, 163, 184, 0.12), transparent 28%);
-  backdrop-filter: blur(28px) saturate(155%);
-  -webkit-backdrop-filter: blur(28px) saturate(155%);
+  background: #f8fafc;
   border: 1px solid rgba(255, 255, 255, 0.42);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.56),
@@ -2557,7 +2482,6 @@ onBeforeUnmount(() => {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.34),
     0 8px 24px rgba(15, 23, 42, 0.04);
-  backdrop-filter: blur(18px) saturate(135%);
   height: 36px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
@@ -2584,7 +2508,7 @@ onBeforeUnmount(() => {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.34),
     0 20px 48px rgba(15, 23, 42, 0.07);
-  backdrop-filter: blur(20px) saturate(140%);
+  backdrop-filter: none;
 }
 
 .tree-head {
@@ -2628,19 +2552,12 @@ onBeforeUnmount(() => {
 .tree-row {
   position: relative;
   cursor: pointer;
-  min-height: 44px;
-  transition:
-    box-shadow 0.24s cubic-bezier(0.34, 1.56, 0.64, 1),
-    background-color 0.18s ease,
-    color 0.18s ease;
+  height: 44px;
+  transition: background-color 140ms ease;
 }
 
 .tree-row:hover {
-  z-index: 1;
-  background: transparent;
-  box-shadow:
-    0 8px 18px rgba(15, 23, 42, 0.1),
-    inset 0 0 0 1px rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.05);
 }
 
 .tree-row-selected {
@@ -2650,9 +2567,6 @@ onBeforeUnmount(() => {
 
 .tree-row-selected:hover {
   background: rgba(15, 23, 42, 0.09);
-  box-shadow:
-    0 8px 18px rgba(15, 23, 42, 0.12),
-    inset 0 0 0 1px rgba(15, 23, 42, 0.14);
 }
 
 .tree-main {
@@ -2686,6 +2600,14 @@ onBeforeUnmount(() => {
   transition: background-color 0.15s ease, transform 0.15s ease;
 }
 
+.tree-chevron {
+  transition: transform 180ms cubic-bezier(0.2, 0.75, 0.25, 1);
+}
+
+.tree-expander[aria-expanded="true"] .tree-chevron {
+  transform: rotate(90deg);
+}
+
 .tree-expander:hover {
   background: rgba(148, 163, 184, 0.12);
 }
@@ -2701,6 +2623,45 @@ onBeforeUnmount(() => {
 
 .tree-scroll {
   scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+.tree-node {
+  height: 46px;
+  padding: 0 4px 2px;
+}
+
+@media (max-width: 640px) {
+  .fd-tree-grid {
+    grid-template-columns: minmax(0, 1fr) 72px;
+  }
+
+  .tree-col-size,
+  .tree-size {
+    min-width: 0;
+  }
+
+  .tree-time,
+  .tree-head-time {
+    display: none;
+  }
+
+  .toolbar-row {
+    flex-wrap: wrap;
+  }
+
+  .toolbar-search-group,
+  .search-shell {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tree-chevron,
+  .tree-row,
+  .tree-expander {
+    transition: none;
+  }
 }
 
 /* 颜色现在由 _libraryFileKind helper 通过 inline :style 接管，这里只保留兜底色 */

@@ -2,6 +2,7 @@ import asyncio
 import copy
 import codecs
 import hashlib
+import errno
 import json
 import logging
 import os
@@ -220,6 +221,24 @@ def _stats_log_file_path() -> str:
 
 def _gb(value: int) -> float:
     return round(value / (1024 ** 3), 2)
+
+
+def _resolve_mount_point(path: str) -> str:
+    """返回路径所在存储：Windows 为盘符（如 D:\\），Linux 为所属挂载点（如 /volume1）。"""
+    try:
+        absolute = os.path.abspath(path)
+        if os.name == "nt":
+            drive, _ = os.path.splitdrive(absolute)
+            return f"{drive}\\" if drive else absolute
+        current = os.path.realpath(absolute)
+        while current and not os.path.ismount(current):
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+        return current or "/"
+    except Exception:
+        return ""
 
 
 def _safe_encode_text(value: str, encoding: str) -> Optional[bytes]:
@@ -1269,14 +1288,15 @@ class SynologyFileStationClient:
             },
         )
 
-    async def delete(self, path: str):
+    async def delete(self, path: str, *, recursive: bool = True):
         return await self._request(
             "SYNO.FileStation.Delete",
             "delete",
             2,
             {
-                "path": f'["{path}"]',
+                "path": json.dumps([path], ensure_ascii=False),
                 "accurate_progress": "true",
+                "recursive": "true" if recursive else "false",
             },
         )
 
@@ -2183,6 +2203,7 @@ class LibraryManager:
             errors: list[str] = []
             free_gb = None
             total_gb = None
+            capacity: dict[str, Any] = {}
             if not readable:
                 errors.append("Path does not exist or is not readable")
             else:
@@ -2190,6 +2211,12 @@ class LibraryManager:
                     usage = shutil.disk_usage(library.root_path)
                     free_gb = _gb(usage.free)
                     total_gb = _gb(usage.total)
+                    capacity = {
+                        "total_size_bytes": int(usage.total),
+                        "used_size_bytes": int(usage.used),
+                        "free_size_bytes": int(usage.free),
+                        "mount_point": _resolve_mount_point(library.root_path),
+                    }
                     if warning_free_gb and usage.free < warning_free_gb * (1024 ** 3):
                         warnings.append(f"剩余空间低于 {warning_free_gb:.0f} GB")
                 except Exception as exc:
@@ -2207,6 +2234,7 @@ class LibraryManager:
                 "is_writable": writable,
                 "free_space_gb": free_gb,
                 "total_space_gb": total_gb,
+                **capacity,
             }
 
         warnings = []
@@ -6742,6 +6770,7 @@ class LibraryManager:
         confirmed: bool,
         *,
         skip_index_mutation: bool = False,
+        files_only: bool = False,
     ) -> dict[str, Any]:
         for path in paths:
             self._assert_local_path_in_library(library, path)
@@ -6787,8 +6816,8 @@ class LibraryManager:
         successful_scopes: dict[str, str] = {}
         for path in paths:
             try:
-                snapshot = local_delete_snapshot(path)
-                was_top_level_dir = os.path.isdir(path)
+                snapshot = local_delete_snapshot(path, files_only=True) if files_only else local_delete_snapshot(path)
+                was_top_level_dir = not files_only and os.path.isdir(path)
                 if was_top_level_dir:
                     _robust_rmtree(path)
                 else:
@@ -12820,7 +12849,9 @@ class LibraryManager:
         )
         return {"message": "删除成功", "path": target_path}
 
-    async def _remote_batch_delete(self, library: LibraryDefinition, paths: list[str], confirmed: bool) -> dict[str, Any]:
+    async def _remote_batch_delete(
+        self, library: LibraryDefinition, paths: list[str], confirmed: bool, *, files_only: bool = False,
+    ) -> dict[str, Any]:
         client = self.get_cached_synology_client(library.synology)
         if not confirmed:
             indexed_preview = self._batch_delete_preview_via_index(library, paths)
@@ -12859,8 +12890,11 @@ class LibraryManager:
         for path in paths:
             snapshot = []
             try:
-                snapshot = await remote_delete_snapshot(client, path)
-                await client.delete(path)
+                snapshot = await remote_delete_snapshot(client, path, files_only=True) if files_only else await remote_delete_snapshot(client, path)
+                if files_only:
+                    await client.delete(path, recursive=False)
+                else:
+                    await client.delete(path)
                 audit_results.append({"path": path, "library_id": library.id, "success": True, "deleted_items": snapshot})
                 success_count += 1
                 successful_paths.append(path)
@@ -12899,6 +12933,7 @@ class LibraryManager:
         confirmed: bool = False,
         *,
         skip_index_mutation: bool = False,
+        files_only: bool = False,
     ) -> dict[str, Any]:
         library = self.get_library_definition(library_id)
         if library.type == "local":
@@ -12908,6 +12943,7 @@ class LibraryManager:
                 paths,
                 confirmed,
                 skip_index_mutation=skip_index_mutation,
+                files_only=files_only,
             )
         if not library.synology:
             raise RuntimeError("远程库缺少群晖连接配置")
@@ -12919,7 +12955,61 @@ class LibraryManager:
             )[1]
             for path in paths
         ]
-        return await self._remote_batch_delete(library, normalized_paths, confirmed)
+        return await self._remote_batch_delete(library, normalized_paths, confirmed, files_only=files_only)
+
+    def _remove_local_filter_empty_dirs(
+        self, library: LibraryDefinition, candidates: set[str],
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        removed = []
+        failures = []
+        real_root = os.path.realpath(library.root_path)
+        blocked = set()
+        for path in sorted(candidates, key=len, reverse=True):
+            try:
+                # 不沿符号链接或 Windows 联接进入其它目录。
+                expected = os.path.join(real_root, os.path.relpath(path, library.root_path))
+                if path in blocked or os.path.normcase(os.path.realpath(path)) != os.path.normcase(expected):
+                    blocked.add(os.path.dirname(path))
+                    continue
+                os.rmdir(path)
+                removed.append(path)
+                self._local_top_level_delta(library, path, -1)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                blocked.add(os.path.dirname(path))
+                if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST} and getattr(exc, "winerror", None) != 145:
+                    failures.append({"path": path, "error": str(exc)})
+        if removed:
+            self._invalidate_local_browse_caches(library.id)
+        return removed, failures
+
+    async def _remove_remote_filter_empty_dirs(
+        self, library: LibraryDefinition, candidates: set[str],
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        client = self.get_cached_synology_client(library.synology)
+        removed = []
+        failures = []
+        blocked = set()
+        for path in sorted(candidates, key=len, reverse=True):
+            parent = str(PurePosixPath(path).parent)
+            if path in blocked:
+                blocked.add(parent)
+                continue
+            try:
+                listing = await client.list(path, limit=1)
+                if listing.get("total") != 0 or listing.get("files"):
+                    blocked.add(parent)
+                    continue
+                # 清单返回后若有新文件写入，非递归删除仍会拒绝。
+                await client.delete(path, recursive=False)
+                removed.append(path)
+            except SynologyError as exc:
+                blocked.add(parent)
+                failures.append({"path": path, "error": str(exc)})
+        if removed:
+            self._apply_remote_stats_deletion(library, deleted_bytes=0, deleted_folder_count=len(removed))
+        return removed, failures
 
     async def batch_delete_targets(
         self,
@@ -12927,10 +13017,12 @@ class LibraryManager:
         confirmed: bool = False,
         *,
         skip_index_mutation: bool = False,
+        filter_delete: bool = False,
     ) -> dict[str, Any]:
         grouped: dict[str, list[str]] = {}
         ordered_targets: list[dict[str, str]] = []
         seen: set[tuple[str, str]] = set()
+        cleanup_roots: dict[tuple[str, str], str] = {}
         for item in targets or []:
             if not isinstance(item, dict):
                 continue
@@ -12944,6 +13036,18 @@ class LibraryManager:
             else:
                 self._assert_local_path_in_library(library, path)
                 normalized_path = os.path.abspath(path)
+            cleanup_root = str(item.get("cleanup_root") or "").strip()
+            if confirmed and filter_delete and cleanup_root:
+                if library.type == "synology_filestation":
+                    _, cleanup_root = self._resolve_remote_operation_path(library, cleanup_root, action="清理空目录")
+                    within_root = self._remote_path_is_within_root(normalized_path, cleanup_root)
+                else:
+                    self._assert_local_path_in_library(library, cleanup_root)
+                    cleanup_root = os.path.abspath(cleanup_root)
+                    within_root = self._local_path_is_within_root(normalized_path, cleanup_root)
+                if not within_root:
+                    raise ValueError("预审文件超出扫描目录")
+                cleanup_roots[(library.id, normalized_path)] = cleanup_root
             key = (library.id, normalized_path.replace("\\", "/").rstrip("/") or "/")
             if key in seen:
                 continue
@@ -12963,6 +13067,8 @@ class LibraryManager:
         total_folder_count = 0
         size_disabled = False
         index_mutations: list[dict[str, Any]] = []
+        cleaned_dirs: list[dict[str, str]] = []
+        cleanup_failures: list[dict[str, str]] = []
 
         for item_library_id, paths in grouped.items():
             result = await self.batch_delete(
@@ -12970,6 +13076,7 @@ class LibraryManager:
                 paths,
                 confirmed=confirmed,
                 skip_index_mutation=skip_index_mutation,
+                files_only=filter_delete,
             )
             audit_results.extend(result.get("audit_results") or [])
             if confirmed and isinstance(result, dict) and result.get("index_fences"):
@@ -12982,10 +13089,33 @@ class LibraryManager:
             if confirmed:
                 group_success = int(result.get("success_count") or 0)
                 success_count += group_success
+                library = self.get_library_definition(item_library_id)
+                is_local = library.type == "local"
+                parent_of = os.path.dirname if is_local else lambda value: str(PurePosixPath(value).parent)
+                normalize = os.path.normcase if is_local else lambda value: value
+                candidates: set[str] = set()
+                protected_roots = {
+                    normalize(root) for (key_library, _), root in cleanup_roots.items()
+                    if key_library == item_library_id
+                }
                 for path in paths:
                     if path in failed_set:
                         continue
                     success_paths.append({"library_id": item_library_id, "path": path})
+                    root = cleanup_roots.get((item_library_id, path))
+                    if not root or normalize(path) == normalize(root):
+                        continue
+                    parent = parent_of(path)
+                    while parent and normalize(parent) not in protected_roots and parent not in candidates:
+                        candidates.add(parent)
+                        parent = parent_of(parent)
+                if candidates:
+                    if is_local:
+                        removed, errors = await asyncio.to_thread(self._remove_local_filter_empty_dirs, library, candidates)
+                    else:
+                        removed, errors = await self._remove_remote_filter_empty_dirs(library, candidates)
+                    cleaned_dirs.extend({"library_id": library.id, "path": path} for path in removed)
+                    cleanup_failures.extend({"library_id": library.id, **error} for error in errors)
             else:
                 total_size += int(result.get("total_size") or 0)
                 total_file_count += int(result.get("total_file_count") or 0)
@@ -13008,6 +13138,9 @@ class LibraryManager:
                 "success_paths": success_paths,
                 "audit_results": audit_results,
             }
+            if filter_delete:
+                response["cleaned_dirs"] = cleaned_dirs
+                response["cleanup_failures"] = cleanup_failures
             if index_mutations:
                 response.update({
                     "operation_id": index_mutations[0].get("operation_id"),

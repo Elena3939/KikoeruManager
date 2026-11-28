@@ -2,7 +2,7 @@
   <section class="settings-section-panel">
     <header class="panel-header">
       <div>
-        <p class="panel-kicker">{{ kicker }}</p>
+        <p v-if="kicker" class="panel-kicker">{{ kicker }}</p>
         <h2 class="panel-title">{{ title }}</h2>
         <p v-if="description" class="panel-desc">{{ description }}</p>
       </div>

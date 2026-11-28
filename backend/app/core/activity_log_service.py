@@ -1128,17 +1128,18 @@ def _build_and_write_task_lifecycle_log(snapshot: Dict[str, Any], *, transaction
         )
         success_count = int(upload_runtime.get("completed_files") or len(uploaded_files) or 0)
         failed_count = int(upload_runtime.get("failed_files") or len(failed_files) or 0)
+        skipped_count = int(upload_runtime.get("skipped_files") or sum(1 for item in upload_files if item.get("status") == "skipped"))
         duration_ms = int(meta.get("duration_ms") or _duration_ms_for_task(task) or 0)
         average_upload_speed_bytes = int(
             upload_runtime.get("average_speed_bytes")
             or (uploaded_bytes / max(duration_ms / 1000, 1) if uploaded_bytes > 0 and duration_ms > 0 else 0)
             or 0
         )
-        if success_count > 0:
+        if success_count > 0 or skipped_count > 0:
             summary_label = (
-                f"百度网盘上传部分成功：成功 {success_count} 个，失败 {failed_count} 个"
+                f"百度网盘上传部分成功：成功 {success_count} 个，失败 {failed_count} 个，跳过 {skipped_count} 个"
                 if failed_count > 0
-                else f"百度网盘上传 {success_count} 个文件"
+                else f"百度网盘上传 {success_count} 个文件，跳过 {skipped_count} 个"
             )
             summary_parts = [summary_label]
             if uploaded_bytes > 0:
@@ -1156,6 +1157,7 @@ def _build_and_write_task_lifecycle_log(snapshot: Dict[str, Any], *, transaction
             "platform_label": "百度网盘",
             "success_count": success_count,
             "failed_count": failed_count,
+            "skipped_count": skipped_count,
             "uploaded_bytes": uploaded_bytes,
             "total_bytes": total_bytes,
             "average_upload_speed_bytes": average_upload_speed_bytes,

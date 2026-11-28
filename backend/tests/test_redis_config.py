@@ -1006,7 +1006,7 @@ def test_library_index_watcher_signature_detects_same_size_mtime_change(tmp_path
     assert driver._direct_signature(str(root)) != before
 
 
-def test_library_index_watcher_coalesces_deep_events_to_second_level(tmp_path):
+def test_library_index_watcher_keeps_deep_file_scope(tmp_path):
     root = tmp_path / "library"
     deep_file = root / "circle" / "RJ00000001" / "wav" / "track.wav"
     deep_file.parent.mkdir(parents=True)
@@ -1014,7 +1014,7 @@ def test_library_index_watcher_coalesces_deep_events_to_second_level(tmp_path):
     assert LibraryIndexWatcherDriver._coalesce_event_path(
         str(root),
         str(deep_file),
-    ) == str(root / "circle" / "RJ00000001")
+    ) == str(deep_file)
 
 
 def test_library_index_watcher_parent_modified_does_not_expand_move(tmp_path):
@@ -1039,7 +1039,7 @@ def test_library_index_watcher_parent_modified_does_not_expand_move(tmp_path):
     assert marked == [str(source), str(target)]
 
     handler.on_any_event(FileModifiedEvent(str(target / "wav" / "track.wav")))
-    assert marked[-1] == str(target)
+    assert marked[-1] == str(target / "wav" / "track.wav")
 
 
 def test_library_index_watcher_checks_raw_move_scope_before_coalescing(monkeypatch, tmp_path):

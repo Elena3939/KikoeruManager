@@ -700,6 +700,19 @@ function mapIndexEntry (entry) {
   }
 }
 
+function mapDirectorySearchResults (items, keyword) {
+  const rjcode = /^(?:RJ)?(\d{6}|\d{8})$/i.exec(keyword.replaceAll(' ', ''))?.[1]
+  const matchRj = rjcode ? new RegExp(`RJ${rjcode}(?!\\d)`, 'i') : null
+  return (Array.isArray(items) ? items : []).map(mapIndexEntry).filter(item => {
+    if (!item.path || !item.is_directory) return false
+    if (!matchRj) return true
+    // 索引 RJ 可能来自上级目录，作品根目录必须在自身名称里标出编号。
+    if (!matchRj.test(item.name)) return false
+    const parts = item.relative_path.split(/[\\/]+/).filter(Boolean)
+    return !parts.slice(0, -1).some(part => matchRj.test(part))
+  })
+}
+
 function cancelDirectorySearchRequest () {
   if (indexSearchAbort) {
     try { indexSearchAbort.abort() } catch (_) {}
@@ -799,9 +812,7 @@ async function runDirectorySearch (keyword) {
         signal: controller ? controller.signal : undefined,
       })
       if (token !== indexSearchToken || libraryId !== currentLibraryId.value) return
-      indexResults.value = Array.isArray(data?.items)
-        ? data.items.map(mapIndexEntry).filter(item => item.path)
-        : []
+      indexResults.value = mapDirectorySearchResults(data?.items, keyword)
       return
     }
     for await (const event of libraryApi.searchIndexGlobalStream({
@@ -814,14 +825,14 @@ async function runDirectorySearch (keyword) {
     })) {
       if (token !== indexSearchToken || libraryId !== currentLibraryId.value) return
       if (event?.type === 'initial') {
-        accumulated = Array.isArray(event.items) ? event.items.map(mapIndexEntry).filter(i => i.path) : []
+        accumulated = mapDirectorySearchResults(event.items, keyword)
         indexResults.value = accumulated
         if (event.error && !accumulated.length && !event.will_run_fallback) {
           indexError.value = event.error?.message || '搜索失败，请稍后重试'
         }
         if (!event.will_run_fallback) indexLoading.value = false
       } else if (event?.type === 'library') {
-        const newItems = Array.isArray(event.items) ? event.items.map(mapIndexEntry).filter(i => i.path) : []
+        const newItems = mapDirectorySearchResults(event.items, keyword)
         accumulated = [...accumulated, ...newItems]
         indexResults.value = accumulated
         indexLoading.value = false

@@ -33,33 +33,31 @@
     >
       <SettingsSectionPanel
         v-if="activeSection === 'storage'"
-        kicker="Storage & Inventory"
         title="存储与库存"
-        description="把本地路径、多库存和群晖模板都收进一个工作台。连接信息只维护一次，共享目录库存直接复用。"
       >
         <StorageSettingsPanel
           :model-value="config"
           :profiles="profiles"
           :libraries="libraries"
           :primary-profile="primaryProfile"
-          :profile-summaries="profileSummaries"
-          :library-view-models="libraryViewModels"
           :get-profile-summary="getProfileSummary"
           :get-library-view-model="getLibraryViewModel"
           :selected-library-id="selectedLibraryId"
           :testing-profile-id="testingProfileId"
           :testing-library-id="testingLibraryId"
+          :capacity-map="capacityMap"
+          :capacity-loading="capacityLoading"
           :build-synology-web-url="buildSynologyWebUrl"
           @select-library="selectedLibraryId = $event"
           @test-profile="testProfileConnection"
           @create-library="handleCreateLibrary"
           @remove-library="removeStorageLibrary"
-          @test-library="testStorageLibrary"
-          @extract-profile="extractSynologyProfileFromLibrary"
+          @test-library="handleTestLibrary"
           @update-profile-flag="updateProfileFlag"
           @update-library-flag="updateLibraryFlag"
-          @profile-change="handleLibraryProfileChange"
           @sync-path="syncRemoteLibraryPath"
+          @set-default-library="setDefaultLibrary"
+          @refresh-capacity="loadCapacity({ refresh: true })"
         />
       </SettingsSectionPanel>
 
@@ -117,7 +115,7 @@
         <HttpDownloadSettingsPanel :config="config" />
       </SettingsSectionPanel>
 
-      <SettingsSectionPanel v-else-if="activeSection === 'linkSheet'" kicker="Excel Link Library" title="Excel 链接库">
+      <SettingsSectionPanel v-else-if="activeSection === 'linkSheet'" kicker="Excel Bulbasaur Library" title="Excel 妙蛙种子库">
         <LinkSheetSettingsPanel />
       </SettingsSectionPanel>
 
@@ -191,6 +189,7 @@ import SecurityGateSettingsPanel from '../components/settings/SecurityGateSettin
 import AppPageHeader from '../components/common/AppPageHeader.vue'
 import { useSettingsDraft } from '../composables/useSettingsDraft'
 import { useSynologyProfiles } from '../composables/useSynologyProfiles'
+import { useLibraryCapacity } from '../composables/useLibraryCapacity'
 import { configApi } from '../api'
 
 const sectionKeyMap = {
@@ -244,14 +243,12 @@ const {
   profiles,
   libraries,
   primaryProfile,
-  profileSummaries,
   libraryViewModels,
   testingProfileId,
   testingLibraryId,
-  extractSynologyProfileFromLibrary,
-  handleLibraryProfileChange,
   addStorageLibrary,
   removeStorageLibrary,
+  setDefaultLibrary,
   buildSynologyWebUrl,
   testProfileConnection,
   testStorageLibrary,
@@ -261,6 +258,8 @@ const {
   updateLibraryFlag,
   syncRemoteLibraryPath
 } = useSynologyProfiles(config)
+
+const { capacityMap, capacityLoading, loadCapacity } = useLibraryCapacity()
 
 const activeSection = ref('storage')
 const searchQuery = ref('')
@@ -274,7 +273,7 @@ const sections = [
   { id: 'services', title: '外部服务', short: 'Kikoeru、ASMR、RJ 字幕、特典补全', icon: ScanSearch, keywords: ['kikoeru', 'asmr', 'subtitle', 'email', 'bonus', 'probe', 'dlsite', '外部服务', '特典补全', '特典探测'] },
   { id: 'aiSubtitle', title: 'AI 配对', short: '模型、Key、提示词、阈值', icon: Bot, keywords: ['ai', 'subtitle', 'match', 'model', 'prompt', '字幕配对', '模型', '提示词'] },
   { id: 'httpDownload', title: 'HTTP 下载', short: 'HTTP、Gofile、PikPak', icon: DownloadCloud, keywords: ['http', 'download', 'aria2', 'gofile', 'pikpak', '外链下载'] },
-  { id: 'linkSheet', title: 'Excel 链接库', short: '导入、清单修订、异常记录', icon: DownloadCloud, keywords: ['excel', 'xlsx', 'mega', '链接库', '导入'] },
+  { id: 'linkSheet', title: 'Excel 妙蛙种子库', short: '导入、清单修订、异常记录', icon: DownloadCloud, keywords: ['excel', 'xlsx', 'mega', '妙蛙种子库', '导入'] },
   { id: 'baiduNetdisk', title: '百度网盘', short: '官方登录、分享直下、SVIP', icon: BaiduNetdiskNavIcon, keywords: ['baidu', '百度网盘', '分享直下', 'SVIP', '百度'] },
   { id: 'system', title: '系统运行', short: '数据库、任务列表加速、资源预算', icon: ServerCog, keywords: ['system', 'runtime', 'postgresql', 'pool', 'resource_budget', '系统', '连接池', '资源预算', '任务', '列表', '加速'] },
   { id: 'maintenance', title: '维护与清理', short: '清理、备份、压缩包、索引', icon: LifeBuoy, keywords: ['cleanup', 'backup', 'archive', 'search', 'trigram', 'pg_trgm', '索引', '全文搜索', '维护'] },
@@ -301,9 +300,8 @@ async function refreshConfigRuntimeState() {
   }
 }
 
-function handleCreateLibrary(type) {
-  const created = addStorageLibrary(type)
-  selectedLibraryId.value = created.id
+function handleCreateLibrary(library) {
+  addStorageLibrary(library)
 }
 
 function handleBaiduNetdiskPersisted() {
@@ -311,16 +309,23 @@ function handleBaiduNetdiskPersisted() {
   lastSavedAt.value = Date.now()
 }
 
+// 测试通过后顺带刷新容量；本地库存不可访问时 testStorageLibrary 内部已给出警告
+async function handleTestLibrary(library) {
+  await testStorageLibrary(library)
+  loadCapacity({ refresh: true })
+}
+
+// selectedLibraryId 表示当前展开的库存；只在它被删除后清空，不再自动展开第一项
 watch(libraryViewModels, (list) => {
-  if (!selectedLibraryId.value && list.length) selectedLibraryId.value = list[0].id
   if (selectedLibraryId.value && !list.some(item => item.id === selectedLibraryId.value)) {
-    selectedLibraryId.value = list[0]?.id || ''
+    selectedLibraryId.value = ''
   }
-}, { immediate: true, deep: true })
+}, { deep: true })
 
 onMounted(() => {
   loadConfig()
   refreshConfigRuntimeState()
+  loadCapacity()
 })
 </script>
 

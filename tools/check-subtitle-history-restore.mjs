@@ -24,6 +24,7 @@ function load(name, context, source = librarySource, nodes = libraryFunctions) {
 const task = { id: 'fetch-task', status: 'processing', folder_path: '/library/RJ01394137', force_rerun: false, subtitle_dir: '' }
 const calls = []
 const ref = value => ({ value })
+let sourceLabel = '操作历史'
 const context = vm.createContext({
   matched: task,
   findSubtitleTaskBySelection: () => context.matched,
@@ -36,7 +37,7 @@ const context = vm.createContext({
   subtitleRouteFocusKey: ref(''),
   subtitleDialogVisible: ref(false),
   subtitleDialogBackgroundActive: ref(false),
-  getSubtitleRouteFocusPayload: () => ({ shouldOpen: true, taskId: task.id, folderPath: task.folder_path, libraryId: 'library', stage: 'pairing', focusKey: 'focus' }),
+  getSubtitleRouteFocusPayload: () => ({ shouldOpen: true, taskId: task.id, folderPath: task.folder_path, libraryId: 'library', stage: 'pairing', focusKey: 'focus', sourceLabel }),
   looksLikeSubtitleTargetFolderPath: Boolean,
   extractRJCode: () => 'RJ01394137',
   resolveLibraryIdByPath: () => 'library',
@@ -77,6 +78,29 @@ assert.equal(context.shouldDelayAutoInspectSubtitleTree(task), false)
 assert.equal(context.canInspectSubtitleSelectionFolder({ folder_path: task.folder_path }), true)
 context.matched = null
 assert.equal(context.canInspectSubtitleSelectionFolder({ folder_path: task.folder_path }), true)
+
+// 社团入口即使任务已经失败或查不到，也不能生成历史恢复项。
+sourceLabel = ''
+context.seedSubtitleHistoryRestoreSelection = () => { throw new Error('实时入口不能生成历史恢复项') }
+context.handleSubtitleWorkbenchSelectTask = async (selected, { stage }) => calls.push(['selected', selected.id, stage])
+context.ElMessage = { warning: () => calls.push(['missing-task']) }
+for (const [status, dir, expectedStage] of [
+  ['processing', '', 'overview'],
+  ['failed', '', 'overview'],
+  ['waiting_manual', '/library/RJ01394137/subtitles_ai', 'pairing']
+]) {
+  Object.assign(task, { status, subtitle_dir: dir })
+  context.matched = task
+  context.subtitleRouteFocusKey.value = ''
+  calls.length = 0
+  await context.consumeSubtitleRouteFocus()
+  assert.deepEqual(calls.find(call => call[0] === 'selected'), ['selected', task.id, expectedStage])
+}
+context.matched = null
+context.subtitleRouteFocusKey.value = ''
+calls.length = 0
+await context.consumeSubtitleRouteFocus()
+assert.ok(calls.some(call => call[0] === 'missing-task'))
 
 // 任务中心只有作品路径时，恢复模型不能凭空生成 subtitles；已有 AI 目录保持原值。
 Object.assign(context, {

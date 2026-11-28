@@ -10,7 +10,7 @@
         <X :size="16" :stroke-width="2.6" />
       </button>
       <div class="detail-head-row">
-        <div class="detail-icon" :class="`detail-tone-${statusTone(effectiveRowStatus(row))}`">
+        <div class="detail-icon">
           <component
             :is="categoryConfig.icon"
             :size="18"
@@ -32,8 +32,8 @@
           <h2 class="detail-title">{{ row ? humanAction(row) : '—' }}</h2>
           <div class="detail-subtitle">
             <span
-              class="inline-flex items-center gap-1 px-2 py-[3px] rounded-md text-[11px] font-semibold leading-none ring-1 ring-inset"
-              :class="subtitleStatusClasses(statusTone(effectiveRowStatus(row)))"
+              class="detail-status inline-flex items-center gap-1 px-2 py-[3px] rounded-md text-[11px] font-semibold leading-none ring-1 ring-inset"
+              :class="`detail-tone-${rowTone(row)}`"
             >
               <component :is="statusConfig.icon" :size="12" :stroke-width="2.6" />
               <span>{{ statusConfig.label }}</span>
@@ -46,8 +46,8 @@
             >重新爬取</span>
             <span
               v-if="finalLabel"
-              class="inline-flex items-center px-1.5 py-[3px] rounded-md text-[11px] font-semibold leading-none tracking-tight ring-1 ring-inset"
-              :class="finalBadgeClasses(finalCls)"
+              class="detail-status inline-flex items-center px-1.5 py-[3px] rounded-md text-[11px] font-semibold leading-none tracking-tight ring-1 ring-inset"
+              :class="`detail-tone-${finalTone(row)}`"
               :title="finalLabel"
             >{{ finalLabel }}</span>
             <span
@@ -176,7 +176,7 @@
             :key="group.key"
             type="button"
             class="child-filter"
-            :class="{ 'is-active': childFilter === group.key }"
+            :class="[`detail-tone-${groupTones[group.key] || 'neutral'}`, { 'is-active': childFilter === group.key }]"
             :aria-pressed="childFilter === group.key"
             @click="childFilter = group.key"
           >{{ group.label }} <span>{{ group.count }}</span></button>
@@ -186,10 +186,10 @@
             v-for="child in childPreview"
             :key="childKey(child)"
             class="child-item"
-            :class="{ 'is-expanded': isChildExpanded(child) }"
+            :class="[`detail-tone-${rowTone(child)}`, { 'is-expanded': isChildExpanded(child) }]"
           >
             <div class="child-row" @click="toggleChildExpansion(child)">
-              <span class="child-dot" :class="`detail-tone-${statusTone(child.result_status || child.status)}`"></span>
+              <span class="child-dot" aria-hidden="true"></span>
               <div class="child-body">
                 <div class="child-head">
                   <span class="child-rel">{{ child.outcome_label || humanActionFn(child) || relationLabel(child) }}</span>
@@ -199,8 +199,8 @@
                   >{{ childRj(child) }}</span>
                   <span
                     v-if="finalStatusLabel(child)"
-                    class="inline-flex items-center px-1.5 py-[1px] rounded text-[10px] font-semibold leading-none tracking-tight ring-1 ring-inset"
-                    :class="finalBadgeClasses(finalStatusClass(child))"
+                    class="detail-status inline-flex items-center px-1.5 py-[1px] rounded text-[10px] font-semibold leading-none tracking-tight ring-1 ring-inset"
+                    :class="`detail-tone-${finalTone(child)}`"
                   >{{ finalStatusLabel(child) }}</span>
                   <span
                     v-if="isRecoveredFailure(child) && finalStatusLabel(child) !== '已修复✔'"
@@ -335,13 +335,15 @@ const props = defineProps({
 const emit = defineEmits(['close', 'back', 'open-row', 'navigate'])
 
 // ===== Tailwind tone class 映射 =====
-const SUBTITLE_STATUS_TONE_CLASS = {
-  success: 'bg-slate-50/80 text-slate-700 ring-slate-200/70',
-  warn: 'bg-slate-50/80 text-slate-700 ring-slate-200/70',
-  danger: 'bg-slate-50/80 text-slate-700 ring-slate-200/70',
-  info: 'bg-slate-50/80 text-slate-700 ring-slate-200/70',
-  neutral: 'bg-slate-50/70 text-slate-600 ring-slate-200/60'
+const outcomeTones = {
+  success: 'success',
+  failed: 'danger',
+  pending: 'info',
+  partial: 'warn',
+  duplicate: 'neutral',
+  cancelled: 'neutral'
 }
+const groupTones = { ...outcomeTones, subtitle: 'info' }
 
 const METRIC_CHIP_TONE_CLASS = {
   success: 'bg-slate-50/70 ring-slate-200/40 text-slate-700',
@@ -351,8 +353,8 @@ const METRIC_CHIP_TONE_CLASS = {
   neutral: 'bg-slate-50/70 ring-slate-200/40 text-slate-700'
 }
 
-function subtitleStatusClasses(tone) {
-  return SUBTITLE_STATUS_TONE_CLASS[tone] || SUBTITLE_STATUS_TONE_CLASS.neutral
+function rowTone(row) {
+  return outcomeTones[row?.outcome] || props.statusTone(effectiveRowStatus(row))
 }
 
 function metricChipClasses(tone) {
@@ -360,17 +362,16 @@ function metricChipClasses(tone) {
 }
 
 // ===== final-status / 已修复 / 重新爬取 徽章配色 =====
-const FINAL_BADGE_CLASS = {
-  'is-final-success': 'bg-slate-50/80 text-slate-700 ring-slate-200/70',
-  'is-final-partial': 'bg-slate-50/80 text-slate-700 ring-slate-200/70',
-  'is-final-failed': 'bg-slate-50/80 text-slate-700 ring-slate-200/70'
-}
-function finalBadgeClasses(cls) {
-  return FINAL_BADGE_CLASS[cls] || FINAL_BADGE_CLASS['is-final-failed']
+function finalTone(row) {
+  if (row?.outcome === 'duplicate' || row?.outcome === 'pending' || (row?.action === 'batch_start' && row.outcome_label)) {
+    return rowTone(row)
+  }
+  const cls = finalStatusClass(row)
+  if (cls === 'is-final-success') return 'success'
+  return cls === 'is-final-partial' ? 'warn' : 'danger'
 }
 
 const finalLabel = computed(() => (props.row ? finalStatusLabel(props.row) : ''))
-const finalCls = computed(() => (props.row ? finalStatusClass(props.row) : ''))
 const isRecovered = computed(() => (props.row ? isRecoveredFailure(props.row) : false))
 const isRerun = computed(() => (props.row ? isRerunRow(props.row) : false))
 // 兜底从 detail / source_path 推断 RJ：解决「问题作品连 RJ 都不显示」
@@ -692,30 +693,6 @@ async function copyText(value) {
   object-fit: contain;
 }
 
-.detail-icon.detail-tone-success {
-  background: rgba(15, 23, 42, 0.06);
-  color: #334155;
-  border-color: rgba(15, 23, 42, 0.1);
-}
-
-.detail-icon.detail-tone-warn {
-  background: rgba(15, 23, 42, 0.06);
-  color: #475569;
-  border-color: rgba(15, 23, 42, 0.1);
-}
-
-.detail-icon.detail-tone-danger {
-  background: rgba(15, 23, 42, 0.06);
-  color: #334155;
-  border-color: rgba(15, 23, 42, 0.1);
-}
-
-.detail-icon.detail-tone-info {
-  background: rgba(15, 23, 42, 0.06);
-  color: #475569;
-  border-color: rgba(15, 23, 42, 0.1);
-}
-
 .detail-titles {
   flex: 1;
   min-width: 0;
@@ -756,7 +733,49 @@ async function copyText(value) {
   color: rgba(15, 23, 42, 0.55);
 }
 
-/* subtitle-status / subtitle-rj 已迁移到 Tailwind 内联类 */
+.detail-tone-success {
+  --detail-status-text: #047857;
+  --detail-status-dot: #059669;
+}
+.detail-tone-danger {
+  --detail-status-text: #b91c1c;
+  --detail-status-dot: #dc2626;
+}
+.detail-tone-info {
+  --detail-status-text: #1d4ed8;
+  --detail-status-dot: #2563eb;
+}
+.detail-tone-warn {
+  --detail-status-text: #92400e;
+  --detail-status-dot: #d97706;
+}
+.detail-tone-neutral {
+  --detail-status-text: initial;
+  --detail-status-dot: initial;
+}
+
+html.kikoerumanager-dark .detail-tone-success {
+  --detail-status-text: #a7f3d0;
+  --detail-status-dot: #34d399;
+}
+html.kikoerumanager-dark .detail-tone-danger {
+  --detail-status-text: #fca5a5;
+  --detail-status-dot: #f87171;
+}
+html.kikoerumanager-dark .detail-tone-info {
+  --detail-status-text: #93c5fd;
+  --detail-status-dot: #60a5fa;
+}
+html.kikoerumanager-dark .detail-tone-warn {
+  --detail-status-text: #fcd34d;
+  --detail-status-dot: #fbbf24;
+}
+
+.detail-status {
+  color: var(--detail-status-text, var(--km-dark-text, #475569));
+  background: color-mix(in srgb, var(--detail-status-dot, #94a3b8) 12%, transparent);
+  --tw-ring-color: color-mix(in srgb, var(--detail-status-dot, #94a3b8) 32%, transparent);
+}
 
 .subtitle-time {
   font-variant-numeric: tabular-nums;
@@ -948,17 +967,20 @@ async function copyText(value) {
   padding: 0 16px 12px;
 }
 .child-filter {
-  border: 1px solid var(--km-dark-border, #e2e8f0);
+  border: 1px solid color-mix(in srgb, var(--detail-status-dot, #94a3b8) 32%, transparent);
   border-radius: 8px;
   padding: 5px 10px;
   font-size: 11px;
-  color: inherit;
+  color: var(--detail-status-text, inherit);
   background: transparent;
   transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 .child-filter:hover { transform: translateY(-2px) scale(1.02); }
 .child-filter:active { transform: scale(0.96); }
-.child-filter.is-active { background: var(--km-dark-surface-hover, #e2e8f0); font-weight: 600; }
+.child-filter.is-active {
+  background: color-mix(in srgb, var(--detail-status-dot, #94a3b8) 18%, transparent);
+  font-weight: 600;
+}
 .child-filter span { margin-left: 4px; font-variant-numeric: tabular-nums; }
 .child-list {
   margin: 0;
@@ -1000,14 +1022,9 @@ async function copyText(value) {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #94a3b8;
+  background: var(--detail-status-dot, #94a3b8);
   margin-top: 2px;
 }
-
-.child-dot.detail-tone-success { background: #64748b; }
-.child-dot.detail-tone-warn { background: #71717a; }
-.child-dot.detail-tone-danger { background: #52525b; }
-.child-dot.detail-tone-info { background: #64748b; }
 
 .child-body {
   min-width: 0;
@@ -1024,7 +1041,7 @@ async function copyText(value) {
 
 .child-rel {
   font-weight: 700;
-  color: #0f172a;
+  color: var(--detail-status-text, #0f172a);
   letter-spacing: 0.02em;
 }
 
@@ -1223,9 +1240,12 @@ html.kikoerumanager-dark .foot-btn.primary:hover {
 
 html.kikoerumanager-dark .detail-title,
 html.kikoerumanager-dark .summary-text,
-html.kikoerumanager-dark .meta-row dd,
-html.kikoerumanager-dark .child-rel {
+html.kikoerumanager-dark .meta-row dd {
   color: #f4f4f5;
+}
+
+html.kikoerumanager-dark .child-rel {
+  color: var(--detail-status-text, var(--km-dark-text, #e2e8f0));
 }
 
 html.kikoerumanager-dark .eyebrow-cat,

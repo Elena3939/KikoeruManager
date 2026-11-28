@@ -348,21 +348,8 @@ class LibraryIndexWatcherDriver:
 
     @staticmethod
     def _coalesce_event_path(root_path: str, absolute_path: str) -> str:
-        """把深层文件事件归并到前两层目录，避免一次上传产生海量 dirty path。"""
-        try:
-            normalized_root = os.path.abspath(root_path)
-            normalized_path = os.path.abspath(absolute_path)
-            if os.path.normcase(
-                os.path.commonpath([normalized_root, normalized_path])
-            ) != os.path.normcase(normalized_root):
-                return normalized_path
-            relative = os.path.relpath(normalized_path, normalized_root)
-            parts = [] if relative == "." else relative.split(os.sep)
-            if len(parts) > MAX_WATCH_DEPTH:
-                return os.path.join(normalized_root, *parts[:MAX_WATCH_DEPTH])
-            return normalized_path
-        except (OSError, ValueError):
-            return absolute_path
+        """保留事件的真实范围；同批重复及父子路径由 _compress_paths 合并。"""
+        return os.path.abspath(absolute_path)
 
     def _restore_redis_dirty(self, library_id: str, root_path: str) -> None:
         try:

@@ -160,6 +160,7 @@ import { ExternalLink, Folder, FolderOpen, Loader2, Minimize2, RefreshCw, Trash2
 import { openVerificationPopup } from '../../utils/browserVerificationPopup'
 import { showSystemConfirm } from '../../composables/useSystemPrompt'
 import { useSubtitlePairingLog } from '../../composables/useSubtitlePairingLog'
+import { subtitlePairingKey, useSubtitlePairingRequests } from '../../composables/useSubtitlePairingRequests'
 import { buildSubtitleRuleCandidates } from '../../utils/subtitleRulePairs'
 import { aiSubtitleMatchApi, libraryApi, rjSubtitleApi, subtitleImportApi } from '../../api'
 import { runWithConcurrency } from '../../composables/useAsyncBatch'
@@ -401,8 +402,12 @@ const subtitleLastPairBuildMode = ref('')
 const subtitleManualPairs = ref([])
 const subtitleSelectedManualPairId = ref('')
 const subtitlePairApplying = ref(false)
-const { pairingLogs, logPairing, aiDiagnostics, capturePairingAudit } = useSubtitlePairingLog(() => subtitleInspectorInfo.value.subtitleDir)
-const subtitleAutoPairing = ref(false)
+const subtitlePairingContext = computed(() => subtitlePairingKey(subtitleInspectorInfo.value))
+const { pairingLogs, logPairing, aiDiagnostics, capturePairingAudit } = useSubtitlePairingLog(subtitlePairingContext)
+const { busy: subtitleAutoPairing, start: startSubtitlePairing } = useSubtitlePairingRequests(
+  subtitlePairingContext,
+  () => subtitleInspectorLoading.value
+)
 const subtitleAudioFilterMode = ref('all')
 const subtitleSubtitleFilterMode = ref('all')
 const TASK_STATUS_REFRESH_MS = 30000
@@ -1315,9 +1320,9 @@ async function inspectSubtitleTask(task, options = {}) {
     }
     const restored = restoreSubtitleTaskDraft(task.id)
     subtitleInspectorLoading.value = false
-    if (!restored) await buildAutoSubtitlePairs({ silent: true })
     skipTaskDraftPersistence = false
     persistSubtitleTaskDraft(task.id)
+    if (!restored) void buildAutoSubtitlePairs({ silent: true })
   } catch (error) {
     if (error instanceof TypeError && /parentNode/.test(error.message || '')) {
       console.warn('[subtitle-inspector] 忽略 Vue 过渡残留错误:', error.message)
@@ -1996,7 +2001,6 @@ function buildSubtitlePairFromAIMatch(match, audioByPath, subtitleByPath, subtit
 }
 
 async function buildAISubtitlePairs() {
-  if (subtitleAutoPairing.value) return false
   const audioList = [...subtitleInspectorAudioFiles.value]
   const subtitleList = [...subtitleInspectorSubtitleFiles.value]
   if (!audioList.length || !subtitleList.length) {
@@ -2004,12 +2008,12 @@ async function buildAISubtitlePairs() {
     return false
   }
 
-  const pairingContext = subtitleInspectorInfo.value.subtitleDir
-  subtitleAutoPairing.value = true
+  const pairing = startSubtitlePairing()
+  if (!pairing) return false
   logPairing(`AI 请求开始：${audioList.length} 条音频 / ${subtitleList.length} 个字幕；译名含义优先，轨号辅助，检查版本差异`)
   subtitleManualPairs.value = []
   const waitTimer = setInterval(() => {
-    if (pairingContext === subtitleInspectorInfo.value.subtitleDir) logPairing('正在等待模型返回配对结果…')
+    if (pairing.isCurrent()) logPairing('正在等待模型返回配对结果…')
   }, 10000)
   try {
     const data = await aiSubtitleMatchApi.preview({
@@ -2031,58 +2035,64 @@ async function buildAISubtitlePairs() {
       aiConfidenceThreshold: subtitleOptions.value.aiConfidenceThreshold
     })
 
-    if (pairingContext !== subtitleInspectorInfo.value.subtitleDir) return false
-    if (data?.status === 'disabled' || data?.status === 'skipped' || data?.status === 'failed' || data?.success === false) {
-      logPairing(`AI 配对失败：${data?.error?.message || data?.error?.title || data?.status || '未知错误'}`, 'error')
-      if (data?.error?.message) ElMessage.warning(`AI 配对不可用：${data.error.message}`)
-      else ElMessage.warning('AI 配对不可用')
-      return false
-    }
-
-    aiDiagnostics.value = data?.metadata?.ai_diagnostics || null
-    const audioByPath = new Map(audioList.map(item => [String(item.path || ''), item]))
-    const subtitleByPath = new Map(subtitleList.map(item => [String(item.path || ''), item]))
-    const subtitleByName = new Map()
-    subtitleList.forEach(item => {
-      const name = String(item.name || '')
-      if (name && !subtitleByName.has(name)) subtitleByName.set(name, item)
-    })
-
-    const pairs = []
-    const usedAudio = new Set()
-    const usedSubtitle = new Set()
-    for (const match of data?.match_result?.matches || []) {
-      const pair = buildSubtitlePairFromAIMatch(match, audioByPath, subtitleByPath, subtitleByName)
-      if (!pair || usedAudio.has(pair.audio_path) || usedSubtitle.has(pair.subtitle_path)) continue
-      usedAudio.add(pair.audio_path)
-      usedSubtitle.add(pair.subtitle_path)
-      pairs.push(pair)
-    }
-
-    for (const pair of pairs) logPairing(`${pair.audio_name} → ${pair.subtitle_name}；${pair.matchReason}`)
-    const result = data?.match_result || {}
-    logPairing(`AI 返回：${pairs.length} 组；未配音频 ${(result.unmatched_audio || []).length} 条，未配字幕 ${(result.unmatched_subtitles || []).length} 个`, pairs.length ? 'success' : 'warning')
-    for (const name of result.unmatched_audio || []) logPairing(`未配音频：${name}`, 'warning')
-    for (const name of result.unmatched_subtitles || []) logPairing(`未配字幕：${name}`, 'warning')
-    for (const reason of result.ai_validation_errors || []) logPairing(`配对校验：${reason}`, 'warning')
-    if (!pairs.length) {
-      ElMessage.warning('AI 没有生成可用配对草稿')
-      return false
-    }
-
-    subtitleManualPairs.value = pairs
-    subtitleLastPairBuildMode.value = 'ai'
-    subtitleSelectedManualPairId.value = pairs[0]?.id || ''
-    ElMessage.success(`AI 已生成 ${pairs.length} 组配对草稿`)
-    return true
+    return pairing.publish(() => deliverAISubtitlePairs(data, audioList, subtitleList))
   } catch (error) {
-    if (pairingContext === subtitleInspectorInfo.value.subtitleDir) logPairing(`AI 请求失败：${error.response?.data?.detail || error.message}`, 'error')
-    ElMessage.warning('AI 配对失败: ' + (error.response?.data?.detail || error.message))
-    return false
+    return pairing.publish(() => {
+      const detail = error.response?.data?.detail || error.message
+      logPairing(`AI 请求失败：${detail}`, 'error')
+      ElMessage.warning(`AI 配对失败: ${detail}`)
+      return false
+    })
   } finally {
     clearInterval(waitTimer)
-    subtitleAutoPairing.value = false
+    pairing.finish()
   }
+}
+
+function deliverAISubtitlePairs(data, audioList, subtitleList) {
+  if (data?.status === 'disabled' || data?.status === 'skipped' || data?.status === 'failed' || data?.success === false) {
+    logPairing(`AI 配对失败：${data?.error?.message || data?.error?.title || data?.status || '未知错误'}`, 'error')
+    if (data?.error?.message) ElMessage.warning(`AI 配对不可用：${data.error.message}`)
+    else ElMessage.warning('AI 配对不可用')
+    return false
+  }
+
+  aiDiagnostics.value = data?.metadata?.ai_diagnostics || null
+  const audioByPath = new Map(audioList.map(item => [String(item.path || ''), item]))
+  const subtitleByPath = new Map(subtitleList.map(item => [String(item.path || ''), item]))
+  const subtitleByName = new Map()
+  subtitleList.forEach(item => {
+    const name = String(item.name || '')
+    if (name && !subtitleByName.has(name)) subtitleByName.set(name, item)
+  })
+
+  const pairs = []
+  const usedAudio = new Set()
+  const usedSubtitle = new Set()
+  for (const match of data?.match_result?.matches || []) {
+    const pair = buildSubtitlePairFromAIMatch(match, audioByPath, subtitleByPath, subtitleByName)
+    if (!pair || usedAudio.has(pair.audio_path) || usedSubtitle.has(pair.subtitle_path)) continue
+    usedAudio.add(pair.audio_path)
+    usedSubtitle.add(pair.subtitle_path)
+    pairs.push(pair)
+  }
+
+  for (const pair of pairs) logPairing(`${pair.audio_name} → ${pair.subtitle_name}；${pair.matchReason}`)
+  const result = data?.match_result || {}
+  logPairing(`AI 返回：${pairs.length} 组；未配音频 ${(result.unmatched_audio || []).length} 条，未配字幕 ${(result.unmatched_subtitles || []).length} 个`, pairs.length ? 'success' : 'warning')
+  for (const name of result.unmatched_audio || []) logPairing(`未配音频：${name}`, 'warning')
+  for (const name of result.unmatched_subtitles || []) logPairing(`未配字幕：${name}`, 'warning')
+  for (const reason of result.ai_validation_errors || []) logPairing(`配对校验：${reason}`, 'warning')
+  if (!pairs.length) {
+    ElMessage.warning('AI 没有生成可用配对草稿')
+    return false
+  }
+
+  subtitleManualPairs.value = pairs
+  subtitleLastPairBuildMode.value = 'ai'
+  subtitleSelectedManualPairId.value = pairs[0]?.id || ''
+  ElMessage.success(`AI 已生成 ${pairs.length} 组配对草稿`)
+  return true
 }
 
 async function buildAutoSubtitlePairs({ silent = false } = {}) {
@@ -2896,6 +2906,7 @@ const subtitleWorkbenchStageCtx = computed(() => ({
 }))
 
 const subtitleWorkbenchCtx = computed(() => ({
+  subtitlePairingContext: subtitlePairingContext.value,
   activeSubtitleTaskProgressLogs: [...activeSubtitleTaskProgressLogs.value, ...pairingLogs.value],
   formatProgressLogTime: value => String(value || '').slice(11, 19),
   getProgressLogLevelLabel: level => ({ info: '信息', success: '成功', warning: '警告', error: '错误' }[level] || '信息'),

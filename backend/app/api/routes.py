@@ -468,7 +468,7 @@ from ..core.password_cleanup import get_cleanup_service
 from ..core.processed_archive_cleanup import get_processed_archive_cleanup_service
 from ..core.backup_zip_service import get_backup_zip_service
 from ..core.file_processor import get_file_processor
-from ..core.library_manager import get_library_manager, shutdown_library_manager_background_workers, SynologyError
+from ..core.library_manager import get_library_manager, shutdown_library_manager_background_workers, SynologyConfig, SynologyError
 from ..core.library_index import (
     get_library_index_service,
     get_library_index_mutation_service,
@@ -8791,6 +8791,117 @@ async def test_library_connection(request: Request):
         raise HTTPException(status_code=_synology_http_status(e), detail=f"库存连接测试失败: {str(e)}")
 
 
+class LibrarySetupFoldersRequest(BaseModel):
+    source: Literal["local", "synology_filestation"]
+    path: str = Field(default="", max_length=4096)
+    offset: int = Field(default=0, ge=0)
+    select: bool = False
+
+
+@app.post("/api/library/setup-folders")
+async def list_library_setup_folders(payload: LibrarySetupFoldersRequest):
+    from ..core.library_setup_paths import PAGE_SIZE, SetupPathError, local_setup_paths, synology_setup_path
+    from ..core.library_index._helpers import should_skip_name
+
+    try:
+        if payload.source == "local":
+            return await asyncio.to_thread(local_setup_paths, payload.path, payload.offset, select=payload.select)
+
+        path = synology_setup_path(payload.path)
+        profiles = get_config().storage.synology_profiles
+        if not profiles or not profiles[0].base_url.strip():
+            raise HTTPException(status_code=400, detail="请先配置并保存群晖连接")
+        manager = get_library_manager()
+        profile = profiles[0].model_dump(exclude={"id", "name"})
+        client = manager.get_cached_synology_client(SynologyConfig(**profile, root_path="/"))
+        if payload.select:
+            if path == "/":
+                raise SetupPathError("请选择一个群晖共享目录")
+            await client.list(path, offset=0, limit=1)
+            return {"platform": "synology", "path": path}
+
+        root = path == "/"
+        if root:
+            data = await client.list_share(offset=payload.offset, limit=PAGE_SIZE)
+        else:
+            data = await client.list(path, offset=payload.offset, limit=PAGE_SIZE)
+        items = (data.get("shares") or data.get("files") or []) if root else (data.get("files") or [])
+        folders = []
+        for item in items:
+            name = item.get("name")
+            if should_skip_name(name) or "/" in name or (not root and not item.get("isdir")):
+                continue
+            folders.append({"name": name, "path": f"{path.rstrip('/')}/{name}"})
+        offset = payload.offset + len(items)
+        total = data.get("total")
+        has_more = bool(items) and (offset < int(total) if total is not None else len(items) == PAGE_SIZE)
+        return {
+            "platform": "synology", "path": path, "parent": None if root else path.rsplit("/", 1)[0] or "/",
+            "selectable": not root, "folders": folders, "next_offset": offset if has_more else None,
+        }
+    except SetupPathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise HTTPException(status_code=404, detail="目录不存在或不是文件夹") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="后端没有权限访问该目录") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail="后端无法访问该位置") from exc
+    except SynologyError as exc:
+        raise HTTPException(status_code=_synology_http_status(exc), detail=str(exc)) from exc
+
+
+@app.post("/api/library/setup-pick-folder")
+async def pick_library_setup_folder():
+    from ..core.library_setup_paths import SetupPathError, local_setup_paths, pick_windows_folder
+
+    try:
+        selected = await asyncio.to_thread(pick_windows_folder)
+        if not selected:
+            return {"cancelled": True}
+        result = local_setup_paths(selected, 0, select=True)
+        return {"cancelled": False, **result}
+    except SetupPathError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/storage/directories/{directory_key}/contents")
+async def list_storage_directory_contents(directory_key: str, path: str = ""):
+    from ..core.storage_directory_browser import list_storage_directory
+    try:
+        return await asyncio.to_thread(list_storage_directory, directory_key, path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except NotADirectoryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/storage/directories/{directory_key}/delete")
+async def delete_storage_directory_items(directory_key: str, request: Request):
+    from ..core.storage_directory_browser import delete_storage_items
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("请求内容格式无效")
+        paths = data.get("paths") if isinstance(data.get("paths"), list) else []
+        return await asyncio.to_thread(
+            delete_storage_items,
+            directory_key,
+            paths,
+            confirmed=bool(data.get("confirmed", False)),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @app.get("/api/library/storage-info")
 async def get_library_storage_info(library_id: str, refresh: bool = False):
     try:
@@ -9260,7 +9371,7 @@ async def post_library_index_rebuild(request: LibraryIndexRebuildRequest):
 
 
 @app.get("/api/library/index/status")
-async def get_library_index_status(library_id: Optional[str] = None):
+def get_library_index_status(library_id: Optional[str] = None):
     """查询索引状态。
 
     - 传 library_id：返回单库状态；从未重建过会返回伪 idle 状态
@@ -11944,17 +12055,21 @@ async def batch_delete_library_browser_targets(request: Request):
     try:
         data = await request.json()
         raw_targets = data.get("targets") if isinstance(data.get("targets"), list) else []
+        filter_delete = data.get("filter_delete") is True
         for item in raw_targets:
             if not isinstance(item, dict):
                 continue
             library_id = str(item.get("library_id") or "").strip()
             path = str(item.get("path") or item.get("delete_path") or "").strip()
             if library_id and path:
-                targets.append({"library_id": library_id, "path": path})
+                target = {"library_id": library_id, "path": path}
+                if filter_delete:
+                    target["cleanup_root"] = str(item.get("cleanup_root") or "").strip()
+                targets.append(target)
         confirmed = data.get("confirmed", False)
         skip_activity_log = bool(data.get("skip_activity_log"))
         batch_id = str(data.get("batch_id") or "").strip() or (str(uuid.uuid4()) if confirmed else "")
-        skip_index_mutation = bool(data.get("skip_index_mutation"))
+        skip_index_mutation = filter_delete or bool(data.get("skip_index_mutation"))
         if not targets:
             raise HTTPException(status_code=400, detail="路径列表不能为空")
         manager = get_library_manager()
@@ -11993,6 +12108,7 @@ async def batch_delete_library_browser_targets(request: Request):
                 targets,
                 confirmed=confirmed,
                 skip_index_mutation=skip_index_mutation or prepared is not None,
+                **({"filter_delete": True} if filter_delete else {}),
             )
             audit_results = result.pop("audit_results", [])
             if confirmed:
@@ -12010,7 +12126,7 @@ async def batch_delete_library_browser_targets(request: Request):
                 result["batch_id"] = batch_id
             if skip_index_mutation:
                 queued_by_library: dict[str, list[dict[str, Any]]] = {}
-                for item in success_targets:
+                for item in [*success_targets, *(result.get("cleaned_dirs") or [])]:
                     if not isinstance(item, dict):
                         continue
                     library_id = str(item.get("library_id") or "").strip()
@@ -12020,6 +12136,8 @@ async def batch_delete_library_browser_targets(request: Request):
                     effect = planned_effects_by_target.get(
                         (library_id, os.path.normcase(os.path.abspath(path)))
                     )
+                    if effect is None and manager.get_library_definition(library_id).type == "local":
+                        effect = {"scope": "subtree"}
                     if effect is None:
                         continue
                     queued_by_library.setdefault(library_id, []).append({
