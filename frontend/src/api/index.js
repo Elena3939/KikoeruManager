@@ -175,6 +175,11 @@ export const taskApi = {
 }
 
 export const taskCenterApi = {
+  runningSnapshot: async () => {
+    const response = await apiClient.get('/task-center/running-snapshot')
+    return response.data
+  },
+
   overview: async (params = {}) => {
     const response = await apiClient.get('/task-center/overview', { params })
     return response.data

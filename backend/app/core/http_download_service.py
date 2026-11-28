@@ -19,6 +19,8 @@ import subprocess
 import tempfile
 import threading
 import time
+from weakref import WeakValueDictionary
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
@@ -47,6 +49,79 @@ _MEGA_TRANSFERS = 0
 _MEGA_IDLE_TASK = None
 _MEGA_ACTIVE_TASKS = 0
 _MEGA_SERVER_USED = False
+_MEGA_SPEED_SAMPLE_SECONDS = 2.0
+_MEGA_CHECKPOINT_BYTES = 64 * 1024 * 1024
+_MEGA_PATH_LOCKS = WeakValueDictionary()
+
+
+def _mega_file_stamp(path: Path) -> list[int]:
+    info = path.stat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _write_mega_checkpoint(path: Path, identity: str, phase: str, payload: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as output:
+            tmp = Path(output.name)
+            output.write(json.dumps([identity, phase, _mega_file_stamp(payload)]).encode())
+            output.flush()
+            os.fsync(output.fileno())
+        tmp.replace(path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _matches_mega_checkpoint(path: Path, identity: str, phase: str, payload: Path) -> bool:
+    try:
+        return json.loads(path.read_bytes()) == [identity, phase, _mega_file_stamp(payload)]
+    except (OSError, ValueError):
+        return False
+
+
+def _mega_checkpoint_for(info, destination: Path) -> tuple[Path, str]:
+    path_key = hashlib.sha256(os.fsencode(os.path.normcase(destination.name))).hexdigest()
+    checkpoint = destination.parent / ".mega-download-state" / f"{path_key}.json"
+    # 只保存摘要；断点须绑定到 MEGA 节点、密钥和远端长度。
+    identity = hashlib.sha256(
+        json.dumps([info.handle, info.size, list(info.key.raw_words)]).encode()
+    ).hexdigest()
+    return checkpoint, identity
+
+
+async def _persist_mega_partial(output, written: int, checkpoint: Path, identity: str, part: Path) -> None:
+    def persist() -> None:
+        output.truncate(written)
+        output.flush()
+        os.fsync(output.fileno())
+        _write_mega_checkpoint(checkpoint, identity, "partial", part)
+
+    # 取消时等刷盘结束后再关闭文件，避免后台线程继续访问句柄。
+    worker = asyncio.create_task(asyncio.to_thread(persist))
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await worker
+        raise
+
+
+@dataclass
+class _MegaSpeedSample:
+    at: Optional[float] = None
+    downloaded: int = 0
+    speed: int = 0
+
+    def update(self, downloaded: int, *, baseline: bool = False) -> int:
+        now = time.monotonic()
+        if self.at is None or baseline or downloaded < self.downloaded:
+            # 首次回调包含已有断点。后续回调可能在同一轮集中交付多个 16 MiB 分片。
+            self.at, self.downloaded, self.speed = now, downloaded, 0
+        elif now - self.at >= _MEGA_SPEED_SAMPLE_SECONDS:
+            self.speed = int((downloaded - self.downloaded) / (now - self.at))
+            self.at, self.downloaded = now, downloaded
+        return self.speed
 
 
 @contextlib.asynccontextmanager
@@ -74,6 +149,9 @@ _BLOCKED_HOST_HINTS = {"tranfile.com", "transfernow.net"}
 _PIKPAK_HOST_HINTS = {"mypikpak.com", "www.mypikpak.com", "drive.mypikpak.com"}
 _GOFILE_HOST_HINTS = {"gofile.io", "www.gofile.io"}
 _TRANSFERIT_HOST_HINTS = {"transfer.it", "www.transfer.it"}
+_TRANSFERIT_SPEED_WINDOW_SECONDS = 45.0
+_TRANSFERIT_MIN_SPEED = 64 * 1024
+_TRANSFERIT_FINISH_TAIL_BYTES = 256 * 1024
 _ONEDRIVE_HOST_HINTS = {"1drv.ms", "onedrive.live.com", "onedrive.com"}
 _GOOGLE_DRIVE_HOST_HINTS = {"drive.google.com", "docs.google.com", "drive.usercontent.google.com"}
 _MEGA_HOST_HINTS = {"mega.nz", "www.mega.nz", "mega.io", "www.mega.io"}
@@ -217,6 +295,10 @@ class HttpDownloadError(ValueError):
 
 class _TransferitDownloadAbort(RuntimeError):
     """内部控制异常：用于从 transferit-py 的同步流式回调里中止下载。"""
+
+
+class _TransferitSlowDownload(RuntimeError):
+    """传输持续低速，需要保留已下载内容并续传。"""
 
 
 class HttpDownloadRpcError(HttpDownloadError):
@@ -436,6 +518,7 @@ class HttpDownloadService:
         self._daemon: Optional[Aria2Daemon] = None
         self._daemon_lock = asyncio.Lock()
         self._task_gids: Dict[str, List[str]] = {}
+        self._cancel_cleanup_tasks: Dict[str, asyncio.Task] = {}
         self._aria2_progress_state: Dict[str, tuple[int, float]] = {}
         self._active_download_tasks: Dict[str, asyncio.Task] = {}
         self._rpc_id = 0
@@ -2065,6 +2148,111 @@ class HttpDownloadService:
             "nodes": nodes,
         }
 
+    async def _download_mega_chunks(
+        self, downloader, info, destination: Path, *, progress=None, replace_existing=False, cleanup_row=None,
+    ) -> bool:
+        """返回是否实际写入成品；同一路径的断点和发布操作串行。"""
+        lock_key = os.path.normcase(os.path.realpath(destination))
+        lock = _MEGA_PATH_LOCKS.get(lock_key)
+        if lock is None:
+            lock = _MEGA_PATH_LOCKS[lock_key] = asyncio.Lock()
+        async with lock:
+            return await self._download_mega_chunks_locked(
+                downloader, info, destination, progress, replace_existing, cleanup_row,
+            )
+
+    async def _download_mega_chunks_locked(
+        self, downloader, info, destination: Path, progress, replace_existing: bool, cleanup_row,
+    ) -> bool:
+        from mega_client.exceptions import MegaDownloadError
+        from mega_client.progress import emit_async_progress
+
+        part = destination.with_suffix(destination.suffix + ".part")
+        checkpoint, identity = _mega_checkpoint_for(info, destination)
+        if destination.exists() or destination.is_symlink():
+            if not replace_existing or not destination.is_file() or destination.is_symlink():
+                raise HttpDownloadError("Mega 目标文件已存在，请选择重命名冲突策略")
+            if _matches_mega_checkpoint(checkpoint, identity, "complete", destination):
+                return False
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if cleanup_row is not None:
+            paths = cleanup_row.setdefault("cleanup_paths", [])
+            paths.extend(path for path in (str(part), str(checkpoint)) if path not in paths)
+        existing = 0
+        if not part.is_symlink() and _matches_mega_checkpoint(checkpoint, identity, "partial", part):
+            existing = part.stat().st_size
+        else:
+            # 旧版 .part 的文件长度可能跨过未写入的分片。
+            part.unlink(missing_ok=True)
+            with part.open("xb"):
+                pass
+        await emit_async_progress(progress, existing, info.size)
+
+        chunk_size = max(16, int(downloader.chunk_size) // 16 * 16)
+        ranges = iter((start, min(info.size, start + chunk_size))
+                      for start in range(existing, info.size, chunk_size))
+        pending = deque()
+
+        def submit() -> None:
+            bounds = next(ranges, None)
+            if bounds is not None:
+                start, end = bounds
+                pending.append((start, end, asyncio.create_task(
+                    downloader._fetch_decrypted_range(info, start, end),
+                    name="mega-download-chunk",
+                )))
+
+        written = saved = existing
+        try:
+            for _ in range(max(1, int(downloader.parallelism))):
+                submit()
+            with part.open("r+b") as output:
+                output.seek(existing)
+                try:
+                    while pending:
+                        start, end, worker = pending[0]
+                        chunk = await worker
+                        if len(chunk) != end - start:
+                            raise MegaDownloadError(f"Mega 分片大小校验失败：实际 {len(chunk)}，预期 {end - start}")
+                        if output.write(chunk) != len(chunk):
+                            raise MegaDownloadError("Mega 分片写入不完整")
+                        written = end
+                        del chunk
+                        pending.popleft()
+                        del worker
+                        submit()
+                        if written - saved >= _MEGA_CHECKPOINT_BYTES:
+                            await _persist_mega_partial(output, written, checkpoint, identity, part)
+                            saved = written
+                        await emit_async_progress(progress, end, info.size)
+                finally:
+                    if written != saved:
+                        # 写入异常留下的半个分片不计入断点。
+                        await _persist_mega_partial(output, written, checkpoint, identity, part)
+        finally:
+            # 必须在外层关闭 HTTP 客户端、删除下载文件之前等待所有请求退出。
+            workers = [worker for _, _, worker in pending]
+            for worker in workers:
+                if not worker.done():
+                    worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+        if written != info.size or part.stat().st_size != info.size:
+            raise MegaDownloadError("Mega 下载文件大小与远端不一致")
+        if replace_existing:
+            part.replace(destination)
+        else:
+            try:
+                os.link(part, destination)
+            except FileExistsError as exc:
+                raise HttpDownloadError("Mega 目标文件已存在，请选择重命名冲突策略") from exc
+            part.unlink()
+        if cleanup_row is not None:
+            paths = cleanup_row["cleanup_paths"]
+            if str(destination) not in paths:
+                paths.append(str(destination))
+        _write_mega_checkpoint(checkpoint, identity, "complete", destination)
+        return True
+
     async def _download_mega_folder_item(
         self,
         item: Dict[str, Any],
@@ -2095,8 +2283,6 @@ class HttpDownloadService:
 
         total_bytes = sum(int(node.get("size") or 0) for node in files)
         completed_bytes = 0
-        last_at = time.monotonic()
-        last_done = 0
         async with httpx.AsyncClient(
             proxy=proxy,
             timeout=90,
@@ -2124,30 +2310,20 @@ class HttpDownloadService:
                             path_parts.insert(0, str(parent_node.get("name") or "mega-folder"))
                         parent = str(parent_node.get("parent") or "")
                     destination = final_root.joinpath(*path_parts)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
                     expected_size = int(node["size"])
-                    if destination.is_file() and destination.stat().st_size == expected_size:
-                        stale_part = destination.with_suffix(destination.suffix + ".part")
-                        if stale_part.exists():
-                            stale_part.unlink()
+                    file_info = FileInfo(
+                        name=str(node["name"]),
+                        size=expected_size,
+                        download_url="",
+                        key=node["key"],
+                        handle=str(node["handle"]),
+                        attributes=dict(node.get("attributes") or {}),
+                    )
+                    checkpoint, identity = _mega_checkpoint_for(file_info, destination)
+                    if not destination.is_symlink() and _matches_mega_checkpoint(
+                        checkpoint, identity, "complete", destination,
+                    ):
                         completed_bytes += expected_size
-                        last_done = completed_bytes
-                        last_at = time.monotonic()
-                        if progress_callback is not None:
-                            progress_callback({
-                                "gid": str(item.get("gid") or ""),
-                                "name": node["name"],
-                                "relative_path": str(destination.relative_to(final_root)).replace("\\", "/"),
-                                "local_path": str(destination),
-                                "url": item.get("masked_url") or self._mask_url(raw_url),
-                                "source": "mega",
-                                "status": "completed",
-                                "downloaded": completed_bytes,
-                                "total": total_bytes,
-                                "size": expected_size,
-                                "progress": min(99, int(completed_bytes / max(1, total_bytes) * 100)),
-                                "speed_bytes_per_sec": 0,
-                            })
                         continue
                     download_response = (await client._api(
                         [{"a": "g", "g": 1, "n": str(node["handle"])}],
@@ -2156,21 +2332,17 @@ class HttpDownloadService:
                     download_url = str(download_response.get("g") or "")
                     if not download_url:
                         raise HttpDownloadError(f"Mega 文件缺少下载地址：{node.get('name')}")
-                    file_info = FileInfo(
-                        name=str(node["name"]),
-                        size=expected_size,
-                        download_url=download_url,
-                        key=node["key"],
-                        handle=str(node["handle"]),
-                        attributes=dict(node.get("attributes") or {}),
-                    )
+                    file_info.download_url = download_url
+
+                    speed_sample = _MegaSpeedSample()
 
                     async def on_progress(done: int, size: int, *, node=node):
-                        nonlocal completed_bytes, last_at, last_done
+                        if task is not None:
+                            await task.wait_if_paused()
+                            if task.is_cancelled():
+                                raise asyncio.CancelledError()
                         current_total = completed_bytes + int(done)
-                        now = time.monotonic()
-                        speed = int(max(0, current_total - last_done) / max(0.001, now - last_at))
-                        last_done, last_at = current_total, now
+                        speed = speed_sample.update(int(done))
                         if progress_callback is not None:
                             progress_callback({
                                 "gid": str(item.get("gid") or ""),
@@ -2187,12 +2359,15 @@ class HttpDownloadService:
                                 "speed_bytes_per_sec": speed,
                             })
 
-                    await downloader.download(
-                        file_info,
+                    wrote_file = await self._download_mega_chunks(
+                        downloader, file_info,
                         destination,
                         progress=on_progress,
-                        resume=True,
+                        replace_existing=True,
+                        cleanup_row=item.get("_cleanup_row"),
                     )
+                    if not wrote_file:
+                        await on_progress(expected_size, expected_size)
                     completed_bytes += expected_size
         return {
             "gid": str(item.get("gid") or ""),
@@ -2233,22 +2408,20 @@ class HttpDownloadService:
         final_path.parent.mkdir(parents=True, exist_ok=True)
         proxy = self._proxy_url("mega") or None
         expected = int(item.get("size_bytes") or 0)
-        last_at = time.monotonic()
-        last_done = 0
+        speed_sample = _MegaSpeedSample()
 
         async with httpx.AsyncClient(proxy=proxy, timeout=90, trust_env=False) as http_client:
             async with AsyncMegaClient(http_client=http_client) as client:
                 info = await client.get_file_info(raw_url)
+                if expected > 0 and info.size != expected:
+                    raise HttpDownloadError("Mega 文件大小在下载前发生变化，请重新解析链接")
 
                 async def on_progress(done: int, size: int):
-                    nonlocal last_at, last_done
                     if task is not None:
                         await task.wait_if_paused()
                         if task.is_cancelled():
                             raise asyncio.CancelledError()
-                    now = time.monotonic()
-                    speed = int(max(0, int(done) - last_done) / max(0.001, now - last_at))
-                    last_done, last_at = int(done), now
+                    speed = speed_sample.update(int(done))
                     if progress_callback is not None:
                         progress_callback({
                             "gid": str(item.get("gid") or ""),
@@ -2274,7 +2447,11 @@ class HttpDownloadService:
                         int(self._config().max_connection_per_server),
                     )),
                 )
-                await downloader.download(info, final_path, progress=on_progress, resume=True)
+                wrote_file = await self._download_mega_chunks(
+                    downloader, info, final_path, progress=on_progress,
+                    replace_existing=bool(item.get("mega_managed_target")),
+                    cleanup_row=item.get("_cleanup_row"),
+                )
         downloaded = final_path.stat().st_size if final_path.is_file() else 0
         if expected > 0 and downloaded != expected:
             raise HttpDownloadError(f"Mega 下载文件大小校验失败：实际 {downloaded} bytes，预期 {expected} bytes")
@@ -2291,6 +2468,7 @@ class HttpDownloadService:
             "total": expected or downloaded,
             "size": expected or downloaded,
             "speed_bytes_per_sec": 0,
+            "existing_file_reused": not wrote_file,
         }
 
     async def _mega_metadata(self, raw_url: str) -> Dict[str, Any]:
@@ -2435,13 +2613,16 @@ class HttpDownloadService:
                     task=task,
                     progress_callback=progress_callback,
                 )
-        if os.path.exists(final_path):
+        managed_target = bool(item.get("mega_managed_target"))
+        if os.path.exists(final_path) and not managed_target:
             raise HttpDownloadError("Mega 目标文件已存在，请选择重命名冲突策略")
         try:
             from mega_client.crypto import decode_file_key
             from mega_client.parser import parse_mega_url
             decode_file_key(parse_mega_url(url).key)
         except Exception:
+            if managed_target:
+                raise HttpDownloadError("Mega 链接无法校验，不能续传链接表文件") from None
             # 兼容旧版 MEGAcmd 可识别但新客户端无法解析的链接。
             pass
         else:
@@ -2514,11 +2695,12 @@ class HttpDownloadService:
                         with contextlib.suppress(Exception):
                             await submission
                         raise
-                last_bytes, last_at = 0, time.monotonic()
+                speed_sample = _MegaSpeedSample()
+                last_bytes = 0
                 paused = False
                 missing_since = time.monotonic()
-                last_change_at = last_at
-                last_stall_log = last_at
+                last_change_at = missing_since
+                last_stall_log = missing_since
                 last_state = ""
                 while True:
                     transfer = await find_transfer()
@@ -2548,7 +2730,7 @@ class HttpDownloadService:
                     total = int(item.get("size_bytes") or 0)
                     downloaded = int(total * percent / 100)
                     now = time.monotonic()
-                    speed = int(max(0, downloaded - last_bytes) / max(now - last_at, 0.001))
+                    speed = speed_sample.update(downloaded, baseline=paused)
                     if downloaded != last_bytes:
                         last_change_at = now
                     elif not paused and now - last_change_at >= 60 and now - last_stall_log >= 60:
@@ -2557,7 +2739,7 @@ class HttpDownloadService:
                             task_key, last_state, downloaded, total, now - last_change_at,
                         )
                         last_stall_log = now
-                    last_bytes, last_at = downloaded, now
+                    last_bytes = downloaded
                     if progress_callback is not None:
                         progress_callback({
                             "gid": str(item.get("gid") or ""), "name": item.get("filename"),
@@ -2588,6 +2770,8 @@ class HttpDownloadService:
                     except FileExistsError as exc:
                         raise HttpDownloadError("Mega 目标文件已存在，请选择重命名冲突策略") from exc
                     os.unlink(str(candidates[0]))
+                    if (cleanup_row := item.get("_cleanup_row")) is not None:
+                        cleanup_row["cleanup_owned"] = True
                 finished = True
             finally:
                 if submitted and not tag and not finished:
@@ -6405,7 +6589,10 @@ class HttpDownloadService:
                 "size": existing_size,
                 "speed_bytes_per_sec": 0,
                 "file_id": item.get("file_id", ""),
+                "existing_file_reused": True,
             }
+        if (cleanup_row := item.get("_cleanup_row")) is not None:
+            cleanup_row["cleanup_owned"] = True
         cfg = self._config()
         connect_timeout = max(10, int(getattr(cfg, "connect_timeout_seconds", 15) or 15))
         read_timeout = max(30, int(getattr(cfg, "timeout_seconds", 60) or 60))
@@ -6650,6 +6837,26 @@ class HttpDownloadService:
         filename = self._sanitize_filename(item.get("filename") or os.path.basename(final_path) or "transferit-download")
         relative_path = str(item.get("relative_path") or filename).replace("\\", "/")
         expected_size = int(item.get("size_bytes") or item.get("total") or item.get("size") or 0)
+        cleanup_row = item.get("_cleanup_row")
+        if (
+            expected_size > 0 and os.path.isfile(final_path)
+            and os.path.getsize(final_path) == expected_size
+        ):
+            return {
+                "gid": item.get("gid"),
+                "name": filename,
+                "relative_path": relative_path,
+                "local_path": final_path,
+                "source": "transferit",
+                "status": "completed",
+                "progress": 100,
+                "downloaded": expected_size,
+                "total": expected_size,
+                "size": expected_size,
+                "existing_file_reused": True,
+            }
+        if cleanup_row is not None:
+            cleanup_row["cleanup_owned"] = True
         self._quarantine_incomplete_transferit_final(final_path, expected_size)
         gid = f"transferit:{self._transferit_row_identity(item) or item.get('share_id') or filename}"
         row = {
@@ -6673,7 +6880,6 @@ class HttpDownloadService:
         read_timeout = max(30, int(getattr(cfg, "timeout_seconds", 60) or 60))
         retry_count = max(1, int(getattr(cfg, "retry_count", 5) or 5))
         retry_wait = max(0, int(getattr(cfg, "retry_wait_seconds", 5) or 5))
-        stall_timeout = max(read_timeout * 2, 120)
         proxy = self._proxy_url("transferit") or None
 
         progress_queue: asyncio.Queue = asyncio.Queue()
@@ -6687,7 +6893,10 @@ class HttpDownloadService:
             except RuntimeError:
                 pass
 
+        attempt_rate = 0.0
+
         def run_download_once(download_proxy: Optional[str]) -> str:
+            nonlocal attempt_rate
             client = self._transferit_api_client()
             if not hasattr(client, "api") or not hasattr(getattr(client, "api", None), "fetch_transfer") or not hasattr(getattr(client, "api", None), "get_download_url"):
                 password = self._transferit_password(raw_url)
@@ -6721,7 +6930,12 @@ class HttpDownloadService:
                         resolved_final_path = final_path
                         if item.get("metadata_fallback"):
                             resolved_final_path = os.path.join(target_dir, self._sanitize_filename(staged_path.name))
-                        return self._publish_transferit_download(staged_path, resolved_final_path, expected_size)
+                        if abort_event.is_set():
+                            raise _TransferitDownloadAbort("Transfer.it 下载已取消")
+                        published = self._publish_transferit_download(staged_path, resolved_final_path, expected_size)
+                        if cleanup_row is not None:
+                            cleanup_row.setdefault("cleanup_paths", []).append(published)
+                        return published
                 finally:
                     self._close_transferit_client(client)
 
@@ -6779,7 +6993,6 @@ class HttpDownloadService:
                 nonce = a32_to_bytes(selected.key[4:6])
                 started_at = time.monotonic()
                 last_emit_at = 0.0
-                last_progress_at = started_at
                 resume_offset = self._transferit_resume_offset(tmp_path, total_size)
                 written = resume_offset
                 speed_sample_at = started_at
@@ -6841,18 +7054,28 @@ class HttpDownloadService:
                             raise HttpDownloadError(f"Transfer.it 续传偏移不匹配: local={resume_offset}, remote={content_range or 'unknown'}")
                     elif response.status_code != 200:
                         raise HttpDownloadError(f"Transfer.it 续传响应异常: HTTP {response.status_code}")
+                    window_at = body_started_at = speed_sample_at = time.monotonic()
+                    window_bytes = body_start_bytes = speed_sample_bytes = written
                     with tmp_path.open("ab" if resume_offset > 0 else "wb") as target:
-                        for chunk in response.iter_bytes(1024 * 1024):
+                        # 保留输入流自然块大小，低速检测和落盘不等攒满 1 MiB。
+                        for chunk in response.iter_bytes(None):
                             if abort_event.is_set():
                                 raise _TransferitDownloadAbort("Transfer.it 下载已取消")
                             if not chunk:
-                                if time.monotonic() - last_progress_at > stall_timeout:
-                                    raise TimeoutError(f"Transfer.it 下载 {stall_timeout}s 无进度")
                                 continue
                             target.write(cipher.decrypt(chunk))
                             written += len(chunk)
-                            last_progress_at = time.monotonic()
-                            now = last_progress_at
+                            now = time.monotonic()
+                            if now - body_started_at >= 1.0:
+                                attempt_rate = (written - body_start_bytes) / (now - body_started_at)
+                            if now - window_at >= _TRANSFERIT_SPEED_WINDOW_SECONDS:
+                                rate = (written - window_bytes) / (now - window_at)
+                                if rate < _TRANSFERIT_MIN_SPEED and (
+                                    not total_size or total_size - written > _TRANSFERIT_FINISH_TAIL_BYTES
+                                ):
+                                    attempt_rate = rate
+                                    raise _TransferitSlowDownload(f"持续低速 {rate / 1024:.1f} KiB/s")
+                                window_at, window_bytes = now, written
                             if now - last_emit_at >= 0.8:
                                 last_emit_at = now
                                 speed_window = max(now - speed_sample_at, 0.001)
@@ -6918,21 +7141,27 @@ class HttpDownloadService:
                     if inspect.isawaitable(result):
                         await result
 
+        download_proxy = proxy
+        route_rates: Dict[Optional[str], float] = {}
         for attempt in range(retry_count):
             abort_event.clear()
+            attempt_rate = 0.0
             if task:
                 await task.wait_if_paused()
                 if task.is_cancelled():
                     raise asyncio.CancelledError()
             try:
-                download_proxy = proxy if not proxy or attempt % 2 == 0 else None
                 worker = asyncio.create_task(asyncio.to_thread(run_download_once, download_proxy))
                 watcher = asyncio.create_task(drain_progress(worker))
                 try:
-                    downloaded_path = await worker
+                    downloaded_path = await asyncio.shield(worker)
                 finally:
                     abort_event.set()
-                    await watcher
+                    try:
+                        await watcher
+                    finally:
+                        # 线程仍可能在写文件；等它退出后才允许取消流程清理。
+                        await asyncio.gather(worker, return_exceptions=True)
                 break
             except _TransferitDownloadAbort as exc:
                 pause_event = getattr(task, "_pause_event", None) if task else None
@@ -6951,8 +7180,18 @@ class HttpDownloadService:
                     "proxy" if download_proxy else "direct",
                     self._sanitize_error(exc),
                 )
-                if not self._is_transferit_transient_error(exc):
+                slow = isinstance(exc, _TransferitSlowDownload)
+                if not slow and not self._is_transferit_transient_error(exc):
                     raise
+                if proxy:
+                    alternate = None if download_proxy else proxy
+                    route_rates[download_proxy] = attempt_rate
+                    if slow:
+                        # 未测过的线路先试；都慢时优先重连实测速率较高的线路。
+                        if alternate not in route_rates or route_rates[alternate] > attempt_rate:
+                            download_proxy = alternate
+                    elif attempt_rate < _TRANSFERIT_MIN_SPEED:
+                        download_proxy = alternate
             if attempt < retry_count - 1:
                 if retry_wait:
                     await asyncio.sleep(retry_wait)
@@ -7031,7 +7270,7 @@ class HttpDownloadService:
             if not cleanup_result or str(cleanup_result.get("status") or "") not in {"completed", "skipped"}:
                 with contextlib.suppress(Exception):
                     await self._cleanup_task_pikpak_transfers(task)
-            if task_id:
+            if task_id and not task.is_cancelled():
                 with contextlib.suppress(Exception):
                     await self._remove_task_gids(task_id)
             if task_id and self._active_download_tasks.get(task_id) is current_task:
@@ -7063,12 +7302,12 @@ class HttpDownloadService:
             remote_size = int(remote.get("size_bytes") or 0)
             sheet_size = int(file["size_bytes"] or 0)
             if remote.get("filename") != file["name"]:
-                raise HttpDownloadError(f"链接库文件名与 MEGA 不一致：{file['name']}")
+                raise HttpDownloadError(f"妙蛙种子库文件名与 MEGA 不一致：{file['name']}")
             if remote_size <= 0:
                 raise HttpDownloadError(f"MEGA 未返回有效文件大小：{file['name']}")
             if sheet_size > 0 and remote_size != sheet_size:
                 logger.warning(
-                    "[链接库下载] 清单大小与 MEGA 不一致，采用 MEGA 实际大小 "
+                    "[妙蛙种子库下载] 清单大小与 MEGA 不一致，采用 MEGA 实际大小 "
                     "file=%s sheet_size=%s mega_size=%s",
                     file["name"],
                     sheet_size,
@@ -7077,15 +7316,13 @@ class HttpDownloadService:
             save_name = file.get("save_name", file["name"])
             target = self._resolve_target(save_name, folder, "resume")
             if target["filename"] != save_name:
-                raise HttpDownloadError(f"链接库保存文件名不能安全落盘：{save_name}")
-            # 路径绑定修订和完整候选组合；MEGA 暂存完成后才原子落到 final_path。
-            already = (os.path.isfile(target["final_path"])
-                       and os.path.getsize(target["final_path"]) == remote_size)
+                raise HttpDownloadError(f"妙蛙种子库保存文件名不能安全落盘：{save_name}")
+            # 该路径由修订及选中文件组合独占，可在验证失败后原子替换旧成品。
             masked = self._mask_url(file["url"])
             items.append({**target, "ok": True, "url": file["url"], "original_url": file["url"],
                           "masked_url": masked, "source": "mega", "kind": "file",
                           "size_bytes": remote_size, "file_id": file["id"],
-                          "already_completed": already, "resumable": True})
+                          "mega_managed_target": True, "resumable": True})
         return {"items": items, "source_modes": ["mega"], "resolved_urls": [], "source_items": []}
 
     async def _start_download_task_inner(self, task) -> Dict[str, Any]:
@@ -7244,10 +7481,12 @@ class HttpDownloadService:
 
         os.makedirs(download_root, exist_ok=True)
         gids: List[str] = []
+        self._task_gids[task.id] = gids
         gofile_paused_gids: List[str] = []
         gofile_max_active_files = self._gofile_max_active_files()
         gofile_submitted_count = 0
         download_files = []
+        task.task_metadata.update(download_root=download_root, download_files=download_files)
         total_bytes = 0
         existing_aria2_count = 0
         for item in google_drive_items:
@@ -7287,7 +7526,21 @@ class HttpDownloadService:
                 if gofile_submitted_count >= gofile_max_active_files:
                     options["pause"] = "true"
                 gofile_submitted_count += 1
-            gid = await self._rpc_call("aria2.addUri", [[item["url"]], options])
+            # RPC 在后台线程提交；先登记 GID 和文件，取消时才能收回正在提交的项。
+            gid = secrets.token_hex(8)
+            options["gid"] = gid
+            gids.append(gid)
+            submitted = asyncio.create_task(self._rpc_call("aria2.addUri", [[item["url"]], options]))
+            try:
+                confirmed_gid = str(await asyncio.shield(submitted))
+            except asyncio.CancelledError:
+                result, = await asyncio.gather(submitted, return_exceptions=True)
+                if not isinstance(result, BaseException):
+                    gids[-1] = gid = str(result)
+                download_files.append({"gid": gid, "local_path": item["final_path"]})
+                raise
+            if confirmed_gid != gid:
+                gids[-1] = gid = confirmed_gid
             logger.info(
                 "[HTTP下载诊断] 已提交 task_id=%s gid=%s 平台=%s 路由=%s "
                 "分片=%s 单服连接=%s 最小分片=%s 文件分配=%s 分片策略=%s 暂停排队=%s",
@@ -7297,7 +7550,6 @@ class HttpDownloadService:
                 options.get("min-split-size"), options.get("file-allocation"),
                 options.get("stream-piece-selector"), options.get("pause", "false"),
             )
-            gids.append(str(gid))
             if str(item.get("source") or "").strip().lower() == "gofile" and options.get("pause") == "true":
                 gofile_paused_gids.append(str(gid))
             total_bytes += int(item.get("size_bytes") or 0)
@@ -7369,7 +7621,6 @@ class HttpDownloadService:
                 "file_id": item.get("file_id", ""),
             })
 
-        self._task_gids[task.id] = gids
         task.task_metadata.update({
             "resolved_urls": resolved_urls,
             "source_items": [
@@ -7400,6 +7651,12 @@ class HttpDownloadService:
         task.output_path = download_root
         task.task_metadata["final_output_path"] = download_root
         submit_parts = []
+        native_rows = {
+            row["gid"]: row for row in download_files
+            if row.get("source") in {"google_drive", "transferit", "mega"}
+        }
+        for row in native_rows.values():
+            row["cleanup_owned"] = False
         if google_drive_items:
             submit_parts.append(f"{len(google_drive_items)} 个 Google Drive 下载")
         if gids:
@@ -7465,7 +7722,7 @@ class HttpDownloadService:
             return runtime
 
         google_last_log_at = 0.0
-        transfer_last_log_at = 0.0
+        transfer_last_emit_at = float("-inf")
 
         def handle_google_progress(row: Dict[str, Any]) -> None:
             nonlocal google_last_log_at
@@ -7477,29 +7734,28 @@ class HttpDownloadService:
                 task.update_progress(task.progress, f"下载中 {runtime.get('completed_files', 0)}/{len(download_files)}")
 
         def handle_transfer_progress(row: Dict[str, Any]) -> None:
-            nonlocal transfer_last_log_at
+            nonlocal transfer_last_emit_at
             merge_download_row(row)
-            runtime = refresh_download_runtime()
+            with task._set_state_silent():
+                refresh_download_runtime()
             now = time.monotonic()
-            if now - transfer_last_log_at > 5:
-                transfer_last_log_at = now
-                task.update_progress(task.progress, f"下载中 {runtime.get('completed_files', 0)}/{len(download_files)}")
+            if now - transfer_last_emit_at >= 1.0:
+                transfer_last_emit_at = now
+                task.touch_metadata("download_runtime")
 
         if google_drive_items:
             for index, item in enumerate(google_drive_items, start=1):
                 await task.wait_if_paused()
                 if task.is_cancelled():
-                    await self.cancel_task(task.id)
                     raise asyncio.CancelledError()
                 task.current_step = f"下载 Google Drive {index}/{len(google_drive_items)}"
                 task.update_progress(max(task.progress, 3), task.current_step)
                 try:
-                    row = await self._download_google_drive_item(item, task=task, progress_callback=handle_google_progress)
+                    row = await self._download_google_drive_item(
+                        dict(item, _cleanup_row=native_rows[item["gid"]]), task=task, progress_callback=handle_google_progress,
+                    )
                     google_success_files.append(row)
                     merge_download_row(row)
-                except asyncio.CancelledError:
-                    await self.cancel_task(task.id)
-                    raise
                 except Exception as exc:
                     partial_downloaded = 0
                     partial_path = str(item.get("final_path") or "")
@@ -7533,17 +7789,15 @@ class HttpDownloadService:
             for index, item in enumerate(transferit_items, start=1):
                 await task.wait_if_paused()
                 if task.is_cancelled():
-                    await self.cancel_task(task.id)
                     raise asyncio.CancelledError()
                 task.current_step = f"下载 Transfer.it {index}/{len(transferit_items)}"
                 task.update_progress(max(task.progress, 3), task.current_step)
                 try:
-                    row = await self._download_transferit_item(item, task=task, progress_callback=handle_transfer_progress)
+                    row = await self._download_transferit_item(
+                        dict(item, _cleanup_row=native_rows[item["gid"]]), task=task, progress_callback=handle_transfer_progress,
+                    )
                     transfer_success_files.append(row)
                     merge_download_row(row)
-                except asyncio.CancelledError:
-                    await self.cancel_task(task.id)
-                    raise
                 except Exception as exc:
                     partial_downloaded = 0
                     partial_path = str(item.get("final_path") or "")
@@ -7576,6 +7830,46 @@ class HttpDownloadService:
                 refresh_download_runtime()
 
         if mega_items:
+            mega_rows = {row["gid"]: row for row in download_files if row.get("source") == "mega"}
+            mega_last_progress: Dict[str, float] = {}
+            mega_changed: Dict[str, Dict[str, Any]] = {}
+            mega_last_emit = float("-inf")
+
+            def emit_mega_progress(force: bool = False) -> None:
+                nonlocal mega_last_emit
+                now = time.monotonic()
+                if not mega_changed or (not force and now - mega_last_emit < 0.75):
+                    return
+                stamp = datetime.now().isoformat()
+                for row in mega_changed.values():
+                    row["updated_at"] = stamp
+                with task._set_state_silent():
+                    runtime = refresh_download_runtime()
+                    runtime["updated_at"] = stamp
+                task._download_file_changes = mega_changed
+                task.touch_metadata("download_runtime")
+                mega_changed.clear()
+                mega_last_emit = now
+
+            def record_mega_progress(item, row, *, final: bool = False) -> None:
+                gid = item["gid"]
+                current = mega_rows[gid]
+                # 文件夹链接在工作台只占一行；子文件回调给出的是整个文件夹的累计字节。
+                if not final and current.get("is_directory"):
+                    row = {**row, "name": item["filename"], "relative_path": item["relative_path"],
+                           "local_path": item["final_path"], "status": "downloading", "size": row["total"]}
+                status = row.get("status")
+                stage = {"completed": "downloaded", "failed": "download_failed"}.get(status, "download")
+                public_row = sanitize_http_download_item(row) if link_sheet else row
+                current.update(public_row, stage=stage)
+                if final:
+                    current["speed_bytes_per_sec"] = 0
+                    mega_last_progress.pop(gid, None)
+                else:
+                    mega_last_progress[gid] = time.monotonic()
+                mega_changed[gid] = current
+                emit_mega_progress(force=final)
+
             async def download_mega(index, item):
                 await task.wait_if_paused()
                 if task.is_cancelled():
@@ -7583,23 +7877,16 @@ class HttpDownloadService:
                 task.current_step = f"下载 Mega {index}/{len(mega_items)}"
                 task.update_progress(max(task.progress, 3), task.current_step)
                 try:
-                    if item.get("already_completed"):
-                        row = {"gid": item["gid"], "name": item["filename"], "source": "mega",
-                               "relative_path": item["relative_path"], "local_path": item["final_path"],
-                               "status": "completed", "progress": 100, "downloaded": item["size_bytes"],
-                               "total": item["size_bytes"], "size": item["size_bytes"]}
-                    else:
-                        row = await self._download_mega_item(item, task=task, progress_callback=handle_transfer_progress)
+                    row = await self._download_mega_item(
+                        dict(item, _cleanup_row=mega_rows[item["gid"]]), task=task,
+                        progress_callback=lambda row: record_mega_progress(item, row),
+                    )
                     mega_success_files.append(row)
-                    merge_download_row(row)
+                    record_mega_progress(item, row, final=True)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    partial_downloaded = 0
-                    partial_path = str(item.get("final_path") or "")
-                    if partial_path:
-                        with contextlib.suppress(OSError):
-                            partial_downloaded = os.path.getsize(partial_path)
+                    partial_downloaded = int(mega_rows[item["gid"]].get("downloaded") or 0)
                     expected_size = int(item.get("size_bytes") or 0)
                     failed_row = {
                         "gid": str(item.get("gid") or f"mega:{item.get('filename') or item.get('url')}"),
@@ -7617,8 +7904,7 @@ class HttpDownloadService:
                         "speed_bytes_per_sec": 0,
                     }
                     mega_failed_rows.append(failed_row)
-                    merge_download_row(failed_row)
-                refresh_download_runtime()
+                    record_mega_progress(item, failed_row, final=True)
 
             pending_mega = iter(enumerate(mega_items, start=1))
 
@@ -7630,7 +7916,20 @@ class HttpDownloadService:
                 min(len(mega_items), max(1, int(cfg.max_concurrent_downloads)))
             )]
             try:
-                await asyncio.gather(*workers)
+                pending_workers = set(workers)
+                while pending_workers:
+                    finished_workers, pending_workers = await asyncio.wait(
+                        pending_workers, timeout=_MEGA_SPEED_SAMPLE_SECONDS / 2,
+                    )
+                    for worker in finished_workers:
+                        worker.result()
+                    now = time.monotonic()
+                    for gid, last_progress in mega_last_progress.items():
+                        row = mega_rows[gid]
+                        if row.get("speed_bytes_per_sec") and now - last_progress >= _MEGA_SPEED_SAMPLE_SECONDS:
+                            row["speed_bytes_per_sec"] = 0
+                            mega_changed[gid] = row
+                    emit_mega_progress()
             finally:
                 for worker in workers:
                     if not worker.done():
@@ -7642,7 +7941,6 @@ class HttpDownloadService:
             while True:
                 await task.wait_if_paused()
                 if task.is_cancelled():
-                    await self.cancel_task(task.id)
                     raise asyncio.CancelledError()
                 gid_set = set(gids)
                 aria_rows = [row for row in download_files if str(row.get("gid") or "") in gid_set]
@@ -7778,7 +8076,8 @@ class HttpDownloadService:
                 "errors": [{"message": self._sanitize_error(exc)}],
             }
         task.task_metadata["pikpak_cleanup_result"] = pikpak_cleanup_result
-        self._task_gids.pop(task.id, None)
+        if not task.is_cancelled():
+            self._task_gids.pop(task.id, None)
 
         cleanup_suffix = ""
         cleanup_requested = int(pikpak_cleanup_result.get("requested_count") or 0)
@@ -7817,6 +8116,9 @@ class HttpDownloadService:
         retry_items: Optional[List[Dict[str, Any]]] = None,
         retry_keys: Optional[List[str]] = None,
     ) -> None:
+        pending_cancel = self._cancel_cleanup_tasks.get(task.id)
+        if pending_cancel is not None:
+            await asyncio.shield(pending_cancel)
         metadata = dict(task.task_metadata or {})
         urls = list(metadata.get("urls") or [])
         if retry_items is None or retry_keys is None:
@@ -7869,6 +8171,7 @@ class HttpDownloadService:
         else:
             task.task_metadata["retry_target_count"] = 0
         task.task_metadata.pop("pikpak_retry_rebuild_share", None)
+        task.task_metadata.pop("http_download_cancel_cleaned", None)
         task.task_metadata["resolved_urls"] = []
         task.task_metadata["download_files"] = []
         task.task_metadata["download_runtime"] = {}
@@ -8143,6 +8446,65 @@ class HttpDownloadService:
         if active_task and not active_task.done():
             active_task.cancel()
         await self._remove_task_gids(task_id)
+
+    def request_cancel_cleanup(self, task) -> asyncio.Task:
+        pending = self._cancel_cleanup_tasks.get(task.id)
+        if pending is None:
+            pending = asyncio.create_task(self._cancel_and_cleanup(task))
+            self._cancel_cleanup_tasks[task.id] = pending
+
+            def on_done(done: asyncio.Task) -> None:
+                self._cancel_cleanup_tasks.pop(task.id, None)
+                if not done.cancelled() and (error := done.exception()) is not None:
+                    logger.warning("取消 HTTP 下载清理失败: task_id=%s: %s", task.id, error)
+
+            pending.add_done_callback(on_done)
+        return pending
+
+    async def _cancel_and_cleanup(self, task) -> Dict[str, Any]:
+        from .task_cleanup_service import cleanup_task_download_artifacts
+
+        if task.task_metadata.get("http_download_cancel_cleaned"):
+            return {"cleaned": 0}
+        active = self._active_download_tasks.get(task.id)
+        if active and not active.done():
+            active.cancel()
+            await asyncio.gather(active, return_exceptions=True)
+
+        gids = self._task_gids.get(task.id, [])
+        for gid in list(gids):
+            async def status() -> str:
+                try:
+                    row = await self._rpc_call("aria2.tellStatus", [gid, ["status"]])
+                except HttpDownloadError as exc:
+                    if re.fullmatch(r"GID .* is not found", str(exc), flags=re.IGNORECASE):
+                        return "missing"
+                    raise
+                return str(row.get("status") or "")
+
+            stopped = {"complete", "error", "removed", "missing"}
+            if await status() not in stopped:
+                try:
+                    await self._rpc_call("aria2.forceRemove", [gid])
+                except HttpDownloadError:
+                    if await status() not in stopped:
+                        raise
+                for _ in range(40):
+                    if await status() in stopped:
+                        break
+                    await asyncio.sleep(0.1)
+                else:
+                    raise HttpDownloadError("aria2 下载尚未停止，未清理文件")
+            gids.remove(gid)
+            self._aria2_progress_state.pop(gid, None)
+        self._task_gids.pop(task.id, None)
+
+        result = await asyncio.to_thread(cleanup_task_download_artifacts, task)
+        if result["errors"] or result["skipped_paths"]:
+            raise HttpDownloadError("下载已停止，但有文件未能清理，请检查日志后重试取消")
+        task.task_metadata["http_download_cancel_cleaned"] = True
+        task.touch_metadata("http_download_cancel_cleaned")
+        return result
 
     def _health_cache_key(self) -> tuple[Any, ...]:
         cfg = self._config()

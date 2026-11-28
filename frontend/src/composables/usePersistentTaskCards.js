@@ -129,20 +129,28 @@ export function usePersistentTaskWorkbench(route, source, ids, visible, backgrou
     else openTaskWorkbenches.delete(owner)
   }
   watch(visible, sync, { immediate: true })
-  if (options.tasks) watch(() => [ids.value, options.tasks.value, options.cardProps?.value], () => {
+  const kind = source === 'upload' ? 'upload' : source === 'subtitle' ? 'subtitle' : source === 'asmr' && routePath === '/asmr-sync' ? 'asmr' : 'download'
+  const id = options.id || `${routePath}:${source}:${kind}`
+  if (options.tasks && ['upload', 'asmr'].includes(source)) {
+    // 同摘要的新快照仍要接管实时事件合并，但不需要再次写入小窗存储。
+    watch(options.tasks, tasks => transferSnapshots.set(id, tasks || []), { immediate: true })
+  }
+  if (options.tasks) watch(() => {
     const tasks = options.tasks.value || []
-    const kind = source === 'upload' ? 'upload' : source === 'subtitle' ? 'subtitle' : source === 'asmr' && routePath === '/asmr-sync' ? 'asmr' : 'download'
-    const id = options.id || `${routePath}:${source}:${kind}`
-    if (['upload', 'asmr'].includes(source)) transferSnapshots.set(id, tasks)
     // 页面初始化时任务 ID 尚未恢复，不能提前删除待校验的快照。
-    if (!ids.value.length) return
-    if (!tasks.length) return
+    if (!ids.value.length || !tasks.length) return ''
     const transfer = ['upload', 'asmr'].includes(source) ? getTransferCardProgress(tasks, source === 'upload' ? 'upload' : 'download') : {}
-    rememberTaskCard(id, { kind, title: options.title || (kind === 'upload' ? '上传任务' : kind === 'subtitle' ? '字幕任务' : '下载任务'), percentage: tasks.reduce((n, task) => n + (Number(task.progress) || 0), 0) / tasks.length, ...options.cardProps?.value, ...transfer, taskSource: source, taskIds: ids.value.map(String), positionKey: id }, routePath)
-    updateTaskCardState(persistentTaskCards[id], tasks)
+    // 只收集小窗实际消费的数据；完整文件树、日志及运行时回调不进入深度监听。
+    const props = taskCardDataProps({ kind, title: options.title || (kind === 'upload' ? '上传任务' : kind === 'subtitle' ? '字幕任务' : '下载任务'), percentage: tasks.reduce((n, task) => n + (Number(task.progress) || 0), 0) / tasks.length, ...options.cardProps?.value, ...transfer, taskSource: source, taskIds: ids.value.map(String), positionKey: id })
+    return JSON.stringify({ props, statuses: tasks.map(taskStatus) })
+  }, snapshot => {
+    if (!snapshot) return
+    const { props, statuses } = JSON.parse(snapshot)
+    rememberTaskCard(id, props, routePath, { persist: false })
+    updateTaskCardState(persistentTaskCards[id], statuses.map(status => ({ status })))
     expirePersistentTaskCards()
     saveTaskCards()
-  }, { deep: true, immediate: true })
+  }, { immediate: true })
   onActivated(() => { active = true; sync() })
   onDeactivated(() => { active = false; openTaskWorkbenches.delete(owner) })
   onBeforeUnmount(() => { openTaskWorkbenches.delete(owner); if (workbenchOpeners.get(owner) === open) workbenchOpeners.delete(owner) })
@@ -150,16 +158,20 @@ export function usePersistentTaskWorkbench(route, source, ids, visible, backgrou
 export function saveTaskCards() {
   try { localStorage.setItem(STORAGE, JSON.stringify(persistentTaskCards)) } catch (_) {}
 }
-export function rememberTaskCard(id, props, route) {
-  if (!props.taskIds?.length) return
+function taskCardDataProps(props) {
   // 只保存数据字段，图标组件和运行时回调不进入持久化 JSON。
   const { title, subtitle, detailText, badgeText, metaText, timingText, sampledAt, batchTaskIds, batchStartedAt, kind, tone, percentage, completed, positionKey, taskSource, taskIds, metrics } = props
+  return { title, subtitle, detailText, badgeText, metaText, timingText, sampledAt, batchTaskIds, batchStartedAt, kind, tone, percentage, completed, positionKey, taskSource, taskIds: taskIds.map(String), metrics: (metrics || []).map(({ key, label, value, tone }) => ({ key, label, value, tone })), actions: [{ key: 'resume', label: '打开工作台' }, { key: 'close', label: '关闭' }] }
+}
+export function rememberTaskCard(id, props, route, { persist = true } = {}) {
+  if (!props.taskIds?.length) return
+  const { sampledAt, taskIds } = props
   const previous = persistentTaskCards[id]
   const sameBatch = previous && sameTasks(previous.props.taskIds, taskIds)
   if (sameBatch && sampledAt && Date.parse(sampledAt) < Date.parse(previous.props.sampledAt)) return
-  persistentTaskCards[id] = { ...(sameBatch ? previous : {}), id, route, props: { title, subtitle, detailText, badgeText, metaText, timingText, sampledAt, batchTaskIds, batchStartedAt, kind, tone, percentage, completed, positionKey, taskSource, taskIds: taskIds.map(String), metrics: (metrics || []).map(({ key, label, value, tone }) => ({ key, label, value, tone })), actions: [{ key: 'resume', label: '打开工作台' }, { key: 'close', label: '关闭' }] } }
+  persistentTaskCards[id] = { ...(sameBatch ? previous : {}), id, route, props: taskCardDataProps(props) }
   if (!persistentTaskCards[id].dismissed) verifiedTaskCards.add(id)
-  saveTaskCards()
+  if (persist) saveTaskCards()
 }
 export async function refreshPersistentTaskCards({ includeTransfers = true } = {}) {
   expirePersistentTaskCards()

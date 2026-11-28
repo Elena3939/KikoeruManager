@@ -2710,6 +2710,17 @@ class TaskCenterService:
             "has_more": safe_offset + safe_limit < len(rows),
         }
 
+    def get_running_snapshot(self) -> List[Dict[str, Any]]:
+        """日志侧栏与 SSE 使用同一结构，直接读取引擎中的运行任务。"""
+        from .task_center_event_service import build_task_center_event
+
+        engine = get_task_engine()
+        return [
+            build_task_center_event(task, reason="snapshot")
+            for task in tuple(engine.tasks.values())
+            if task.status == TaskStatus.PROCESSING and not engine._is_hidden_task(task)
+        ]
+
     async def get_overview(self) -> Dict[str, Any]:
         now = time.monotonic()
         if self._overview_cache is not None and now - self._overview_cache_at <= self.OVERVIEW_CACHE_TTL_SECONDS:
@@ -2779,7 +2790,9 @@ class TaskCenterService:
                 engine.resume_task(engine_task_id)
                 return {"success": True, "message": "任务已恢复"}
             if normalized_action == "cancel":
-                engine.cancel_task(engine_task_id)
+                if task.type == TaskType.HTTP_DOWNLOAD and task.status == TaskStatus.COMPLETED:
+                    raise ValueError("下载任务已完成")
+                await engine.cancel_task_and_wait(engine_task_id)
                 return {"success": True, "message": "任务已取消"}
             if normalized_action == "delete":
                 try:

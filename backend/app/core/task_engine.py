@@ -154,7 +154,7 @@ class Task:
     def mark_changed(self, reason: str = "status"):
         if (self.task_metadata or {}).get("scan_id"):
             self._input_snapshot_revision = int(getattr(self, "_input_snapshot_revision", 0)) + 1
-        if reason in {"progress", "download_runtime", "status", "started", "completed", "failed", "cancelled"}:
+        if reason in {"progress", "download_runtime", "upload_runtime", "status", "started", "completed", "failed", "cancelled"}:
             try:
                 self._log_progress_snapshot()
             except Exception:
@@ -224,6 +224,10 @@ class Task:
             "retry_count": retry_count,
             "failure_reason": getattr(self, "error_message", None) or runtime.get("failure_reason") or "",
             "elapsed_seconds": runtime.get("elapsed_seconds", 0),
+            "eta_seconds": runtime.get("eta_seconds"),
+            "current_file_name": runtime.get("current_file_name", ""),
+            "skipped_files": runtime.get("skipped_files", 0),
+            "failed_files": runtime.get("failed_files", 0),
         }
         logger.info("__KIKOERUMANAGER_TASK_PROGRESS__%s", json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
         self._last_log_progress_snapshot = snapshot
@@ -1912,7 +1916,7 @@ class TaskEngine:
             db.close()
 
     def load_persisted_link_sheet_tasks(self) -> int:
-        """恢复链接库任务，保证重启后继续使用提交时固定的清单。"""
+        """恢复妙蛙种子库任务，保证重启后继续使用提交时固定的清单。"""
         from ..models.database import SessionLocal, Task as TaskRecord
 
         restored = []
@@ -5429,8 +5433,12 @@ class TaskEngine:
             return
         if task_id in self.tasks:
             task = self.tasks[task_id]
+            if task.type == TaskType.HTTP_DOWNLOAD and task.status == TaskStatus.COMPLETED:
+                return
             should_log_immediately = task.status == TaskStatus.PENDING and task_id not in self.processing
-            task.cancel()
+            if task.type != TaskType.HTTP_DOWNLOAD or task.status != TaskStatus.CANCELLED:
+                task.cancel()
+            cleanup = None
             if task_id not in self._running_task_ids:
                 self._release_task_rjcodes(task.id)
             metadata = task.task_metadata or {}
@@ -5455,11 +5463,8 @@ class TaskEngine:
                 except Exception:
                     logger.debug("取消延后归档作业失败: task_id=%s job_id=%s", task_id, archive_job_id, exc_info=True)
             if task.type == TaskType.HTTP_DOWNLOAD:
-                try:
-                    from .http_download_service import get_http_download_service
-                    asyncio.create_task(get_http_download_service().cancel_task(task_id))
-                except Exception:
-                    logger.debug("取消 HTTP 下载 aria2 任务失败: task_id=%s", task_id, exc_info=True)
+                from .http_download_service import get_http_download_service
+                cleanup = get_http_download_service().request_cancel_cleanup(task)
             if task.type in {TaskType.BAIDU_NETDISK_DOWNLOAD, TaskType.BAIDU_NETDISK_UPLOAD}:
                 try:
                     from .baidu_netdisk_service import get_baidu_netdisk_service
@@ -5473,6 +5478,15 @@ class TaskEngine:
                     log_task_lifecycle_event(task)
                 except Exception:
                     logger.warning("[操作记录] 取消未运行任务记录失败: task_id=%s", task_id, exc_info=True)
+            return cleanup
+
+    async def cancel_task_and_wait(self, task_id: str):
+        cleanup = self.cancel_task(task_id)
+        result = await asyncio.shield(cleanup) if cleanup is not None else None
+        task = self.tasks.get(task_id)
+        if task is not None and task.status == TaskStatus.CANCELLED:
+            await asyncio.to_thread(self.persist_task_snapshot, task)
+        return result
     
     def _browser_upload_action(self, task_id: str, action: str) -> bool:
         task = self.tasks.get(task_id)
@@ -7398,8 +7412,9 @@ class TaskEngine:
             result = await service.start_upload_task(task)
             uploaded_files = list(result.get("uploaded_files") or task.task_metadata.get("uploaded_files") or [])
             failed_files = list(result.get("failed_files") or task.task_metadata.get("failed_files") or [])
-            if uploaded_files and failed_files:
-                message = f"百度网盘上传部分成功，成功 {len(uploaded_files)} 个，失败 {len(failed_files)} 个"
+            skipped_files = list(task.task_metadata.get("skipped_files") or [])
+            if (uploaded_files or skipped_files) and failed_files:
+                message = f"百度网盘上传部分成功，成功 {len(uploaded_files)} 个，跳过 {len(skipped_files)} 个，失败 {len(failed_files)} 个"
                 task.task_metadata["partial_success"] = True
                 task.task_metadata["failure_reason"] = message
                 task.task_metadata["baidu_netdisk_upload_final_status"] = "partial_failed"
@@ -7431,20 +7446,85 @@ class TaskEngine:
         无需重复判断"是否翻译作"。
         """
         from .linked_subtitle_import_service import get_linked_subtitle_import_service
+        from .extract_service import ExtractService
 
         linked_svc = get_linked_subtitle_import_service()
+        extract_service = ExtractService()
+        expected_names = {
+            os.path.basename(str(filename or "")).casefold(): str(filename or "")
+            for filename in filenames
+            if str(filename or "").strip()
+        }
+        normalized_stem_sources: dict[str, set[str]] = {}
+        for filename_key, filename in expected_names.items():
+            # 解压清单保留原条目名，入库目录中的归档名可能已按 RJ 号规范化。
+            stems = {
+                Path(filename).stem.casefold(),
+                Path(extract_service._normalize_filename(os.path.basename(filename))).stem.casefold(),
+            }
+            for stem in stems:
+                if stem:
+                    normalized_stem_sources.setdefault(stem, set()).add(filename_key)
 
-        for filename in filenames:
-            # 在库目录中查找文件（支持子目录嵌套）
-            found_path: Optional[str] = None
-            for dirpath, _, files in os.walk(library_path):
-                if filename in files:
-                    found_path = os.path.join(dirpath, filename)
-                    break
+        expected_sizes: dict[str, set[int]] = {key: set() for key in expected_names}
+        for item in (parent_task.task_metadata or {}).get("file_tree_items") or []:
+            if not isinstance(item, dict):
+                continue
+            original_name = os.path.basename(str(item.get("path") or item.get("relative_path") or item.get("name") or ""))
+            name_key = original_name.casefold()
+            try:
+                size = int(item.get("size"))
+            except (TypeError, ValueError):
+                continue
+            if name_key in expected_sizes and size >= 0:
+                expected_sizes[name_key].add(size)
 
-            if not found_path:
+        archive_extensions = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz"}
+        exact_matches: dict[str, list[str]] = {key: [] for key in expected_names}
+        normalized_matches: dict[str, list[str]] = {key: [] for key in expected_names}
+        for dirpath, _, files in os.walk(library_path):
+            for name in files:
+                file_path = os.path.join(dirpath, name)
+                name_key = name.casefold()
+                if name_key in exact_matches:
+                    exact_matches[name_key].append(file_path)
+
+                path = Path(name)
+                if path.suffix.casefold() not in archive_extensions:
+                    continue
+                candidate_stem = path.stem.casefold()
+                source_keys = normalized_stem_sources.get(candidate_stem)
+                if source_keys is None:
+                    collision_base = re.sub(r"\(\d+\)$", "", candidate_stem)
+                    source_keys = normalized_stem_sources.get(collision_base, set())
+                for source_key in source_keys:
+                    normalized_matches[source_key].append(file_path)
+
+        for filename_key, filename in expected_names.items():
+            candidates = exact_matches[filename_key] or normalized_matches[filename_key]
+            sizes = expected_sizes[filename_key]
+            if sizes:
+                size_matches = []
+                for path in candidates:
+                    try:
+                        if os.path.getsize(path) in sizes:
+                            size_matches.append(path)
+                    except OSError:
+                        continue
+                candidates = size_matches
+
+            if len(candidates) != 1:
+                if len(candidates) > 1:
+                    logger.warning(
+                        "[%s] 嵌套字幕压缩包重命名后仍有多个候选，跳过自动补配: filename=%s candidates=%s",
+                        rjcode,
+                        filename,
+                        len(candidates),
+                    )
+                    continue
                 logger.warning("[%s] 嵌套字幕压缩包在库目录中未找到，跳过: %s", rjcode, filename)
                 continue
+            found_path = candidates[0]
 
             # 创建临时 Task 引用，仅用于调用字幕补配预检服务（不提交到任务队列）
             stub_task = Task(
@@ -7966,8 +8046,9 @@ class TaskEngine:
                     progress_callback=progress_callback,
                     cancel_callback=task.is_cancelled,
                 )
-                from .resource_source_service import get_resource_source_service
-                get_resource_source_service().schedule_circle(str(result.get('circle_id') or ''))
+                if not task.task_metadata.get('only_new_works') or task.task_metadata.get('force_refresh'):
+                    from .resource_source_service import get_resource_source_service
+                    get_resource_source_service().schedule_circle(str(result.get('circle_id') or ''))
                 last_successful_result = result
                 success_count += 1
                 result_summary = dict(result.get('summary') or {})
@@ -8015,6 +8096,8 @@ class TaskEngine:
                 append_progress_log(f"[{batch_index}/{total_queries}] 社团索引失败：{circle_query} - {exc}", None, 'warning')
 
         if not success_count and failed_count:
+            if not is_batch:
+                raise RuntimeError(batch_results[0]['error_message'])
             raise RuntimeError(f"批量建立失败：共 {failed_count} 个社团建立失败")
 
         if last_successful_result is None:

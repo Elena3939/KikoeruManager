@@ -69,10 +69,17 @@ def _log_cleanup_result(task: Any, result: Dict[str, Any], *, source_action: str
 
 def _cleanup_download_files(task: Any, metadata: Dict[str, Any], result: Dict[str, Any]) -> None:
     boundaries = _cleanup_boundaries(task, metadata)
-    candidates = _download_file_candidates(metadata, boundaries)
+    http = _value(getattr(task, "type", "")) == "http_download"
+    candidates = _download_file_candidates(metadata, boundaries, http=http)
+    real_boundaries = [os.path.realpath(root) for root in boundaries] if http else boundaries
     for candidate in sorted(candidates):
+        if http and not os.path.lexists(candidate):
+            continue
         if not _path_allowed_for_file_cleanup(candidate, boundaries):
             _skip(result, candidate, "不在下载根内或指向下载根目录")
+            continue
+        if http and (os.path.islink(candidate) or not _path_allowed_for_file_cleanup(os.path.realpath(candidate), real_boundaries)):
+            _skip(result, candidate, "文件经链接指向下载根外")
             continue
         _remove_file(candidate, result)
 
@@ -90,7 +97,13 @@ def _cleanup_mega_staging(task: Any, metadata: Dict[str, Any], boundaries: List[
     task_id = str(getattr(task, "id", "") or "").strip()
     if not task_id or os.path.basename(task_id) != task_id or task_id in {".", ".."}:
         return
-    parents = {os.path.dirname(path) for path in _download_file_candidates(metadata, boundaries)}
+    parents = {
+        os.path.dirname(path)
+        for row in _iter_download_rows(metadata)
+        if row.get("source") == "mega"
+        for path in (str(row.get("local_path") or ""),)
+        if os.path.isabs(path)
+    }
     parents.update(boundaries)
     for parent in sorted(parents):
         staging = os.path.join(parent, ".mega-staging", task_id)
@@ -102,11 +115,37 @@ def _cleanup_mega_staging(task: Any, metadata: Dict[str, Any], boundaries: List[
         _cleanup_empty_parent_dirs([staging], boundaries, result)
 
 
-def _download_file_candidates(metadata: Dict[str, Any], boundaries: List[str]) -> Set[str]:
+def _download_file_candidates(metadata: Dict[str, Any], boundaries: List[str], *, http: bool = False) -> Set[str]:
     paths: Set[str] = set()
     primary_root = boundaries[0] if boundaries else ""
 
-    for row in _iter_download_rows(metadata):
+    rows = _iter_download_rows(metadata) if not http else (
+        row
+        for key in ("download_files", "downloaded_files", "download_attempt_history")
+        for row in (metadata.get(key) or [])
+        if isinstance(row, dict)
+    )
+    for row in rows:
+        if http:
+            paths.update(
+                os.path.abspath(path) for path in (row.get("cleanup_paths") or [])
+                if isinstance(path, str) and os.path.isabs(path)
+            )
+            if (
+                row.get("existing_file_reused")
+                or row.get("cleanup_owned") is False
+                or row.get("is_directory")
+                or (
+                    row.get("cleanup_owned") is None
+                    and row.get("source") in {"google_drive", "transferit", "mega"}
+                    and row.get("status") == "pending"
+                )
+            ):
+                continue
+            path = str(row.get("local_path") or row.get("final_path") or "")
+            if os.path.isabs(path):
+                paths.add(os.path.abspath(path))
+            continue
         for key in _DOWNLOAD_ROW_KEYS:
             raw_path = str(row.get(key) or "").strip()
             if _looks_like_local_path(raw_path):
@@ -117,7 +156,7 @@ def _download_file_candidates(metadata: Dict[str, Any], boundaries: List[str]) -
             paths.add(os.path.abspath(os.path.normpath(os.path.join(primary_root, relative_path))))
 
     final_output_path = str(metadata.get("final_output_path") or "").strip()
-    if _looks_like_local_path(final_output_path):
+    if not http and _looks_like_local_path(final_output_path):
         paths.add(os.path.abspath(os.path.normpath(final_output_path)))
 
     with_fragments = set(paths)

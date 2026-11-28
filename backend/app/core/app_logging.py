@@ -319,7 +319,10 @@ def _start_queue_listener_locked() -> None:
     global _queue_listener
     if _log_queue is None or _rotating_handler is None:
         return
-    listener = _BoundedQueueListener(_log_queue, _rotating_handler, respect_handler_level=True)
+    handlers = [_rotating_handler]
+    if _console_handler is not None:
+        handlers.append(_console_handler)
+    listener = _BoundedQueueListener(_log_queue, *handlers, respect_handler_level=True)
     listener.start()
     _queue_listener = listener
 
@@ -456,9 +459,6 @@ def configure_app_logging(
         if use_console and getattr(sys, "stdout", None) is not None:
             console_handler = logging.StreamHandler(sys.stdout)
             console_handler.setFormatter(formatter)
-            console_handler.addFilter(_TaskContextFilter())
-            console_handler.addFilter(noise_filter)
-            root.addHandler(console_handler)
 
         log_queue: queue.Queue = queue.Queue(maxsize=queue_size)
         queue_handler = _RecentFirstQueueHandler(log_queue)

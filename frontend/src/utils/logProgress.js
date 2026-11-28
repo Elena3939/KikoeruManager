@@ -14,6 +14,8 @@ const phaseLabels = {
   local_import: '入库', waiting_local_import: '等待入库',
   download_failed: '下载失败', upload_failed: '上传失败', verify: '校验',
   pending: '等待', queued: '排队', receiving: '接收', completed: '完成',
+  uploading: '上传', downloading: '下载', preparing: '准备', hashing: '计算校验值',
+  retrying: '重试', skipped: '已跳过', paused: '已暂停', cancelled: '已取消', failed: '失败',
 }
 
 export function resolveLogTaskPhase(phase, taskType = '') {
@@ -73,6 +75,10 @@ export function buildTaskProgress(log, order = 0) {
     retryCount: Number(payload.retry_count || 0),
     failureReason: payload.failure_reason || '',
     elapsedSeconds: Number(payload.elapsed_seconds || 0),
+    etaSeconds: payload.eta_seconds == null ? null : Number(payload.eta_seconds),
+    currentFileName: payload.current_file_name || '',
+    skippedFiles: Number(payload.skipped_files || 0),
+    failedFiles: Number(payload.failed_files || 0),
     order,
   }
 }

@@ -1362,7 +1362,7 @@ function getTaskOverallPercent(task) {
   const hasDownloadFiles = Array.isArray(task?.download_files) && task.download_files.length > 0
   if (!hasDownloadFiles && isUploadEnabled(task)) {
     const uploadTotal = getUploadTotalBytes(task) || transferTotal
-    const uploadedBytes = Math.max(0, getTaskUploadedBytes(task))
+    const uploadedBytes = Math.max(0, getTaskUploadedBytes(task)) + Number(getUploadRuntime(task).skipped_bytes || 0)
     const percent = Math.max(0, Math.min(100, Math.floor(Math.min(1, uploadedBytes / uploadTotal) * 100)))
     return uploadedBytes < uploadTotal ? Math.min(percent, 99) : Math.min(percent, 99)
   }
@@ -1463,7 +1463,7 @@ function getFinalOutputDisplay(task) {
 }
 
 function canRetryDownloadTask(task) {
-  if (isUploadMode.value) return false
+  if (isUploadMode.value && (task.task_type || task.task_metadata?.task_kind) !== 'baidu_netdisk_upload') return false
   const status = String(task?.display_status || task?.status || '')
   if (['failed', 'partial_failed'].includes(status)) return true
   const domain = String(task?.task_domain || task?.task_metadata?.task_domain || task?.task_metadata?.download_mode || '').trim()
@@ -1611,10 +1611,11 @@ function buildUnifiedFileRows(task) {
     row.downloadSpeedVisible = false
     row.uploadSpeed = Number(file.speed_bytes_per_sec || 0)
     row.uploadSpeedVisible = isTaskProcessing(task) && Number(file.progress || 0) < 100 && row.uploadSpeed > 0
-    row.stageLabel = Number(file.progress || 0) >= 100 ? '已上传' : '上传中'
+    const skipped = String(file.status || '').toLowerCase() === 'skipped'
+    row.stageLabel = skipped ? '已跳过' : (Number(file.progress || 0) >= 100 ? '已上传' : '上传中')
     row.statusText = row.stageLabel
-    row.sizeText = Number(file.progress || 0) >= 100 ? `上传 ${formatSize(row.total)} / ${formatSize(row.total)}` : `上传 ${formatSize(file.uploaded || 0)} / ${formatSize(row.total)}`
-    row.tone = Number(file.progress || 0) >= 100 ? 'upload-success' : 'upload'
+    row.sizeText = skipped ? `已存在 ${formatSize(row.total)}` : (Number(file.progress || 0) >= 100 ? `上传 ${formatSize(row.total)} / ${formatSize(row.total)}` : `上传 ${formatSize(file.uploaded || 0)} / ${formatSize(row.total)}`)
+    row.tone = skipped ? 'neutral' : (Number(file.progress || 0) >= 100 ? 'upload-success' : 'upload')
   })
 
   uploadedFiles.forEach((file) => {
@@ -1665,7 +1666,7 @@ function buildUnifiedFileRows(task) {
   const taskHasFinalOutput = getFinalOutputPath(task) !== '处理中'
   if (taskCompleted && !taskHasFailures && taskHasFinalOutput) {
     rows.forEach((row) => {
-      if (row.tone === 'danger') return
+      if (row.tone === 'danger' || row.stageLabel === '已跳过') return
       const totalBytes = Number(row.total || 0)
       if (totalBytes <= 0) return
       if (Number(row.downloadedBytes || 0) <= 0) row.downloadedBytes = totalBytes

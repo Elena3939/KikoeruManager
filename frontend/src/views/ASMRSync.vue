@@ -361,8 +361,8 @@
                 class="asmr-mini-btn xs asmr-task-remove-btn"
                 unstyled
                 :show-default-icons="false"
-                :title="downloadTaskView === 'history' ? '删除任务' : '取消任务'"
-                :aria-label="downloadTaskView === 'history' ? '删除任务' : '取消任务'"
+                :title="shouldDeleteListedDownloadTask(task, downloadTaskView === 'history') ? '删除任务' : '取消任务'"
+                :aria-label="shouldDeleteListedDownloadTask(task, downloadTaskView === 'history') ? '删除任务' : '取消任务'"
                 @click="removeListedDownloadTask(task)"
               ><Trash2 :size="15" /></StatefulButton>
               <button v-if="task.status === 'processing'" class="asmr-mini-btn xs" type="button" @click="pauseTask(task.id)">暂停</button>
@@ -631,6 +631,7 @@ import AsmrEnhancedDownloadPanel from '../components/asmr/AsmrEnhancedDownloadPa
 import BaiduNetdiskPanel from '../components/asmr/BaiduNetdiskPanel.vue'
 import HttpDownloadPanel from '../components/asmr/HttpDownloadPanel.vue'
 import AsmrSubtitleScanPanel from '../components/asmr/AsmrSubtitleScanPanel.vue'
+import { shouldDeleteListedDownloadTask } from '../utils/asmrDownloadTaskActions.js'
 import {
   createLatestRequestGuard,
   mergeTrackedDownloadTaskIds,
@@ -777,6 +778,7 @@ const httpDownloadWorkbenchRefreshing = ref(false)
 const httpDownloadRetryingTaskIds = ref(new Set())
 const httpDownloadDraft = ref(readDownloadDraft(ASMR_SYNC_HTTP_DOWNLOAD_DRAFT_KEY))
 let httpDownloadWorkbenchTimer = null
+const seenHttpDownloadBatches = new Set()
 const httpDownloadWorkbenchRequestGuard = createLatestRequestGuard()
 const baiduNetdiskWorkbenchTaskIds = ref([])
 const baiduNetdiskWorkbenchBatchTaskIds = ref([])
@@ -1496,7 +1498,7 @@ function dismissBaiduWorkbenchTask(task) {
 
 function persistHttpDownloadWorkbenchState() {
   try {
-    localStorage.setItem(ASMR_SYNC_HTTP_DOWNLOAD_WORKBENCH_KEY, JSON.stringify({
+    sessionStorage.setItem(ASMR_SYNC_HTTP_DOWNLOAD_WORKBENCH_KEY, JSON.stringify({
       taskIds: httpDownloadWorkbenchTaskIds.value,
       batchTaskIds: httpDownloadWorkbenchBatchTaskIds.value,
       batchStartedAt: httpDownloadWorkbenchBatchStartedAt.value,
@@ -1508,7 +1510,7 @@ function persistHttpDownloadWorkbenchState() {
 
 function hydrateHttpDownloadWorkbenchState() {
   try {
-    const raw = JSON.parse(localStorage.getItem(ASMR_SYNC_HTTP_DOWNLOAD_WORKBENCH_KEY) || '{}')
+    const raw = JSON.parse(sessionStorage.getItem(ASMR_SYNC_HTTP_DOWNLOAD_WORKBENCH_KEY) || '{}')
     httpDownloadWorkbenchTaskIds.value = Array.isArray(raw.taskIds) ? raw.taskIds.filter(Boolean) : []
     httpDownloadWorkbenchBatchTaskIds.value = raw.batchTaskIds?.length
       ? mergeTrackedDownloadTaskIds(raw.batchTaskIds)
@@ -1536,7 +1538,7 @@ function clearHttpDownloadWorkbenchState() {
   httpDownloadWorkbenchBackgroundActive.value = false
   httpDownloadWorkbenchRefreshing.value = false
   stopHttpDownloadWorkbenchPolling()
-  try { localStorage.removeItem(ASMR_SYNC_HTTP_DOWNLOAD_WORKBENCH_KEY) } catch (_) {}
+  try { sessionStorage.removeItem(ASMR_SYNC_HTTP_DOWNLOAD_WORKBENCH_KEY) } catch (_) {}
 }
 
 function stopHttpDownloadWorkbenchPolling() {
@@ -1606,9 +1608,12 @@ async function refreshHttpDownloadWorkbench(options = {}) {
   }
 }
 
-async function handleHttpDownloadStarted(taskIds = []) {
-  const newTaskIds = Array.isArray(taskIds) ? taskIds.filter(Boolean) : []
-  if (!newTaskIds.length) return
+async function handleHttpDownloadStarted(batch) {
+  const batchId = batch?.batch_id
+  const newTaskIds = Array.isArray(batch?.task_ids) ? batch.task_ids.filter(Boolean) : []
+  if (!batchId || !newTaskIds.length || seenHttpDownloadBatches.has(batchId)) return
+  seenHttpDownloadBatches.add(batchId)
+  if (seenHttpDownloadBatches.size > 100) seenHttpDownloadBatches.delete(seenHttpDownloadBatches.values().next().value)
   httpDownloadWorkbenchBatchTaskIds.value = mergeTrackedDownloadTaskIds(newTaskIds)
   httpDownloadWorkbenchBatchStartedAt.value = ''
   httpDownloadSummarySnapshot.value = null
@@ -1621,6 +1626,12 @@ async function handleHttpDownloadStarted(taskIds = []) {
   httpDownloadWorkbenchBackgroundActive.value = false
   persistHttpDownloadWorkbenchState()
   await refreshHttpDownloadWorkbench()
+}
+
+function handleHttpDownloadBatchEvent(event) {
+  if (event.detail?.type === 'http-download.batch.started') {
+    void handleHttpDownloadStarted(event.detail.payload)
+  }
 }
 
 function hideHttpDownloadWorkbenchToBackground() {
@@ -1670,7 +1681,7 @@ async function cancelHttpDownloadTask(task) {
     await showSystemConfirm({
       title: '取消 HTTP 下载',
       message: `确定要取消 ${title} 吗？`,
-      description: '取消后 aria2 会停止对应下载，已下载的部分文件和 .aria2 控制文件会保留用于后续续传。',
+      description: '取消后会停止下载，并删除本任务已下载的文件、未完成的部分和续传记录。',
       tone: 'danger',
       confirmText: '取消下载',
     })
@@ -1679,7 +1690,7 @@ async function cancelHttpDownloadTask(task) {
   }
   try {
     await httpDownloadApi.cancel(taskId)
-    ElMessage.success('已取消')
+    ElMessage.success('下载已取消，任务文件已清理')
     await refreshHttpDownloadWorkbench({ silent: true })
   } catch (error) {
     ElMessage.error(error.response?.data?.detail || error.message || '取消失败')
@@ -2120,17 +2131,18 @@ async function retryEnhancedDownloadFile(payload) {
 
 async function removeListedDownloadTask(task) {
   const isHistory = historyTasks.value.some(item => item.id === task.id)
+  const shouldDelete = shouldDeleteListedDownloadTask(task, isHistory)
   try {
-    await taskCenterApi.action(`engine:${task.id}`, isHistory ? 'delete' : 'cancel')
-    if (isHistory) {
+    await taskCenterApi.action(`engine:${task.id}`, shouldDelete ? 'delete' : 'cancel')
+    if (shouldDelete) {
       tasks.value = tasks.value.filter(item => item.id !== task.id)
       dismissWorkbenchTask(task, enhancedDownloadWorkbenchTaskIds, enhancedDownloadWorkbenchTasks, '/asmr-sync:asmr:asmr', () => enhancedDownloadWorkbenchRequestGuard.invalidate())
       if (!enhancedDownloadWorkbenchTaskIds.value.length) clearEnhancedDownloadWorkbenchState()
     }
     await refreshStatus()
-    ElMessage.success(isHistory ? '任务已删除' : '任务已取消')
+    ElMessage.success(shouldDelete ? '任务已删除' : '任务已取消')
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || error.message || (isHistory ? '删除失败' : '取消失败'))
+    ElMessage.error(error.response?.data?.detail || error.message || (shouldDelete ? '删除失败' : '取消失败'))
     throw error
   }
 }
@@ -2590,6 +2602,7 @@ async function initializeASMRSyncPage () {
 }
 
 onMounted(async () => {
+  window.addEventListener('kikoerumanager:events:message', handleHttpDownloadBatchEvent)
   await initializeASMRSyncPage()
   asmrSyncViewActive = true
   if (typeof document !== 'undefined') {
@@ -2617,6 +2630,8 @@ onDeactivated(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('kikoerumanager:events:message', handleHttpDownloadBatchEvent)
+  httpDownloadWorkbenchRequestGuard.invalidate()
   if (typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', handleASMRSyncVisibilityChange)
   }

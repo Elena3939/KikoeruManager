@@ -127,7 +127,7 @@ def build_task_center_event(task, reason: str = "progress") -> dict[str, Any]:
         value = getattr(task, key, None)
         event[key] = value.isoformat() if value else None
     event["failure_reason"] = str(getattr(task, "error_message", "") or runtime.get("failure_reason") or "")
-    event["display_status"] = "partial_failed" if event["status"] == "completed" and (
+    event["display_status"] = "partial_failed" if (event["status"] == "failed" and metadata.get("partial_success")) or event["status"] == "completed" and (
         metadata.get("failed_files") or metadata.get("verification_failures") or metadata.get("failure_reason")
     ) else event["status"]
     if str(getattr(getattr(task, "type", None), "value", getattr(task, "type", "")) or "") == "rj_subtitle_fetch":
@@ -152,6 +152,10 @@ def build_task_center_event(task, reason: str = "progress") -> dict[str, Any]:
                     "current_source_dir",
                     "completed_files",
                     "total_files",
+                    "skipped_files",
+                    "skipped_bytes",
+                    "failed_files",
+                    "retry_count",
                     "active_file_count",
                     "transferred_bytes",
                     "total_bytes",
@@ -174,6 +178,15 @@ def build_task_center_event(task, reason: str = "progress") -> dict[str, Any]:
             for item in changes.values()
         ]
     bonus_probe_meta = metadata.get("bonus_probe_meta")
+    upload_changes = getattr(task, "_upload_file_changes", None)
+    if upload_changes:
+        event["upload_file_changes"] = [
+            {key: item[key] for key in (
+                "id", "name", "relative_path", "size", "uploaded", "progress", "status",
+                "phase", "speed_bytes_per_sec", "retry_count", "failure_reason", "snapshot_at_ms",
+            ) if key in item}
+            for item in upload_changes.values()
+        ]
     if isinstance(bonus_probe_meta, dict):
         event["bonus_probe_meta"] = {
             key: bonus_probe_meta.get(key)
@@ -197,7 +210,7 @@ def _should_emit(event: dict[str, Any]) -> bool:
     task_id = str(event.get("engine_task_id") or "")
     reason = str(event.get("reason") or "progress")
     # 下载运行态已在源头限频；二次节流会丢失已合并的文件变化项。
-    if not task_id or reason in _IMMEDIATE_REASONS or reason == "download_runtime":
+    if not task_id or reason in _IMMEDIATE_REASONS or reason in {"download_runtime", "upload_runtime"}:
         return True
 
     signature = (

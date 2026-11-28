@@ -49,7 +49,7 @@ class LinkedWorkInfo:
     def __init__(self, workno: str, lang: str = 'JPN', work_type: str = 'original'):
         self.workno = workno
         self.lang = lang
-        self.work_type = work_type  # original, parent, child
+        self.work_type = work_type  # original, official_edition, parent, child
 
     @property
     def priority(self) -> int:
@@ -409,6 +409,9 @@ class ASMRDownloadService:
                 'parent': 'parent',
                 'child': 'child',
                 'child_translation': 'child',
+                # 官方并列语言版不是 translation_info 的父子翻译关系。
+                # 保留独立类型，供下载预览和任务详情继续区分官方发行版本。
+                'official_edition': 'official_edition',
             }
             for workno, linked_work in (linked_map or {}).items():
                 normalized_workno = str(workno or '').strip().upper()

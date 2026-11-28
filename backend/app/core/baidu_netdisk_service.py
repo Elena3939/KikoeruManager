@@ -31,6 +31,7 @@ from ..config.settings import get_config, save_config
 from .fs_utils import move_path_replacing_sync, move_path_efficient, move_path_sync
 from .http_download_service import sanitize_http_download_item
 from .resource_budget_service import get_resource_budget_service
+from .baidu_upload_progress import BaiduUploadProgress, PCS_USER_AGENT
 
 logger = logging.getLogger(__name__)
 
@@ -4050,7 +4051,9 @@ class BaiduNetdiskService:
         pcsgo_path = self._resolve_baidu_pcs_go_path()
         work_root = os.path.join(get_config().storage.temp_path, "baidu_netdisk_pcsgo")
         os.makedirs(work_root, exist_ok=True)
-        work_dir = tempfile.mkdtemp(prefix=f"{task.id}_upload_", dir=work_root)
+        # 同一任务重试、暂停恢复复用 CLI 的分片断点数据库。
+        work_dir = os.path.join(work_root, f"{task.id}_upload")
+        os.makedirs(work_dir, exist_ok=True)
         savedir = os.path.join(work_dir, "upload")
         os.makedirs(savedir, exist_ok=True)
         config_dir = os.path.join(work_dir, "config")
@@ -4060,6 +4063,9 @@ class BaiduNetdiskService:
         env["BAIDUPCS_GO_CONFIG_DIR"] = config_dir
 
         upload_files = await asyncio.to_thread(self._build_upload_file_rows, source_paths)
+        if not upload_files:
+            raise BaiduNetdiskError("所选路径没有可上传的文件或目录")
+        tracker = task._baidu_upload_tracker = BaiduUploadProgress(upload_files)
         total_bytes = sum(int(item.get("size") or 0) for item in upload_files)
         started = time.monotonic()
         task.task_metadata.update({
@@ -4070,7 +4076,8 @@ class BaiduNetdiskService:
             "uploaded_files": [],
             "failed_files": [],
             "upload_runtime": {
-                "status": "uploading",
+                "status": "preparing",
+                "phase": "preparing",
                 "total_files": len(upload_files),
                 "completed_files": 0,
                 "failed_files": 0,
@@ -4089,6 +4096,7 @@ class BaiduNetdiskService:
         task.update_progress(1, "准备百度网盘上传")
         cancel_event = asyncio.Event()
         self._task_cancel_events[task.id] = cancel_event
+        succeeded = False
 
         try:
             self._write_baidu_pcsgo_cookie_config(config_dir, cookie, workdir=remote_dir)
@@ -4099,7 +4107,6 @@ class BaiduNetdiskService:
                     log_path=log_path,
                     task=task,
                     cancel_event=cancel_event,
-                    ignore_task_cancel=True,
                     max_runtime_seconds=20,
                 )
             await self._ensure_pcsgo_remote_dir(
@@ -4110,63 +4117,65 @@ class BaiduNetdiskService:
                 task=task,
                 cancel_event=cancel_event,
             )
-            task.update_progress(2, "开始百度网盘上传")
-            await self._run_baidu_pcs_go_command(
-                self._baidu_pcs_go_upload_args(pcsgo_path, source_paths, remote_dir, conflict_policy),
-                env=env,
-                log_path=log_path,
-                task=task,
-                cancel_event=cancel_event,
-                heartbeat_message="BaiduPCS-Go 正在上传到百度网盘",
-                on_output=lambda line: self._update_pcsgo_upload_progress(task, upload_files, started, line),
-            )
-            uploaded_files = []
             for row in upload_files:
-                row["status"] = "completed"
-                row["progress"] = 100
-                row["uploaded"] = int(row.get("size") or 0)
-                uploaded_files.append({**row, "remote_dir": remote_dir})
+                if row.get("is_directory"):
+                    await self._ensure_pcsgo_remote_dir(
+                        pcsgo_path, self._join_remote_dir(remote_dir, row["relative_path"]),
+                        env=env, log_path=log_path, task=task, cancel_event=cancel_event,
+                    )
+                    tracker.update(row, status="completed", progress=100)
+            task.update_progress(2, "开始百度网盘上传")
+            command_error = ""
+            if any(not row.get("is_directory") for row in upload_files):
+                try:
+                    await self._run_baidu_pcs_go_command(
+                        self._baidu_pcs_go_upload_args(pcsgo_path, source_paths, remote_dir, conflict_policy),
+                        env=env, log_path=log_path, task=task, cancel_event=cancel_event,
+                        heartbeat_message="BaiduPCS-Go 正在上传到百度网盘",
+                        on_output=lambda line: self._update_pcsgo_upload_progress(task, upload_files, started, line),
+                        # 上传按每个 CLI 任务最终结果判断，不能把已恢复的重试日志当最终失败。
+                        check_output_errors=False,
+                    )
+                except BaiduNetdiskError as exc:
+                    command_error = self._sanitize_error(exc)
+            for row in upload_files:
+                if row["status"] not in {"completed", "skipped", "failed"}:
+                    tracker.update(row, status="failed", failure_reason=command_error or "上传命令结束，但未收到该文件的成功确认")
+            uploaded_files = [{**row, "remote_dir": remote_dir} for row in upload_files if row["status"] == "completed"]
+            failed_files = [dict(row) for row in upload_files if row["status"] == "failed"]
             duration_ms = int((time.monotonic() - started) * 1000)
-            average_speed = int(total_bytes / max(duration_ms / 1000, 1)) if total_bytes else 0
             task.task_metadata["upload_files"] = upload_files
-            task.task_metadata["uploaded_files"] = uploaded_files[-200:]
-            task.task_metadata["failed_files"] = []
+            task.task_metadata["uploaded_files"] = uploaded_files
+            task.task_metadata["failed_files"] = failed_files
+            task.task_metadata["skipped_files"] = [dict(row) for row in upload_files if row["status"] == "skipped"]
             task.task_metadata["duration_ms"] = duration_ms
-            task.task_metadata["upload_runtime"] = {
-                "status": "completed",
-                "total_files": len(upload_files),
-                "completed_files": len(upload_files),
-                "failed_files": 0,
-                "transferred_bytes": total_bytes,
-                "total_bytes": total_bytes,
-                "speed_bytes_per_sec": 0,
-                "average_speed_bytes": average_speed,
-                "current_file_name": "",
-                "current_relative_path": "",
-                "speed_label": "百度网盘上传",
-            }
-            task.update_progress(100, f"百度网盘上传完成，远端目录 {remote_dir}")
-            if metadata.get("cleanup_local_archive"):
+            self._refresh_upload_runtime(task, upload_files, started=started, current={}, status="failed" if failed_files else "completed")
+            task.task_metadata["upload_runtime"]["average_speed_bytes"] = int(tracker.transferred / max(duration_ms / 1000, 1))
+            succeeded = not failed_files
+            if succeeded:
+                task.update_progress(100, f"百度网盘上传完成，成功 {len(uploaded_files)} 个，跳过 {tracker.counts['skipped']} 个，远端目录 {remote_dir}")
+            if succeeded and not tracker.counts["skipped"] and metadata.get("cleanup_local_archive"):
                 self._cleanup_uploaded_local_archives(source_paths, metadata)
             return {
-                "success": True,
+                "success": succeeded,
                 "remote_dir": remote_dir,
                 "uploaded_files": uploaded_files,
-                "failed_files": [],
+                "failed_files": failed_files,
             }
         except asyncio.CancelledError:
+            paused = not task._pause_event.is_set() and not task.is_cancelled()
             for row in upload_files:
-                if row.get("status") != "completed":
-                    row["status"] = "cancelled"
+                if row.get("status") not in {"completed", "skipped"}:
+                    tracker.update(row, status="paused" if paused else "cancelled", speed_bytes_per_sec=0)
             task.task_metadata["upload_files"] = upload_files
+            self._refresh_upload_runtime(task, upload_files, started=started, current={}, status="paused" if paused else "cancelled")
             raise
         except Exception as exc:
             reason = self._sanitize_error(exc)
             failed_files = []
             for row in upload_files:
-                if row.get("status") != "completed":
-                    row["status"] = "failed"
-                    row["failure_reason"] = reason
+                if row.get("status") not in {"completed", "skipped"}:
+                    tracker.update(row, status="failed", failure_reason=reason)
                     failed_files.append(dict(row))
             task.task_metadata["upload_files"] = upload_files
             task.task_metadata["failed_files"] = failed_files
@@ -4175,7 +4184,9 @@ class BaiduNetdiskService:
         finally:
             if self._task_cancel_events.get(task.id) is cancel_event:
                 self._task_cancel_events.pop(task.id, None)
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(config_dir, "pcs_config.json"))
+            if succeeded:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
     def _resolve_final_dir_for_policy(self, final_dir: str, conflict_policy: str) -> str:
@@ -4384,7 +4395,7 @@ class BaiduNetdiskService:
             "max_download_rate": 0,
             "max_upload_rate": 0,
             "user_agent": _BAIDU_WEB_USER_AGENT,
-            "pcs_ua": "",
+            "pcs_ua": PCS_USER_AGENT,
             "pcs_addr": "pcs.baidu.com",
             "pan_ua": "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;",
             "savedir": os.path.abspath(savedir),
@@ -4975,7 +4986,6 @@ class BaiduNetdiskService:
                     log_path=log_path,
                     task=task,
                     cancel_event=cancel_event,
-                    ignore_task_cancel=True,
                     max_runtime_seconds=30,
                 )
             except BaiduNetdiskError as exc:
@@ -5625,6 +5635,7 @@ class BaiduNetdiskService:
         heartbeat_message: str = "",
         max_runtime_seconds: int = 0,
         on_started: Optional[Callable[[], None]] = None,
+        check_output_errors: bool = True,
     ) -> None:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
@@ -5759,7 +5770,7 @@ class BaiduNetdiskService:
         if proc.returncode != 0:
             tail = self._read_text_tail(log_path)
             raise BaiduNetdiskError(self._sanitize_error(tail or f"BaiduPCS-Go 返回退出码 {proc.returncode}"))
-        failure_message = self._pcsgo_command_failure_message(self._decode_pcsgo_output(bytes(command_output)))
+        failure_message = self._pcsgo_command_failure_message(self._decode_pcsgo_output(bytes(command_output))) if check_output_errors else ""
         if failure_message:
             raise BaiduNetdiskError(failure_message)
 
@@ -5957,72 +5968,18 @@ class BaiduNetdiskService:
         return rows
 
     def _update_pcsgo_upload_progress(self, task, upload_files: List[Dict[str, Any]], started: float, line: str) -> None:
-        text = str(line or "").strip()
-        if not text:
+        tracker = getattr(task, "_baidu_upload_tracker", None)
+        if tracker is None:
+            return
+        row, boundary = tracker.consume(str(line or ""))
+        if row is None:
             return
         now = time.monotonic()
-        state = task.task_metadata.setdefault("_baidu_upload_progress_state", {})
-        parsed_any = False
-        runtime = dict(task.task_metadata.get("upload_runtime") or {})
-        total_bytes = int(runtime.get("total_bytes") or sum(int(row.get("size") or 0) for row in upload_files))
-        transferred = int(runtime.get("transferred_bytes") or 0)
-
-        progress_match = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", text)
-        if progress_match:
-            progress = min(99, max(0, int(float(progress_match.group(1)))))
-            if total_bytes > 0:
-                transferred = max(transferred, int(total_bytes * progress / 100))
-            task.progress = max(int(task.progress or 0), max(2, progress))
-            parsed_any = True
-
-        size_match = re.search(
-            r"(?P<done>\d+(?:\.\d+)?)\s*(?P<done_unit>[KMGTPE]?i?B|B)\s*/\s*(?P<total>\d+(?:\.\d+)?)\s*(?P<total_unit>[KMGTPE]?i?B|B)",
-            text,
-            re.IGNORECASE,
-        )
-        if size_match:
-            transferred = max(transferred, self._parse_pcsgo_size(size_match.group("done"), size_match.group("done_unit")))
-            parsed_total = self._parse_pcsgo_size(size_match.group("total"), size_match.group("total_unit"))
-            if parsed_total > total_bytes:
-                total_bytes = parsed_total
-            parsed_any = True
-
-        speed = int(runtime.get("speed_bytes_per_sec") or 0)
-        speed_match = re.search(
-            r"(?P<speed>\d+(?:\.\d+)?)\s*(?P<unit>[KMGTPE]?i?B|B)\s*/\s*s",
-            text,
-            re.IGNORECASE,
-        )
-        if speed_match:
-            speed = self._parse_pcsgo_size(speed_match.group("speed"), speed_match.group("unit"))
-            parsed_any = True
-
-        current_file = ""
-        for row in upload_files:
-            name = str(row.get("name") or "")
-            rel = str(row.get("relative_path") or "")
-            if name and (name in text or rel in text):
-                current_file = name
-                row["status"] = "uploading"
-                break
-
-        if any(marker in text for marker in ("上传", "秒传", "文件", "目录")):
-            if now - float(state.get("last_log_at") or 0) >= 12:
-                self._append_log(task, self._compact_pcsgo_log_line(text), "info")
-                state["last_log_at"] = now
-
-        if parsed_any and now - float(state.get("last_emit_at") or 0) >= 0.8:
-            self._refresh_upload_runtime(
-                task,
-                upload_files,
-                started=started,
-                current={"name": current_file} if current_file else {},
-                status="uploading",
-                transferred_bytes=transferred,
-                total_bytes=total_bytes,
-                speed_bytes_per_sec=speed,
-            )
-            state["last_emit_at"] = now
+        if boundary or now - tracker.last_emit >= 0.5:
+            tracker.last_emit = now
+            self._refresh_upload_runtime(task, upload_files, started=started, current=row)
+        if boundary and row.get("failure_reason"):
+            self._append_log(task, self._sanitize_error(row["failure_reason"]), "error")
 
     def _refresh_upload_runtime(
         self,
@@ -6032,34 +5989,24 @@ class BaiduNetdiskService:
         started: float,
         current: Dict[str, Any],
         status: str = "uploading",
-        transferred_bytes: int = 0,
-        total_bytes: int = 0,
-        speed_bytes_per_sec: int = 0,
     ) -> None:
-        completed = [row for row in upload_files if str(row.get("status") or "") == "completed"]
-        failed = [row for row in upload_files if str(row.get("status") or "") == "failed"]
-        runtime = dict(task.task_metadata.get("upload_runtime") or {})
-        total = int(total_bytes or runtime.get("total_bytes") or sum(int(row.get("size") or 0) for row in upload_files))
-        transferred = int(transferred_bytes or runtime.get("transferred_bytes") or sum(int(row.get("uploaded") or 0) for row in upload_files))
-        elapsed = max(time.monotonic() - started, 1)
-        speed = int(speed_bytes_per_sec or runtime.get("speed_bytes_per_sec") or (transferred / elapsed if transferred else 0))
-        runtime.update({
-            "status": status,
-            "total_files": len(upload_files),
-            "completed_files": len(completed),
-            "failed_files": len(failed),
-            "transferred_bytes": transferred,
-            "total_bytes": total,
-            "speed_bytes_per_sec": speed,
-            "current_file_name": str(current.get("name") or runtime.get("current_file_name") or ""),
-            "current_relative_path": str(current.get("relative_path") or ""),
-            "speed_label": "百度网盘上传",
-        })
+        tracker = getattr(task, "_baidu_upload_tracker", None)
+        if tracker is None:
+            tracker = task._baidu_upload_tracker = BaiduUploadProgress(upload_files)
+        runtime = tracker.snapshot(status=status, current=current)
+        runtime["elapsed_seconds"] = max(0, time.monotonic() - started)
         task.task_metadata["upload_runtime"] = runtime
         task.task_metadata["upload_files"] = upload_files
-        if total > 0 and transferred > 0:
-            task.progress = max(int(task.progress or 0), min(99, int(transferred / total * 100)))
-        task.current_step = runtime["current_file_name"] or f"百度网盘上传中 {len(completed)}/{len(upload_files)}"
+        task._upload_file_changes = dict(tracker.changes)
+        # 汇总已按文件增量计算；高频事件只写 Redis / SSE，不触发逐字段数据库快照。
+        with task._set_state_silent():
+            resolved_bytes = runtime["transferred_bytes"] + runtime["skipped_bytes"]
+            if runtime["total_bytes"] > 0:
+                task.progress = max(int(task.progress or 0), min(99, int(resolved_bytes * 100 / runtime["total_bytes"])))
+            task.current_step = runtime["current_file_name"] or f"百度网盘上传：成功 {runtime['completed_files']} 个，跳过 {runtime['skipped_files']} 个，失败 {runtime['failed_files']} 个"
+        task.touch_metadata("upload_runtime")
+        tracker.changes.clear()
+        task._upload_file_changes = {}
 
     def _cleanup_uploaded_local_archives(self, source_paths: List[str], metadata: Dict[str, Any]) -> None:
         allowed = set(str(path) for path in list(metadata.get("cleanup_allowed_paths") or []))

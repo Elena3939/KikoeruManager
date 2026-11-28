@@ -199,6 +199,8 @@
                   <span v-if="task.hasSpeed" class="logs-active-speed">{{ task.speedLabel }} {{ (task.speed / 1024 / 1024).toFixed(2) }} MB/s</span>
                   <span v-if="task.hasBytes">{{ formatLogBytes(task.bytes) }}<template v-if="task.total"> / {{ formatLogBytes(task.total) }}</template></span>
                   <span v-if="task.fileCount">文件 {{ task.fileIndex }}/{{ task.fileCount }}</span>
+                  <span v-if="task.skippedFiles">跳过 {{ task.skippedFiles }}</span>
+                  <span v-if="task.failedFiles">失败 {{ task.failedFiles }}</span>
                 </div>
                 <div class="logs-active-timing">
                   <span>已用 {{ formatProgressDuration(Math.max(0, (task.endedMs || progressTicker) - task.startedMs)) }}</span>
@@ -543,11 +545,22 @@ const terminalLines = computed(() => filteredLogs.value.map((log) => {
   if (log.kind === 'noise-group') return log
   if (terminalRowCache.has(log)) return terminalRowCache.get(log)
   const progress = parseTaskProgressLog(log)
+  const progressMessage = progress ? [
+    `● ${progress.title || progress.phase}`,
+    `${progress.progress}%`,
+    progress.fileCount ? `${progress.fileIndex}/${progress.fileCount}` : '',
+    progress.totalBytes ? `${formatLogBytes(progress.downloadedBytes)} / ${formatLogBytes(progress.totalBytes)}` : '',
+    progress.speedBytesPerSec ? `${formatLogBytes(progress.speedBytesPerSec)}/s` : '',
+    progress.active && progress.etaSeconds > 0 ? `剩余 ${formatProgressDuration(progress.etaSeconds * 1000)}` : '',
+    progress.skippedFiles ? `跳过 ${progress.skippedFiles}` : '',
+    progress.failedFiles ? `失败 ${progress.failedFiles}` : '',
+    progress.detail,
+  ].filter(Boolean).join(' · ') : log.message
   const row = {
     ...log, id: log.key, source: log.module || inferSourceFromLevel(log.level),
     kind: progress ? 'task-progress' : 'log', progress: progress?.progress ?? null,
     taskProgress: progress,
-    message: progress ? `● ${progress.title || progress.phase} · ${progress.progress}%${progress.fileCount ? ` · ${progress.fileIndex}/${progress.fileCount}` : ''}${progress.speedBytesPerSec ? ` · ${formatLogBytes(progress.speedBytesPerSec)}/s` : ''} · ${progress.detail}` : log.message,
+    message: progressMessage,
   }
   terminalRowCache.set(log, row)
   return row
@@ -1502,6 +1515,7 @@ const finishedTaskTimers = new Map()
 const terminalTaskIds = new Map()
 let unsubscribeTasks = null
 let unsubscribeTaskBatch = null
+let activeSnapshotChanges = null
 
 const taskLanes = computed(() => {
   const transferPattern = /(upload|download|上传|下载|baidu_netdisk|pikpak|gofile|google_drive|onedrive|transferit|http_download|asmr)/i
@@ -1514,10 +1528,16 @@ const taskLanes = computed(() => {
 })
 const visibleTaskLanes = computed(() => taskLanes.value.filter(lane => lane.tasks.length > 0))
 
-function updateActiveTask(event) {
-  const id = String(event.engine_task_id || event.entity_id || event.id || event.item_id || '').replace(/^engine:/, '')
+const activeTaskId = (event) => String(event.engine_task_id || event.entity_id || event.id || event.item_id || '').replace(/^engine:/, '')
+
+function updateActiveTask(event, fromSnapshot = false) {
+  const id = activeTaskId(event)
   if (!id) return
+  if (!fromSnapshot) activeSnapshotChanges?.add(id)
   const old = activeTasks.value.find((task) => task.id === id)
+  const taskType = event.task_type || old?.taskType || event.domain
+  const isUploadTask = event.domain === 'upload' || old?.domain === 'upload'
+    || ['baidu_netdisk_upload', 'local_library_upload', 'browser_upload'].includes(taskType)
   const status = event.status || old?.status
   const finished = ['completed', 'failed', 'cancelled', 'partial_failed'].includes(status)
   const metadata = event.details?.metadata || event.metadata || event.task_metadata || {}
@@ -1549,15 +1569,17 @@ function updateActiveTask(event) {
     ...metadata.upload_runtime,
     ...event.upload_runtime,
   }
-  if (!newAttempt && old?.domain === 'upload') {
+  if (!newAttempt && old && isUploadTask) {
+    const incomingSnapshot = Number(uploadRuntime.snapshot_at_ms || 0)
+    const previousSnapshot = Number(old.transferRuntime?.snapshot_at_ms || 0)
+    if (incomingSnapshot && previousSnapshot && incomingSnapshot < previousSnapshot && !finished) return
     // 任务中心允许 Redis/SSE 和 overview 交错到达；迟到快照不能把上传字节和文件计数回退。
     for (const key of [
       'transferred_bytes',
       'total_bytes',
       'completed_files',
       'total_files',
-      'current_file_total_bytes',
-      'current_file_uploaded_bytes',
+      'skipped_files',
     ]) {
       const previous = Number(old.transferRuntime?.[key])
       const incoming = Number(uploadRuntime[key])
@@ -1583,7 +1605,6 @@ function updateActiveTask(event) {
     activeTasks.value = activeTasks.value.filter((task) => task.id !== id)
     return
   }
-  const taskType = event.task_type || old?.taskType || event.domain
   const kind = event.kind || metadata.kind || old?.kind || ''
   const currentStep = event.current_step ?? old?.currentStep ?? ''
   const ioActive = ioRuntime.io_active === true
@@ -1620,7 +1641,7 @@ function updateActiveTask(event) {
   const speed = hasSpeed ? number(runtime.speed_bytes_per_sec) : 0
   const bytes = number(ioActive ? runtime.completed_bytes : runtime.downloaded_bytes ?? runtime.transferred_bytes ?? runtime.completed_bytes)
   const total = number(runtime.total_bytes)
-  const hasBytes = (ioActive || !!speedLabel) && (bytes > 0 || total > 0)
+  const hasBytes = (ioActive || !!speedLabel || isUploadTask) && (bytes > 0 || total > 0)
   // 后端 ETA 优先；缺失时只按真实传输数据估算，不把未知值显示成零。
   const backendEta = ioActive ? null : number(uploadRuntime.eta_seconds) || number(event.download_runtime?.eta_seconds)
     || number(event.runtime?.eta_seconds) || number(runtimeUpdate.eta_seconds) || null
@@ -1628,8 +1649,8 @@ function updateActiveTask(event) {
     : (backendEta || (speed > 0 && total > bytes ? Math.ceil((total - bytes) / speed) : null))
   const now = Date.now()
   const incomingProgress = Number(event.progress)
-  const progress = !newAttempt && old?.domain === 'upload' && Number.isFinite(incomingProgress)
-    ? Math.max(Number(old.progress || 0), incomingProgress)
+  const progress = !newAttempt && isUploadTask && Number.isFinite(incomingProgress)
+    ? Math.max(Number(old?.progress || 0), incomingProgress)
     : Math.min(100, number(event.progress ?? old?.progress))
   const task = {
     id, runtime, transferRuntime, ioRuntime, taskType, kind, status, domain, subtype, currentStep, retryCount, sourceKey,
@@ -1642,6 +1663,7 @@ function updateActiveTask(event) {
     failed: ['failed', 'partial_failed'].includes(status), cancelled: status === 'cancelled',
     speed, speedLabel, hasSpeed, hasBytes, bytes, total, eta, fileIndex: runtime.file_index ?? runtime.current_file_index ?? runtime.completed_files ?? 0,
     fileCount: runtime.file_count ?? runtime.total_files ?? 0,
+    skippedFiles: number(runtime.skipped_files), failedFiles: number(runtime.failed_files),
     startedMs: startedMs || old?.startedMs || now - number(runtime.elapsed_seconds) * 1000,
     endedMs: finished ? (parseLogTimeMs(event.completed_at) || old?.endedMs || now) : null,
   }
@@ -1682,11 +1704,27 @@ watch(() => activeTasks.value.length > 0, syncProgressTicker)
 watch(selectedModules, onSearchInput)
 
 async function loadActiveTasks() {
+  const changed = new Set()
+  activeSnapshotChanges = changed
   try {
-    const data = await taskCenterApi.overview()
-    for (const item of data.active_items || []) updateActiveTask(item)
-  } catch (error) { console.warn('获取活动任务失败', error) }
+    const data = await taskCenterApi.runningSnapshot()
+    if (activeSnapshotChanges !== changed) return
+    const items = data.active_items || []
+    const ids = new Set(items.map(activeTaskId))
+    for (const item of items) {
+      if (!changed.has(activeTaskId(item))) updateActiveTask(item, true)
+    }
+    activeTasks.value = activeTasks.value.filter(task => task.finished || ids.has(task.id) || changed.has(task.id))
+  } catch (error) {
+    if (activeSnapshotChanges === changed) console.warn('获取活动任务失败', error)
+  } finally {
+    if (activeSnapshotChanges === changed) activeSnapshotChanges = null
+  }
 }
+
+watch(() => realtime.connected?.value, (connected) => {
+  if (connected) void loadActiveTasks()
+})
 
 function toggleNoiseGroup(row) {
   const keys = new Set(expandedNoise.value)
@@ -1863,17 +1901,18 @@ async function runLogCleanup(action) {
 
 onMounted(() => {
   connectLogStream({ reset: true })
-  realtime.start()
   unsubscribeTasks = realtime.subscribe('task.center.changed', (event) => updateActiveTask(event.payload || event))
   unsubscribeTaskBatch = realtime.subscribe('task.center.changed.batch', (event) => {
     for (const item of event.payload?.events || []) updateActiveTask(item)
   })
+  realtime.start()
   void loadActiveTasks()
   window.addEventListener('keydown', onWindowKeydown)
   document.addEventListener('visibilitychange', syncProgressTicker)
 })
 
 onUnmounted(() => {
+  activeSnapshotChanges = null
   unsubscribeTasks?.()
   unsubscribeTaskBatch?.()
   realtime.stop()

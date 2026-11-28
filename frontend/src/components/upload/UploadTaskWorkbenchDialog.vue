@@ -3,7 +3,7 @@
     :visible="visible"
     :tasks="mappedTasks"
     :refreshing="refreshing"
-    :retrying-keys="[]"
+    :retrying-keys="retryingKeys"
     title="Upload Manager"
     subtitle="库存上传任务"
     empty-title="暂无符合筛选的上传任务"
@@ -22,6 +22,7 @@
     @pause-task="emit('pause-task', $event)"
     @resume-task="emit('resume-task', $event)"
     @cancel-task="emit('cancel-task', $event)"
+    @retry-task="emit('retry-task', $event)"
     @dismiss-task="emit('dismiss-task', $event)"
   >
     <template v-if="$slots['transfer-content']" #transfer-content><slot name="transfer-content" /></template>
@@ -39,9 +40,10 @@ const props = defineProps({
   tasks: { type: Array, default: () => [] },
   refreshing: { type: Boolean, default: false },
   showUploadEta: { type: Boolean, default: true },
+  retryingKeys: { type: Array, default: () => [] },
 })
 
-const emit = defineEmits(['update:visible', 'refresh', 'background', 'close', 'pause-task', 'resume-task', 'cancel-task', 'dismiss-task'])
+const emit = defineEmits(['update:visible', 'refresh', 'background', 'close', 'pause-task', 'resume-task', 'cancel-task', 'retry-task', 'dismiss-task'])
 
 function clampActiveUploadPercent(transferredBytes, totalBytes, status, fallbackProgress = 0) {
   const normalizedStatus = String(status || '')
@@ -59,10 +61,11 @@ function clampActiveUploadPercent(transferredBytes, totalBytes, status, fallback
 const mappedTasks = computed(() => {
   return (Array.isArray(props.tasks) ? props.tasks : []).map((task) => {
     const metadata = task?.task_metadata || {}
-    const selectedPaths = Array.isArray(metadata.selected_paths) ? metadata.selected_paths : []
+    const isBaidu = (task.task_type || metadata.task_kind) === 'baidu_netdisk_upload'
+    const selectedPaths = metadata.selected_paths?.length ? metadata.selected_paths : (metadata.source_paths || [])
     const sourceBasePath = String(metadata.source_base_path || task?.source_path || '').trim()
     const selectedDirCount = Number(metadata.selected_dir_count || selectedPaths.length || 0)
-    const targetPath = String(metadata.target_path || '').trim()
+    const targetPath = String(metadata.remote_dir || metadata.target_path || '').trim()
     const finalOutputPath = String(metadata.final_output_path || task?.output_path || '').trim()
     const uploadRuntime = task?.upload_runtime || {}
     const currentRelativePath = String(uploadRuntime.current_relative_path || '').trim()
@@ -79,21 +82,24 @@ const mappedTasks = computed(() => {
       const currentSource = String(uploadRuntime.current_source_dir || '').replaceAll('\\', '/').replace(/\/$/, '')
       const rowSource = String(file?.source_dir || '').replaceAll('\\', '/').replace(/\/$/, '')
       const isCurrent = relativePath && relativePath === currentRelativePath && (!currentSource || !rowSource || currentSource === rowSource)
-      const isCompleted = String(file?.status || '') === 'completed' || Number(file?.progress || 0) >= 100
+      const fileStatus = String(file?.status || '')
+      const isSkipped = fileStatus === 'skipped'
+      const isCompleted = fileStatus === 'completed' || (!isSkipped && !['failed', 'cancelled', 'paused'].includes(fileStatus) && Number(file?.progress || 0) >= 100)
       return {
+        id: file.id,
         relative_path: relativePath,
         name: String(file?.name || relativePath || '').trim(),
         size_bytes: sizeBytes,
-        progress: isCompleted
+        progress: isCompleted || isSkipped
           ? 100
           : (isCurrent && sizeBytes > 0
               ? Math.min(99, Math.floor(currentUploadedBytes * 100 / sizeBytes))
               : Math.max(0, Math.min(99, Number(file?.progress || 0)))),
-        uploaded: isCompleted
+        uploaded: isSkipped ? 0 : isCompleted
           ? sizeBytes
-          : (isCurrent ? Math.min(sizeBytes, currentUploadedBytes) : Number(file?.uploaded_bytes || 0)),
-        speed_bytes_per_sec: isCurrent ? currentSpeed : 0,
-        status: isCompleted ? 'completed' : (isCurrent ? 'processing' : 'pending'),
+          : Number(file?.uploaded ?? file?.uploaded_bytes ?? (isCurrent ? Math.min(sizeBytes, currentUploadedBytes) : 0)),
+        speed_bytes_per_sec: task.status === 'processing' ? Number(file.speed_bytes_per_sec ?? (isCurrent ? currentSpeed : 0)) : 0,
+        status: isSkipped ? 'skipped' : isCompleted ? 'completed' : (fileStatus || (isCurrent ? 'processing' : 'pending')),
       }
     })
 
@@ -121,9 +127,11 @@ const mappedTasks = computed(() => {
 
     return {
       id: task?.id,
+      task_type: task.task_type || metadata.task_kind,
+      task_domain: task.task_domain || metadata.task_domain,
       status: task?.status,
       display_status: task?.display_status || task?.status,
-      progress: clampActiveUploadPercent(transferredBytes, totalBytes, task?.display_status || task?.status, task?.progress || 0),
+      progress: clampActiveUploadPercent(transferredBytes + Number(uploadRuntime.skipped_bytes || 0), totalBytes, task?.display_status || task?.status, task?.progress || 0),
       current_step: task?.current_step,
       error_message: task?.error_message,
       created_at: task?.created_at,
@@ -142,7 +150,7 @@ const mappedTasks = computed(() => {
       upload_runtime: uploadRuntime,
       task_metadata: {
         ...metadata,
-        source_action: 'local_library_upload',
+        source_action: isBaidu ? 'manual_baidu_netdisk_upload' : 'local_library_upload',
         source_root: sourceBasePath,
         target_path: targetPath,
         final_output_path: finalOutputPath || targetPath,

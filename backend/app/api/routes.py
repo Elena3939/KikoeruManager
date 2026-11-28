@@ -10,7 +10,7 @@ from starlette.staticfiles import NotModifiedResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, func, or_, text
 from pydantic import BaseModel, Field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from datetime import datetime, timedelta
 import asyncio
 import base64
@@ -3407,6 +3407,14 @@ async def get_tasks(status: Optional[str] = None):
     return [_serialize_task_response(task) for task in tasks]
 
 
+@app.get("/api/task-center/running-snapshot")
+async def get_task_center_running_snapshot():
+    """获取日志侧栏当前运行任务，不经过总览排行和历史聚合。"""
+    from ..core.task_center_service import get_task_center_service
+
+    return {"active_items": get_task_center_service().get_running_snapshot()}
+
+
 @app.get("/api/task-center/overview", response_model=TaskCenterOverviewResponse)
 async def get_task_center_overview():
     """获取任务中心总览摘要。"""
@@ -3688,7 +3696,10 @@ async def resume_task(task_id: str):
 async def cancel_task(task_id: str):
     """兼容层：取消原始引擎任务，新动作请改用 /api/task-center/{id}/action。"""
     engine = get_task_engine()
-    engine.cancel_task(task_id)
+    try:
+        await engine.cancel_task_and_wait(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"message": "任务已取消"}
 
 @app.post("/api/tasks/batch-cancel-cleanup", summary="批量取消任务并清理已下载文件")
@@ -3708,16 +3719,18 @@ async def batch_cancel_cleanup(request: Request):
         task = engine.get_task(str(tid))
         if not task:
             continue
+        if task.type == TaskType.HTTP_DOWNLOAD and task.status != TaskStatus.COMPLETED:
+            was_active = task.status in (TaskStatus.PENDING, TaskStatus.PROCESSING, TaskStatus.PAUSED)
+            try:
+                cleanup_result = await engine.cancel_task_and_wait(str(tid)) or {}
+                cleaned += int(cleanup_result.get("cleaned") or 0)
+                cancelled += int(was_active)
+            except ValueError as exc:
+                errors.append({"task_id": str(tid), "error": str(exc)})
+            continue
         if task.status in (TaskStatus.PENDING, TaskStatus.PROCESSING, TaskStatus.PAUSED):
             engine.cancel_task(str(tid))
-            if task.type == TaskType.HTTP_DOWNLOAD:
-                try:
-                    from ..core.http_download_service import get_http_download_service
-
-                    await get_http_download_service().cancel_task(str(tid))
-                except Exception:
-                    logger.debug("等待 HTTP 下载取消失败: task_id=%s", tid, exc_info=True)
-            elif task.type == TaskType.BAIDU_NETDISK_DOWNLOAD:
+            if task.type == TaskType.BAIDU_NETDISK_DOWNLOAD:
                 try:
                     from ..core.baidu_netdisk_service import get_baidu_netdisk_service
 
@@ -18250,16 +18263,20 @@ def _serialize_http_download_task(task, *, compact: bool = False, runtime: Optio
 def _serialize_local_upload_task_status(task, *, compact: bool = False) -> dict:
     metadata = _task_metadata_with_redis_runtime(task)
     status_value, progress, current_step = _task_runtime_response_values(task)
+    task_type = getattr(task.type, "value", str(task.type))
     result = {
         "id": task.id,
+        "task_type": task_type,
+        "task_domain": metadata.get("task_domain", "upload"),
         "status": status_value,
         "display_status": (
             "partial_failed"
             if (
                 metadata.get("local_cleanup_status") == "failed"
                 or metadata.get("verification_failures")
-                or metadata.get("failed_files")
+                or (metadata.get("failed_files") and (metadata.get("uploaded_files") or metadata.get("skipped_files")))
             )
+            and status_value in {"completed", "failed"}
             else status_value
         ),
         "progress": progress,
@@ -18273,11 +18290,18 @@ def _serialize_local_upload_task_status(task, *, compact: bool = False) -> dict:
         "upload_files": metadata.get("upload_files", []),
         "uploaded_files": metadata.get("uploaded_files", []),
         "failed_files": metadata.get("failed_files", []),
+        "skipped_files": metadata.get("skipped_files", []),
         "verification_failures": metadata.get("verification_failures", []),
         "source_lock_failures": metadata.get("source_lock_failures", []),
         "upload_runtime": metadata.get("upload_runtime", {}),
         "progress_log": metadata.get("progress_log", []),
         "task_metadata": {
+            "task_kind": task_type,
+            "retry_count": metadata.get("retry_count", 0),
+            "task_domain": metadata.get("task_domain", "upload"),
+            "remote_dir": metadata.get("remote_dir", ""),
+            "source_paths": metadata.get("source_paths", []),
+            "platforms": metadata.get("platforms", []),
             "source_library_id": metadata.get("source_library_id", ""),
             "source_base_path": metadata.get("source_base_path", ""),
             "selected_paths": metadata.get("selected_paths", []),
@@ -18317,6 +18341,7 @@ def _serialize_local_upload_task_status(task, *, compact: bool = False) -> dict:
                 "local_cleanup_status",
                 "local_cleanup_error",
                 "source_label",
+                "task_kind", "task_domain", "remote_dir", "source_action", "platforms", "retry_count",
             )
         }
     return result
@@ -18872,6 +18897,7 @@ async def http_download_start(request: HttpDownloadStartRequest):
         normalize_http_download_platform,
         sanitize_http_download_preview,
     )
+    from ..core.realtime_event_service import broadcast_event
     from ..core.task_engine import Task, TaskType, get_task_engine
 
     urls = _http_download_urls_from_payload(request.urls)
@@ -18996,6 +19022,16 @@ async def http_download_start(request: HttpDownloadStartRequest):
         await engine.submit(task)
         created_tasks.append({"task_id": task.id, "id": task.id, "platform": source, "platform_label": platform_label})
 
+    workbench_batch = {
+        "batch_id": created_tasks[0]["task_id"],
+        "task_ids": [task["task_id"] for task in created_tasks],
+    }
+    broadcast_event({
+        "type": "http-download.batch.started",
+        "id": workbench_batch["batch_id"],
+        "domain": "http_download",
+        "payload": workbench_batch,
+    })
     message = (
         f"已按平台创建 {len(created_tasks)} 个 HTTP 下载任务，共 {len(ok_items)} 个直链"
         if len(created_tasks) > 1
@@ -19006,6 +19042,7 @@ async def http_download_start(request: HttpDownloadStartRequest):
         "message": message,
         "task": created_tasks[0],
         "tasks": created_tasks,
+        "workbench_batch": workbench_batch,
         "preview": public_preview,
     }
 
@@ -19533,6 +19570,12 @@ async def baidu_netdisk_retry_task(task_id: str):
         task.task_metadata["failed_files"] = []
         task.task_metadata["upload_runtime"] = {}
         task.task_metadata["failure_reason"] = ""
+        task.task_metadata["skipped_files"] = []
+        task.task_metadata.pop("partial_success", None)
+        task.task_metadata.pop("baidu_netdisk_upload_final_status", None)
+        task.task_metadata["retry_count"] = int(task.task_metadata.get("retry_count") or 0) + 1
+        task._last_log_progress_snapshot = None
+        task._last_logged_progress = 0
         task.status = TaskStatus.PENDING
         task.progress = 0
         task.current_step = "等待重新上传"
@@ -19801,16 +19844,19 @@ async def http_download_resume_task(task_id: str):
 
 @app.post("/api/http-download/task/{task_id}/cancel")
 async def http_download_cancel_task(task_id: str):
-    from ..core.http_download_service import get_http_download_service
-    from ..core.task_engine import TaskType, get_task_engine
+    from ..core.task_engine import TaskStatus, TaskType, get_task_engine
 
     engine = get_task_engine()
     task = engine.get_task(task_id)
     if not task or task.type != TaskType.HTTP_DOWNLOAD:
         raise HTTPException(status_code=404, detail="HTTP 下载任务不存在")
-    engine.cancel_task(task_id)
-    await get_http_download_service().cancel_task(task_id)
-    return {"success": True, "message": "任务已取消"}
+    if task.status == TaskStatus.COMPLETED:
+        raise HTTPException(status_code=409, detail="下载任务已完成")
+    try:
+        result = await engine.cancel_task_and_wait(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"success": True, "message": "下载已取消，任务文件已清理", "cleaned": (result or {}).get("cleaned", 0)}
 
 
 @app.post("/api/http-download/task/{task_id}/retry")
@@ -21903,7 +21949,8 @@ async def local_upload_status(task_ids: str = "", include_hidden: bool = True, c
         if requested_ids:
             await engine.revive_superseded_local_upload_tasks(requested_ids)
         all_tasks = engine.get_all_tasks(include_hidden=bool(include_hidden))
-        upload_tasks = [t for t in all_tasks if t.type == TaskType.LOCAL_LIBRARY_UPLOAD]
+        # 百度网盘上传复用同一上传工作台和 SSE 事件，不再把它从上传状态查询中排除。
+        upload_tasks = [t for t in all_tasks if t.type in {TaskType.LOCAL_LIBRARY_UPLOAD, TaskType.BAIDU_NETDISK_UPLOAD}]
         upload_task_map = {str(t.id): t for t in upload_tasks}
         if requested_ids:
             selected_tasks = [upload_task_map[task_id] for task_id in requested_ids if task_id in upload_task_map]

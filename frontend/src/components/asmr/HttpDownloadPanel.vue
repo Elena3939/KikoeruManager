@@ -1024,16 +1024,16 @@ async function start() {
       selectedItems: syncBaiduCustomNamingPayload(selectedOkItems.value)
     })
     const ids = (result.tasks || []).map(item => item.task_id || item.id).filter(Boolean)
-    emit('started', ids)
+    emit('started', isBaidu.value ? ids : result.workbench_batch)
     previewNeedsMaterialize.value = false
     addPreviewLog(result.message || `${panelTitle.value}任务已创建`, 'success')
     ElMessage.success(result.message || `${panelTitle.value}任务已创建`)
     clearStartedInputUrls(selectedOkItems.value)
     previewDialogVisible.value = false
   } catch (error) {
-    if (isRequestTimeout(error)) {
+    if (isBaidu.value && isRequestTimeout(error)) {
       try {
-        const recoveredIds = await recoverStartedTasksAfterTimeout(startedAtMs)
+        const recoveredIds = await recoverBaiduStartedTasksAfterTimeout(startedAtMs)
         if (recoveredIds.length) {
           emit('started', recoveredIds)
           previewNeedsMaterialize.value = false
@@ -1123,27 +1123,11 @@ function taskTimestamp(task) {
   return Number.isFinite(timestamp) ? timestamp : 0
 }
 
-function taskPlatform(task) {
-  if (isBaidu.value) return 'baidu_netdisk'
-  return sourceKey(task?.task_metadata?.download_mode || task?.download_mode || task?.platform || task?.platform_label || '')
-}
-
-function expectedStartPlatforms() {
-  if (isBaidu.value) return new Set(['baidu_netdisk'])
-  const values = selectedOkItems.value.map(item => sourceKey(item?.source || item?.download_mode || sourceFromUrl(item?.url || item?.masked_url || '')))
-  return new Set(values.filter(Boolean))
-}
-
-async function recoverStartedTasksAfterTimeout(startedAtMs) {
-  const result = await activeApi.value.status()
-  const platforms = expectedStartPlatforms()
+async function recoverBaiduStartedTasksAfterTimeout(startedAtMs) {
+  const result = await baiduNetdiskApi.status()
   const threshold = Number(startedAtMs || 0) - START_TIMEOUT_RECOVERY_WINDOW_MS
   return (Array.isArray(result?.tasks) ? result.tasks : [])
     .filter(task => taskTimestamp(task) >= threshold)
-    .filter(task => {
-      const platform = taskPlatform(task)
-      return !platforms.size || platforms.has(platform)
-    })
     .map(task => task.id)
     .filter(Boolean)
 }
