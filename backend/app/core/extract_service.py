@@ -4732,6 +4732,29 @@ class ExtractService:
         if validated_backend == "python_zip":
             validated_backend = self.seven_zip
         opaque_password_prevalidated = nested_probe_results.get(selected_password) == "ok"
+        remap_file_list = opaque_file_list
+        if task is not None and not remap_file_list:
+            remap_file_list = await self._list_archive_contents(
+                archive_path,
+                password=selected_password,
+                task=task,
+                command_timeout=self.PRECHECK_LIST_TIMEOUT_SECONDS,
+                slot_wait_timeout=0,
+                update_task_progress=False,
+            )
+        nested_path_remap_required = bool(
+            task is not None
+            and remap_file_list
+            and self._build_long_component_path_remap(
+                ArchiveInfo(archive_path, remap_file_list, password=selected_password),
+                output_path,
+            )
+        )
+        if nested_path_remap_required:
+            logger.info(
+                "嵌套压缩包清单包含超长路径组件，将在解压前启用流式重映射: %s",
+                archive_name,
+            )
         # 父密码只决定候选顺序；当前层内容验证成功才允许不限时解压。
         trusted_parent_password = str(parent_password or "")
         has_trusted_parent_password = bool(trusted_parent_password) and selected_password == trusted_parent_password
@@ -4897,6 +4920,31 @@ class ExtractService:
 
         for index, password in enumerate(password_list):
             await asyncio.to_thread(clean_output)
+            if nested_path_remap_required:
+                remap_info = ArchiveInfo(archive_path, remap_file_list, password=password)
+                remap_success, remap_reason = await self._try_extract_with_path_remap(
+                    remap_info,
+                    output_path,
+                    password,
+                    task,
+                )
+                if remap_success:
+                    candidate_evidence(
+                        password,
+                        candidate_sources.get(password, []),
+                        extraction="passed",
+                    )
+                    logger.info(
+                        "嵌套压缩包已使用路径重映射成功解压: %s",
+                        archive_name,
+                    )
+                    return True, password or None
+                logger.warning(
+                    "嵌套压缩包路径重映射候选失败，尝试下一密码: archive=%s reason=%s",
+                    archive_name,
+                    remap_reason or "unknown",
+                )
+                continue
             if password and not password.isascii() and self._is_zip_like_archive(archive_path):
                 info = ArchiveInfo(archive_path, opaque_file_list or [], password=password)
                 compatible, reason = await self._try_extract_zip_with_python(info, output_path, password, task=task)

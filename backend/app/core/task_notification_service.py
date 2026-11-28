@@ -718,9 +718,7 @@ def _write_sync(event_key: str, event_type: str, task, group_key: str, group_typ
         db.close()
 
 
-async def start_outbox_worker() -> None:
-    """后台 outbox 邮件发送 worker，在应用启动时作为 asyncio 任务运行"""
-    logger.info("[通知] outbox worker 启动")
+def _recover_outbox_on_startup() -> None:
     # 回收上一次进程被旧 bug 卡死的 sending 记录，重新排队发送
     try:
         from ..models.database import SessionLocal, NotificationOutbox
@@ -752,6 +750,12 @@ async def start_outbox_worker() -> None:
             db.close()
     except Exception:
         logger.warning("[通知] outbox 启动回收失败", exc_info=True)
+
+
+async def start_outbox_worker() -> None:
+    """后台 outbox 邮件发送 worker，在应用启动时作为 asyncio 任务运行"""
+    logger.info("[通知] outbox worker 启动")
+    await asyncio.to_thread(_recover_outbox_on_startup)
     while True:
         try:
             await _process_outbox_once()
@@ -760,15 +764,8 @@ async def start_outbox_worker() -> None:
         await asyncio.sleep(30)
 
 
-async def _process_outbox_once() -> None:
+def _claim_pending_outbox() -> list[dict]:
     from ..models.database import SessionLocal, NotificationOutbox
-    from ..config.settings import get_config
-    from .notification_email_service import send_notification_email
-    from .notification_template_service import render_email_for_outbox
-
-    cfg = get_config().notification_email
-    if not cfg.enabled:
-        return
 
     now = datetime.now()
     db = SessionLocal()
@@ -795,10 +792,23 @@ async def _process_outbox_once() -> None:
     except Exception:
         db.rollback()
         logger.warning("[通知] outbox 标记 sending 失败", exc_info=True)
-        return
+        return []
     finally:
         db.close()
 
+    return pending_snapshots
+
+
+async def _process_outbox_once() -> None:
+    from ..config.settings import get_config
+    from .notification_email_service import send_notification_email
+    from .notification_template_service import render_email_for_outbox
+
+    cfg = get_config().notification_email
+    if not cfg.enabled:
+        return
+
+    pending_snapshots = await asyncio.to_thread(_claim_pending_outbox)
     if not pending_snapshots:
         return
 
@@ -814,13 +824,15 @@ async def _process_outbox_once() -> None:
         item_id = snap['id']
         async with send_sem:
             try:
-                subject, html_body, text_body = render_email_for_outbox(snap['payload'])
+                subject, html_body, text_body = await asyncio.to_thread(
+                    render_email_for_outbox, snap['payload']
+                )
                 ok = await send_notification_email(subject, html_body, text_body)
-                _update_outbox_status(item_id, ok, cfg, error='' if ok else '发送失败')
+                await asyncio.to_thread(_update_outbox_status, item_id, ok, cfg, error='' if ok else '发送失败')
                 logger.info(f"[通知] outbox 发送结果 id={item_id} ok={ok}")
             except Exception as e:
                 logger.error(f"[通知] outbox 发送异常 id={item_id}: {e}", exc_info=True)
-                _update_outbox_status(item_id, False, cfg, error=str(e))
+                await asyncio.to_thread(_update_outbox_status, item_id, False, cfg, error=str(e))
 
     await asyncio.gather(
         *[_send_one(s) for s in pending_snapshots],

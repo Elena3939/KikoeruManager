@@ -1412,13 +1412,15 @@ class DeferredArchiveService:
         if page < 1 or not 1 <= page_size <= 100:
             raise ValueError("归档分页参数无效")
         with SessionLocal() as db:
-            cutoff = self._database_now(db) - timedelta(seconds=self._starvation_seconds())
+            starvation_seconds = self._starvation_seconds()
+            cutoff = func.now() - timedelta(seconds=starvation_seconds)
             counts = {value: 0 for value in sorted(statuses)}
             counts.update(dict(db.query(DeferredArchiveJob.status, func.count()).group_by(DeferredArchiveJob.status).all()))
             query = db.query(DeferredArchiveJob)
             if status:
                 query = query.filter(DeferredArchiveJob.status == status)
-            total = query.count()
+            # 状态汇总已包含总数，翻页无需再扫描一次；数据库时间直接在分页 SQL 中计算。
+            total = counts[status] if status else sum(counts.values())
             rows = (query.add_columns(
                 (DeferredArchiveJob.created_at <= cutoff).label("starved"),
                 (DeferredArchiveJob.available_at <= func.now()).label("ready"),
@@ -1456,7 +1458,7 @@ class DeferredArchiveService:
                 })
             return {"items": items, "total": total, "page": page, "page_size": page_size,
                     "pending_count": counts["pending"], "counts_by_status": counts,
-                    "starvation_seconds": self._starvation_seconds()}
+                    "starvation_seconds": starvation_seconds}
 
     async def control_job(self, job_id: str, action: str) -> dict[str, Any]:
         """人工操作提交成功后通知父任务和实时队列，状态限制由行锁内校验。"""

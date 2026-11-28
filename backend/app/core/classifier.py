@@ -459,7 +459,30 @@ class SmartClassifier:
                 progress_cb,
             )
             if not self._directory_has_files(final_path):
-                raise RuntimeError("新作入库产物没有文件，拒绝删除库存空壳")
+                metadata = task.task_metadata or {}
+                source_files = [
+                    item for item in metadata.get("file_tree_items") or []
+                    if isinstance(item, dict) and item.get("type") == "file"
+                ]
+                reason = "新作入库目录中没有可入库文件"
+                if int(metadata.get("filtered_count") or 0) > 0:
+                    from .extract_service import ExtractService
+
+                    subtitle_only = bool(source_files) and all(
+                        Path(str(item.get("name") or item.get("relative_path") or "")).suffix.lower()
+                        in ExtractService.SUBTITLE_FILE_EXTENSIONS
+                        for item in source_files
+                    )
+                    reason = (
+                        f"新包解压成功，但来源仅含 {len(source_files)} 个字幕文件，"
+                        "按当前新作入库规则过滤后，没有可用于补全原作的作品文件"
+                        if subtitle_only
+                        else "新包解压成功，但按当前过滤规则处理后，没有剩余可入库文件"
+                    )
+                raise RuntimeError(
+                    f"库存原作 {rjcode} 目录为空，已按新作入库处理；{reason}；"
+                    "原库存空目录已保留，未执行空壳替换"
+                )
             if not os.path.isdir(old_path) or self._directory_has_files(old_path):
                 actual_relative = manager._index_relative_path(target_library, final_path)
                 actual_effects = {

@@ -1,4 +1,5 @@
 const skipLabels = {
+  candidate: '其他扫描候选占用',
   deferred_archive: '归档占用',
   problem: '问题作品占用',
   task: '已有任务占用',

@@ -49,11 +49,11 @@
     <footer class="queue-pager mt-2.5 flex shrink-0 items-center justify-between gap-2 pt-2.5 text-[11px]">
       <span class="queue-muted text-slate-500">共 {{ data.total }} 项</span>
       <div class="flex items-center gap-1">
-        <StatefulButton unstyled class="queue-control queue-page-control" :show-default-icons="false" :disabled="loading || page <= 1" aria-label="上一页" title="上一页" @click="() => changePage(page - 1)">
+        <StatefulButton unstyled class="queue-control queue-page-control" :success-hold="0" :show-default-icons="false" :disabled="loading || page <= 1" aria-label="上一页" title="上一页" @click="() => changePage(page - 1)">
           <template #prefix="{ state }"><component :is="state === 'loading' ? RefreshCw : state === 'success' ? Check : state === 'error' ? CircleAlert : ChevronLeft" :size="12" :class="{ 'animate-spin': state === 'loading' }" /></template>
         </StatefulButton>
         <span class="queue-page-indicator tabular-nums">{{ page }} / {{ pages }}</span>
-        <StatefulButton unstyled class="queue-control queue-page-control" :show-default-icons="false" :disabled="loading || page >= pages" aria-label="下一页" title="下一页" @click="() => changePage(page + 1)">
+        <StatefulButton unstyled class="queue-control queue-page-control" :success-hold="0" :show-default-icons="false" :disabled="loading || page >= pages" aria-label="下一页" title="下一页" @click="() => changePage(page + 1)">
           <template #prefix="{ state }"><component :is="state === 'loading' ? RefreshCw : state === 'success' ? Check : state === 'error' ? CircleAlert : ChevronRight" :size="12" :class="{ 'animate-spin': state === 'loading' }" /></template>
         </StatefulButton>
       </div>
@@ -88,6 +88,12 @@ let timer = null
 let unsubscribe = null
 let controller = null
 let requestId = 0
+let pageRevision = 0
+let refreshPending = false
+const pageCache = new Map()
+const pageRequests = new Map()
+const cacheTtl = 15000
+const maxCachedPages = 6
 
 function formatTime(value) {
   return value ? String(value).replace('T', ' ').slice(0, 19) : '—'
@@ -99,32 +105,99 @@ function formatSize(value) {
   if (size < 1024 ** 3) return `${(size / 1024 ** 2).toFixed(1)} MB`
   return `${(size / 1024 ** 3).toFixed(2)} GB`
 }
-async function refresh() {
+function invalidatePages() {
+  pageRevision += 1
+  pageCache.clear()
+  for (const request of pageRequests.values()) {
+    if (request.controller !== controller) request.controller.abort()
+  }
+  pageRequests.clear()
+}
+function cachedPage(key) {
+  const entry = pageCache.get(key)
+  if (entry && Date.now() - entry.time < cacheTtl) return entry.result
+  pageCache.delete(key)
+}
+function requestPage(targetPage) {
+  const params = { status: status.value, page: targetPage, page_size: pageSize }
+  const key = `${params.status}:${targetPage}`
+  if (pageRequests.has(key)) return pageRequests.get(key)
+  const revision = pageRevision
+  const request = { controller: new AbortController() }
+  request.promise = deferredArchiveApi.list(params, { signal: request.controller.signal }).then((result) => {
+    if (active && revision === pageRevision && !request.controller.signal.aborted) {
+      pageCache.delete(key)
+      pageCache.set(key, { result, time: Date.now() })
+      if (pageCache.size > maxCachedPages) pageCache.delete(pageCache.keys().next().value)
+    }
+    return result
+  }).finally(() => {
+    if (pageRequests.get(key) === request) pageRequests.delete(key)
+  })
+  pageRequests.set(key, request)
+  return request
+}
+function prefetchNextPage() {
+  const next = page.value + 1
+  if (!active || next > pages.value || cachedPage(`${status.value}:${next}`)) return
+  // 每次只预读下一页；点击时直接复用同一请求，不递归加载整队列。
+  requestPage(next).promise.catch(() => {})
+}
+async function loadPage(targetPage = page.value) {
   const id = ++requestId
   controller?.abort()
-  controller = new AbortController()
-  loading.value = true
+  controller = null
+  const cached = cachedPage(`${status.value}:${targetPage}`)
+  loading.value = !cached
   try {
-    const result = await deferredArchiveApi.list({ status: status.value, page: page.value, page_size: pageSize }, { signal: controller.signal })
+    let result = cached
+    if (!result) {
+      const request = requestPage(targetPage)
+      controller = request.controller
+      result = await request.promise
+    }
     if (id !== requestId) return
+    const lastPage = Math.max(1, Math.ceil(result.total / pageSize))
+    if (targetPage > lastPage) return await loadPage(lastPage)
     data.value = result
     error.value = ''
-    if (page.value > pages.value) {
-      page.value = pages.value
-      return await refresh()
-    }
+    // 页码与列表一起发布，失败时保留原页，避免出现新页码配旧内容。
+    page.value = targetPage
+    prefetchNextPage()
   } catch (cause) {
     if (id !== requestId || cause?.code === 'ERR_CANCELED') return
     error.value = cause?.response?.data?.detail || cause.message || '归档队列读取失败'
     throw cause
   } finally {
-    if (id === requestId) loading.value = false
+    if (id === requestId) {
+      controller = null
+      loading.value = false
+      if (refreshPending) queueRefresh()
+    }
   }
+}
+function refresh() {
+  clearTimeout(timer)
+  timer = null
+  refreshPending = false
+  invalidatePages()
+  return loadPage()
+}
+function queueRefresh() {
+  if (!active || timer !== null) return
+  timer = setTimeout(() => {
+    timer = null
+    if (loading.value) return
+    refreshPending = false
+    loadPage().catch(() => {})
+  }, 350)
 }
 function scheduleRefresh() {
   if (!active) return
-  clearTimeout(timer)
-  timer = setTimeout(() => refresh().catch(() => {}), 350)
+  invalidatePages()
+  refreshPending = true
+  // 实时刷新等待用户当前翻页完成，不反复取消正在进行的请求。
+  queueRefresh()
 }
 function changeStatus(value) {
   status.value = value
@@ -132,8 +205,7 @@ function changeStatus(value) {
   return refresh().catch(() => {})
 }
 function changePage(value) {
-  page.value = value
-  return refresh()
+  return loadPage(Math.max(1, Math.min(value, pages.value)))
 }
 async function runAction(job, action) {
   if (action === 'cancel') {
@@ -162,6 +234,9 @@ function deactivate() {
   if (!active) return
   active = false
   clearTimeout(timer)
+  timer = null
+  refreshPending = false
+  invalidatePages()
   unsubscribe?.()
   controller?.abort()
   requestId += 1

@@ -6,7 +6,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 
 from ..models.database import (
@@ -784,6 +784,51 @@ class InputScanRepository:
                 ).delete(synchronize_session=False)
                 run.scan_status, run.producer_closed = "cancelled", True
             self._touch(run)
+
+    def finish_failed(self, scan_id):
+        """工作线程退出后关闭尚未交接的候选，保留待核对的改名占用。"""
+        with self.session_factory.begin() as db:
+            source_lock(db)
+            run = db.query(InputScanRun).filter_by(id=scan_id).with_for_update().one()
+            if run.scan_status != "failed":
+                return
+            pending = db.query(InputScanCandidate).filter(
+                InputScanCandidate.scan_id == scan_id,
+                InputScanCandidate.task_id.is_(None),
+                ~InputScanCandidate.state.in_(TERMINAL),
+            )
+            ids = [row.id for row in pending.with_entities(InputScanCandidate.id)]
+            if not ids:
+                return
+            pending.update({
+                "state": "failed", "reason": "扫描批次中断，未生成任务，可重新扫描",
+                "version": InputScanCandidate.version + 1, "updated_at": get_local_now(),
+            }, synchronize_session=False)
+            db.query(InputSourceClaim).filter(
+                InputSourceClaim.owner_type == "candidate", InputSourceClaim.owner_id.in_(ids),
+                ~InputSourceClaim.owner_id.in_(select(InputScanCandidate.id).where(
+                    InputScanCandidate.preparation["normalization"]["status"].astext == "prepared",
+                )),
+            ).delete(synchronize_session=False)
+            self._touch(run)
+
+    def unfinished_scan_cleanup(self):
+        """启动时只找有待清理目录或未收尾候选的终态批次。"""
+        preparation = InputScanCandidate.preparation
+        has_stages = func.jsonb_array_length(preparation["stage_paths"]) > func.coalesce(
+            func.jsonb_array_length(preparation["handed_off_stage_paths"]), 0,
+        )
+        with self.session_factory() as db:
+            return db.query(InputScanRun.id, InputScanRun.scan_status).join(
+                InputScanCandidate, InputScanCandidate.scan_id == InputScanRun.id,
+            ).filter(
+                InputScanRun.scan_status.in_(["completed", "cancelled", "failed"]),
+                or_(has_stages, and_(
+                    InputScanRun.scan_status == "failed",
+                    InputScanCandidate.task_id.is_(None),
+                    ~InputScanCandidate.state.in_(TERMINAL),
+                )),
+            ).distinct().all()
 
     def snapshot(self, scan_id, *, materialize=False):
         """查询只读；协调者按节流周期物化有变化的父记录。"""

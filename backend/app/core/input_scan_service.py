@@ -141,6 +141,10 @@ class InputScanService:
     async def recover(self):
         """单进程重启后重枚举未闭合目录；候选身份及派发意图保持不变。"""
         await finish_thread(self.repository.reconcile_sources)
+        for scan_id, status in await finish_thread(self.repository.unfinished_scan_cleanup):
+            await self._cleanup_stages(scan_id, keep_going=True)
+            if status == "failed":
+                await finish_thread(self.repository.finish_failed, scan_id)
         ids = await finish_thread(self.repository.recoverable)
         for scan_id in ids:
             snapshot = await self.get(scan_id)
@@ -221,7 +225,7 @@ class InputScanService:
         receiver = None
         checks = {}
         try:
-            await self._cleanup_stages(scan_id)
+            await self._cleanup_stages(scan_id, keep_going=True)
             await finish_thread(self.repository.resume, scan_id)
             snapshot = await self.get(scan_id)
             event_driven = snapshot["policy"].get("event_driven", False)
@@ -322,9 +326,11 @@ class InputScanService:
                     await discovery.stop()
                 except Exception:
                     logger.exception("目录发现线程退出异常: %s", scan_id)
-            await self._cleanup_stages(scan_id)
+            await self._cleanup_stages(scan_id, keep_going=True)
             snapshot = await self.get(scan_id)
-            if snapshot["cancel_requested"]:
+            if snapshot["status"] == "failed":
+                await finish_thread(self.repository.finish_failed, scan_id)
+            elif snapshot["cancel_requested"]:
                 await finish_thread(self.repository.finish_cancel, scan_id)
             elif snapshot["status"] != "failed" and (
                 not snapshot["producer_closed"] or snapshot["pending_count"]
@@ -498,15 +504,16 @@ class InputScanService:
         finally:
             if acquired:
                 engine.release_input_preflight(candidate["id"])
-            await self._cleanup_stages(candidate["scan_id"], candidate["id"])
+            await self._cleanup_stages(candidate["scan_id"], candidate["id"], keep_going=True)
 
-    async def _cleanup_stages(self, scan_id, candidate_id=None):
+    async def _cleanup_stages(self, scan_id, candidate_id=None, *, keep_going=False):
         import re
         import shutil
         for owner, path in await finish_thread(self.repository.stage_paths, scan_id, candidate_id):
-            if not re.fullmatch(r"scan_stage_[0-9a-f]{32}", os.path.basename(path)) or os.path.islink(path):
-                raise ValueError("扫描临时目录身份不合法，拒绝清理")
             def cleanup():
+                if not re.fullmatch(r"scan_stage_[0-9a-f]{32}", os.path.basename(path)) or os.path.islink(path):
+                    raise ValueError("扫描临时目录身份不合法，拒绝清理")
+
                 def onerror(function, failed_path, exc_info):
                     # 文件被并发移走属于已清理；权限和磁盘异常必须保留。
                     if not isinstance(exc_info[1], FileNotFoundError):
@@ -515,7 +522,14 @@ class InputScanService:
                 shutil.rmtree(path, onerror=onerror)
                 if os.path.lexists(path):
                     raise OSError(f"扫描临时目录仍存在，保留清理账本: {path}")
-            await finish_thread(cleanup)
+            try:
+                await finish_thread(cleanup)
+            except (OSError, ValueError):
+                if not keep_going:
+                    raise
+                logger.warning("扫描临时目录清理失败，保留清理记录: scan=%s candidate=%s path=%s",
+                               scan_id, owner, path, exc_info=True)
+                continue
             await finish_thread(self.repository.clear_stage, owner, path)
 
     @staticmethod
