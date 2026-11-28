@@ -15,6 +15,7 @@ from .rj_subtitle_task_service import existing_location_task, location_key, subm
 logger = logging.getLogger(__name__)
 PROBE_SOURCE = 'rj_subtitle'
 PROBE_VERSION = 1
+TARGET_RULE_VERSION = 2
 
 
 class SubtitleRepairTargetSkipped(ValueError):
@@ -56,7 +57,7 @@ class CircleSubtitleRepairService:
         from .library_manager import get_library_manager
         libraries = sorted(get_library_manager()._active_libraries(), key=lambda item: item.id)
         statuses = {row.library_id: row for row in db.query(LibraryIndexStatus).populate_existing().all()}
-        parts, ready = [], True
+        parts, ready = [TARGET_RULE_VERSION], True
         for library in libraries:
             status = statuses.get(library.id)
             parts.append([
@@ -183,6 +184,7 @@ class CircleSubtitleRepairService:
                     summaries[library_id] = index.summarize_subtitle_targets_many(library_id, paths,
                         audio_extensions=subtitle.AUDIO_EXTENSIONS, subtitle_extensions=subtitle.SUBTITLE_EXTENSIONS)
         seen = set()
+        candidates = {}
         for entry in entries:
             code, library = normalize_code(entry.rjcode), libraries.get(entry.library_id)
             if code not in result or not library:
@@ -200,16 +202,30 @@ class CircleSubtitleRepairService:
             complete = summary is not None
             audio = (summary or {}).get('audio_count', 0)
             count = (summary or {}).get('subtitle_count', 0)
-            result[code].append({'rjcode': code, 'library_id': library.id, 'library_name': library.name,
+            candidates[(code, *key)] = {'rjcode': code, 'library_id': library.id, 'library_name': library.name,
                 'library_type': library.type, 'folder_path': path, 'folder_name': entry.name,
                 'subtitle_count': count, 'audio_count': audio, 'index_complete': complete,
                 'eligible': complete and not count and audio > 0,
-                'reason': '目录摘要超出检查上限' if not complete else '已有字幕' if count else '无音频' if not audio else ''})
+                'reason': '目录摘要超出检查上限' if not complete else '已有字幕' if count else '无音频' if not audio else ''}
+        for (code, library_id, path), target in candidates.items():
+            # 父目录摘要覆盖整棵子树。音频数量相同，说明父目录没有额外音频。
+            audio = target['audio_count']
+            parent = path.rpartition('/')[0]
+            duplicate = False
+            while parent and audio > 0:
+                outer = candidates.get((code, library_id, parent))
+                if outer and outer['audio_count'] == audio:
+                    duplicate = True
+                    break
+                parent = parent.rpartition('/')[0]
+            if not duplicate:
+                result[code].append(target)
         return result
 
     def decorate_items(self, db, items):
         from .request_performance import measure_stage, request_metrics
-        codes = {normalize_code(item.get('canonical_rjcode')) for item in items if not item.get('is_bonus_work') and not item.get('is_unreleased')} - {''}
+        codes = {normalize_code(item.get('canonical_rjcode')) for item in items
+                 if not item.get('is_bonus_work') and not item.get('is_unreleased') and item.get('work_type') != 'MOV'} - {''}
         metrics = request_metrics.get()
         if metrics is not None:
             metrics['subtitle_work_count'] = len(codes)
@@ -321,7 +337,8 @@ class CircleSubtitleRepairService:
             rows = db.query(CircleWork).filter(CircleWork.circle_id == circle_id, CircleWork.canonical_rjcode.in_(codes)).all()
             from .release_dates import is_unreleased
             unreleased = {row.rjcode for row in db.query(WorkMetadata).filter(WorkMetadata.rjcode.in_(codes)).all() if is_unreleased(row.release_date)}
-            valid = {row.canonical_rjcode for row in rows if not row.is_bonus_work and row.canonical_rjcode not in unreleased}
+            valid = {row.canonical_rjcode for row in rows if not row.is_bonus_work and row.canonical_rjcode not in unreleased
+                     and not any(fact.get("work_type") == "MOV" for fact in (row.edition_facts or []))}
         targets = self.indexed_targets(valid)
         return [{'canonical_rjcode': code, 'targets': targets.get(code, []),
                  'reason': '作品不属于当前社团或不是原作' if code not in valid else '库存索引未找到真实原作目录，请刷新索引' if not targets.get(code) else ''} for code in codes]

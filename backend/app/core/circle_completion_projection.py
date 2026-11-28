@@ -10,6 +10,7 @@ from ..models.database import (
     CircleCompletionProjection as Projection,
     CircleCompletionProjectionRow as ProjectionRow,
 )
+from .circle_completion_presentation import completion_bonus_inventory_scope
 from .release_dates import is_unreleased
 
 STATUS_KEYS = ("repairable", "downloadable", "missing", "no_source", "has_early_bonus", "no_early_bonus")
@@ -28,23 +29,30 @@ def _search_text(item):
     )).lower()
 
 
-def build_projection_rows(service, items, *, lightweight=False):
+def build_projection_rows(service, items, *, lightweight=False, bonus_scope=None):
     """卡片先按既有规则成组；列表保留成员，筛选后由 SQL 决定挂靠。"""
+    hidden_bonuses, bonus_options = bonus_scope if bonus_scope is not None else completion_bonus_inventory_scope(items)
+    scoped_items = [item for item in items if item["canonical_rjcode"] not in hidden_bonuses]
     variants = {"list": items}
     for tab in ("missing", "owned"):
         for include_dl_only in (False, True):
             variants[f"card:{tab}:{int(include_dl_only)}"] = service._filter_completion_items_for_card_tab(
-                [{**item, "bonus_works": []} for item in items] if lightweight else deepcopy(items),
+                [{**item, "bonus_works": []} for item in scoped_items] if lightweight else deepcopy(scoped_items),
                 tab=tab, include_dl_only=include_dl_only,
             )
     for variant, values in variants.items():
         for position, item in enumerate(values):
             members = service._completion_group_members(item) if variant != "list" else [item]
+            counted_members = [member for member in members if not member.get("owned")]
+            if not variant.startswith("card:missing:"):
+                counted_members = members
             tags = []
             for key in STATUS_KEYS:
-                if any(service._completion_item_matches_status_filter(member, key) for member in members):
+                if any(service._completion_item_matches_status_filter(member, key) for member in counted_members):
                     tags.append(f"status:{key}")
             for tab in ("missing", "owned", "compare"):
+                if variant == "list" and tab != "compare" and item["canonical_rjcode"] in hidden_bonuses:
+                    continue
                 if service._filter_completion_items_for_tab(members, tab=tab, include_dl_only=True):
                     tags.append(f"tab:{tab}")
             for key in OWNED_KEYS:
@@ -63,6 +71,8 @@ def build_projection_rows(service, items, *, lightweight=False):
                     if code and code not in own_codes and code not in parents:
                         parents.append(code)
             payload = dict(item) if lightweight else deepcopy(item)
+            if not lightweight and item["canonical_rjcode"] in bonus_options:
+                payload["bonus_download_options"] = bonus_options[item["canonical_rjcode"]]
             compare = payload.pop("source_compare", None)
             yield dict(
                 variant=variant, position=position, tags=tags,
@@ -71,7 +81,7 @@ def build_projection_rows(service, items, *, lightweight=False):
                 is_bonus=bool(item.get("is_bonus_work")),
                 release_timestamp=float(service._completion_release_timestamp(item)),
                 unreleased=bool(item["is_unreleased"]) if "is_unreleased" in item else is_unreleased(item.get("release_date")),
-                title=str(item.get("title") or ""), member_count=len(members),
+                title=str(item.get("title") or ""), member_count=len(counted_members),
                 payload=payload, compare_payload=compare,
             )
 

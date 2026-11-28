@@ -1,4 +1,4 @@
-"""链接库接口只返回固定引用与脱敏文件信息。"""
+"""妙蛙种子库接口只返回固定引用与脱敏文件信息。"""
 import asyncio
 import hashlib
 import uuid

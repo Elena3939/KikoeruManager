@@ -1,4 +1,4 @@
-"""链接库后台导入、原子发布和固定修订下载。"""
+"""妙蛙种子库后台导入、原子发布和固定修订下载。"""
 from __future__ import annotations
 
 import asyncio
@@ -14,9 +14,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from sqlalchemy import select, text, update, delete, func
+from sqlalchemy import select, text, update, delete, func, case
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import aliased
 
 from ..models.database import SessionLocal, engine
 from ..models.link_sheet import LinkSheetImport as Batch, LinkSheetRevision as Revision
@@ -114,6 +113,68 @@ class LinkSheetService:
             batch.statistics = dict(stats)
             batch.updated_at = datetime.now()
 
+    @staticmethod
+    def _source_impact(db, batch_id):
+        """用已发布社团快照批量预估本批妙蛙种子来源变化。"""
+        rows = db.execute(select(Revision.rjcode, Revision.change_kind)
+                          .where(Revision.import_id == batch_id,
+                                 Revision.change_kind.in_(("added", "updated")),
+                                 Revision.errors == [])).all()
+        incoming = {code: kind for code, kind in rows}
+        result = dict(completion_matched_works=0, new_downloadable_works=0,
+                      link_sheet_new_sources=0, link_sheet_updated_sources=0,
+                      unmatched_circle_rj=len(incoming))
+        if not incoming:
+            return result
+
+        # 单个数组参数覆盖整批 RJ，利用当前代际 alias 索引；不会逐 RJ 查库。
+        matched = db.execute(text("""
+            SELECT a.circle_id, a.canonical_rjcode, a.rjcode, s.payload,
+                   COALESCE(c.enabled, TRUE) AS enabled
+            FROM circle_completion_work_aliases a
+            JOIN circle_completion_heads h
+              ON h.circle_id=a.circle_id AND h.active_generation=a.generation
+            JOIN circle_completion_work_states s
+              ON s.circle_id=a.circle_id AND s.generation=a.generation
+             AND s.canonical_rjcode=a.canonical_rjcode
+            LEFT JOIN link_sheet_current c ON c.rjcode=a.rjcode
+            WHERE a.rjcode=ANY(:codes)
+        """), {"codes": list(incoming)}).mappings().all()
+
+        by_work = {}
+        matched_codes = set()
+        for row in matched:
+            code = row["rjcode"]
+            matched_codes.add(code)
+            key = row["circle_id"], row["canonical_rjcode"]
+            entry = by_work.setdefault(key, {"payload": row["payload"] or {}, "codes": {}})
+            entry["codes"][code] = bool(row["enabled"])
+
+        result["completion_matched_works"] = len(by_work)
+        result["unmatched_circle_rj"] = len(set(incoming) - matched_codes)
+        new_sources = set()
+        updated_sources = set()
+        new_downloadable = set()
+        for (circle_id, canonical), entry in by_work.items():
+            payload = entry["payload"]
+            sources = payload.get("resource_sources") or []
+            link_source = next((source for source in sources
+                                if source.get("id") == "link_sheet"), None)
+            old_codes = set((link_source or {}).get("rjcodes") or [])
+            added_codes = {code for code, enabled in entry["codes"].items()
+                           if enabled and code not in old_codes}
+            new_sources.update(added_codes)
+            updated_sources.update(code for code in entry["codes"]
+                                   if incoming[code] == "updated" and code in old_codes)
+            if (not payload.get("has_downloadable_source", payload.get("has_asmr_one"))
+                    and added_codes):
+                new_downloadable.add((circle_id, canonical))
+
+        result["new_downloadable_works"] = len(new_downloadable)
+        result["link_sheet_new_sources"] = len(new_sources)
+        result["link_sheet_updated_sources"] = len(updated_sources)
+        return result
+
     def parse(self, batch_id):
         stats = Counter()
         started = time.monotonic()
@@ -151,6 +212,7 @@ class LinkSheetService:
                     db.execute(update(Revision).where(Revision.import_id == batch_id,
                         Revision.rjcode.in_(conflicting)).values(
                             errors=["同一 RJ 在表内出现不同清单"], change_kind="error"))
+                stats.update(self._source_impact(db, batch_id))
                 counts = db.execute(select(Revision.change_kind, func.count())
                                     .where(Revision.import_id == batch_id).group_by(Revision.change_kind)).all()
                 for key in ("added", "updated", "unchanged", "error"):
@@ -170,7 +232,7 @@ class LinkSheetService:
                 if batch.status != "cancelled":
                     batch.status = "failed"
                     batch.error = sanitize_text_for_log(str(exc), max_length=400)
-            logger.warning("链接表解析失败 batch=%s type=%s", batch_id, type(exc).__name__)
+            logger.warning("妙蛙种子表解析失败 batch=%s type=%s", batch_id, type(exc).__name__)
         finally:
             upload_path(batch_id).unlink(missing_ok=True)
 
@@ -252,7 +314,7 @@ class LinkSheetService:
                 try:
                     await asyncio.to_thread(self._tick)
                 except Exception:
-                    logger.exception("链接表后台任务失败")
+                    logger.exception("妙蛙种子表后台任务失败")
                 await asyncio.sleep(2)
         self.worker = asyncio.create_task(run())
 
@@ -366,31 +428,62 @@ class LinkSheetService:
         if not 1 <= page_size <= 100:
             raise ValueError("每页条数必须为 1 到 100")
         with SessionLocal() as db:
-            reused = aliased(Revision)
-            metadata = func.coalesce(reused.metadata_json, Revision.metadata_json)
-            groups = func.coalesce(reused.groups, Revision.groups)
-            statement = (select(Revision, Current.enabled, metadata.label("metadata"), groups.label("groups"))
-                         .outerjoin(Current, Current.revision_id == Revision.id)
-                         .outerjoin(reused, reused.id == Revision.reuse_revision_id))
+            reused_title = (select(Revision.metadata_json.op("->>")("标题"))
+                            .where(Revision.id == Revision.reuse_revision_id)
+                            .scalar_subquery())
+            title = case(
+                (Revision.reuse_revision_id.is_(None), Revision.metadata_json.op("->>")("标题")),
+                else_=reused_title,
+            )
+            # 列表只需要标题、状态和资源组数量，不能把几十 MB 的 JSONB
+            # 资源组带进末页排序；完整资源组仍由 detail() 按需读取。
+            filters = []
             if batch_id:
-                statement = statement.where(Revision.import_id == batch_id)
+                filters.append(Revision.import_id == batch_id)
             else:
-                statement = statement.where(Current.rjcode.is_not(None))
+                filters.append(Current.rjcode.is_not(None))
             if search:
                 term = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-                statement = statement.where(Revision.rjcode.ilike(term) |
-                    metadata.op("->>")("标题").ilike(term))
+                filters.append(Revision.rjcode.ilike(term) |
+                               title.ilike(term))
             if errors_only:
-                statement = statement.where(Revision.change_kind == "error")
-            total = db.scalar(select(func.count()).select_from(statement.subquery()))
+                filters.append(Revision.change_kind == "error")
+
+            joins = (select(Revision.id)
+                         .outerjoin(Current, Current.revision_id == Revision.id)
+                         .where(*filters))
+            total = db.scalar(select(func.count()).select_from(joins.subquery())) or 0
             page = min(max(1, page), max(1, (total + page_size - 1) // page_size))
-            rows = db.execute(statement.order_by(Revision.source_row, Revision.rjcode)
-                              .offset((page - 1) * page_size).limit(page_size)).all()
+            page_ids_statement = (select(Revision.id)
+                         .outerjoin(Current, Current.revision_id == Revision.id)
+                         .where(*filters)
+                         .order_by(Revision.source_row, Revision.rjcode)
+                         .offset((page - 1) * page_size).limit(page_size))
+            page_ids = list(db.scalars(page_ids_statement))
+            if not page_ids:
+                rows = []
+            else:
+                rows = db.execute(
+                    select(Revision.id, Revision.rjcode, Revision.source_row,
+                           Revision.change_kind, Revision.errors, Current.enabled,
+                           Revision.reuse_revision_id, title.label("title"))
+                    .outerjoin(Current, Current.revision_id == Revision.id)
+                    .where(Revision.id.in_(page_ids))
+                ).all()
+                order = {revision_id: index for index, revision_id in enumerate(page_ids)}
+                rows.sort(key=lambda row: order[row.id])
+            effective_ids = [row.reuse_revision_id or row.id for row in rows]
+            group_counts = {}
+            if effective_ids:
+                group_counts = dict(db.execute(
+                    select(Revision.id, func.jsonb_array_length(Revision.groups))
+                    .where(Revision.id.in_(effective_ids))
+                ).all())
             from .log_sanitizer import mask_urls_in_data
             return mask_urls_in_data(dict(total=total, page=page, page_size=page_size, items=[
-                dict(id=r.id, rjcode=r.rjcode, title=meta.get("标题", ""), enabled=enabled,
+                dict(id=r.id, rjcode=r.rjcode, title=r.title or "", enabled=r.enabled,
                      source_row=r.source_row, change_kind=r.change_kind, errors=r.errors,
-                     group_count=len(resource_groups)) for r, enabled, meta, resource_groups in rows]))
+                     group_count=group_counts.get(r.reuse_revision_id or r.id, 0) or 0) for r in rows]))
 
     def plan(self, code):
         code = normalize_code(code)
@@ -449,7 +542,7 @@ class LinkSheetService:
         with SessionLocal() as db:
             row = db.get(Revision, revision_id)
             if not row:
-                raise ValueError("链接库修订不存在")
+                raise ValueError("妙蛙种子库修订不存在")
             groups = [group for group in (row.groups or [])
                       if (not group_id or group.get("id") == group_id)
                       and not group.get("excluded") and group.get("complete", True)]
@@ -479,7 +572,7 @@ class LinkSheetService:
     def validate_item(self, item):
         plan = self.plan(item.get("rjcode"))
         if not plan or plan["revision_id"] != item.get("revision_id"):
-            raise ValueError("链接库清单已变化或已停用，请刷新后选择")
+            raise ValueError("妙蛙种子库清单已变化或已停用，请刷新后选择")
         available = {g["id"]: g for g in plan["selectable_resources"]}
         selected = item.get("selected_resources") or []
         if not selected or len({g.get("id") for g in selected}) != len(selected):
@@ -561,7 +654,7 @@ class LinkSheetService:
             ids = metadata.get("link_sheet_file_ids") or []
             if not group or len(ids) != len(group["files"]) or any(
                     choice not in file["candidate_ids"] for choice, file in zip(ids, group["files"])):
-                raise ValueError("任务绑定的链接库清单无效")
+                raise ValueError("任务绑定的妙蛙种子库清单无效")
             files = {f.id: f for f in db.scalars(select(File).where(File.revision_id == revision.id, File.id.in_(ids)))}
             return dict(rjcode=revision.rjcode, revision_id=revision.id, group_id=group["id"],
                         group_name=group["name"], files=[dict(id=key, name=files[key].name,

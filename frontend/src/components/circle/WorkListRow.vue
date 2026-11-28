@@ -35,10 +35,10 @@ const props = defineProps({
 })
 
 const externalSearchResult = inject('circleExternalSearchResult', null)
-const externalSearchItem = computed(() => {
-  const state = externalSearchResult?.(props.item?.canonical_rjcode)
-  return state ? { ...props.item, external_search: state } : props.item
-})
+const externalSearchState = computed(() => externalSearchResult?.(props.item?.canonical_rjcode) || null)
+const externalSearchItem = computed(() => externalSearchState.value
+  ? { ...props.item, external_search: externalSearchState.value }
+  : props.item)
 
 const emit = defineEmits(['select', 'preview', 'reimport', 'image-settled', 'image-failed', 'retry-cover', 'contextmenu', 'external-search'])
 
@@ -206,7 +206,7 @@ function onImgLoad(event) {
         <span class="wlr-title-text">{{ item.title || '未命名作品' }}</span>
         <span v-if="isNewWork" class="wlr-new-badge">✦ 新作</span>
         <span v-if="isUnreleased" class="wlr-unreleased-badge"><Calendar :size="10" />未发售</span>
-        <span v-if="isBonusWork" class="wlr-bonus-badge" title="特典作品"><Gift :size="10" />特典</span>
+        <span v-if="isBonusWork" class="wlr-bonus-badge" title="特典作品"><Gift :size="10" />{{ item.bonus_kind === 'dmm' ? 'DMM 特典' : '特典' }}</span>
       </div>
       <div class="wlr-subtitle">
         <span class="wlr-code">{{ displayCode }}</span>
@@ -222,11 +222,12 @@ function onImgLoad(event) {
       <span v-if="isMobile && (showOriginalSubtitleState || item.subtitle_missing_target_count)" class="wlr-mobile-subtitle">
         {{ showOriginalSubtitleState ? originalSubtitleLabel : '原作无字幕' }}
       </span>
+      <span v-if="isMobile && item.edition_label" class="wlr-mobile-subtitle">{{ item.edition_label }}</span>
     </div>
 
     <!-- 来源/变体（移动端隐藏） -->
     <div v-if="!isMobile" class="wlr-meta">
-      <span v-if="variantLabel" class="wlr-variant"><Layers :size="11" />{{ variantLabel }}</span>
+      <span v-if="variantLabel || item.edition_label" class="wlr-variant"><Layers :size="11" />{{ [item.edition_label, variantLabel].filter(Boolean).join(' · ') }}</span>
       <span v-if="downloadRjcode !== displayCode" class="wlr-linked-code">{{ downloadRjcode }}</span>
     </div>
 
@@ -234,7 +235,7 @@ function onImgLoad(event) {
     <div v-if="!isMobile" class="wlr-status">
       <slot name="tags">
         <span class="wlr-pill" :class="item.server_owned ? 'pill-owned' : 'pill-missing'">
-          <component :is="item.server_owned ? Server : X" :size="10" />{{ item.server_owned ? '已收录' : '未收录' }}
+          <component :is="item.server_owned || item.covered_by_bundle ? Server : X" :size="10" />{{ item.covered_by_bundle ? '整合版已满足' : item.server_owned ? '已收录' : '未收录' }}
         </span>
         <span v-if="showOriginalSubtitleState" class="wlr-pill" :class="['pending', 'incomplete'].includes(item.subtitle_target_status) ? 'pill-none' : item.subtitle_present && !item.subtitle_missing_target_count ? 'pill-subtitle' : 'pill-subtitle-none'">
           <FileText :size="10" />{{ originalSubtitleLabel }}
@@ -243,7 +244,7 @@ function onImgLoad(event) {
         <span class="wlr-pill" :class="(item.has_downloadable_source ?? item.has_asmr_one) ? 'pill-ok' : 'pill-none'">
           <LibraryBig :size="10" />{{ (item.has_downloadable_source ?? item.has_asmr_one) ? '可下载' : '无源' }}
         </span>
-        <ExternalSearchSourceChips :item="externalSearchItem" @open="emit('external-search', $event)" />
+        <ExternalSearchSourceChips v-memo="[externalSearchState]" :item="externalSearchItem" :search-state="externalSearchState" @open="emit('external-search', $event)" />
       </slot>
     </div>
 

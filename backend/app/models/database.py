@@ -134,6 +134,7 @@ class CircleCompletionHead(Base):
     __tablename__ = "circle_completion_heads"
     circle_id = Column(String(120), primary_key=True)
     active_generation = Column(String(36), nullable=False)
+    previous_snapshot = Column(JSON)
     revision = Column(BigInteger, nullable=False)
     applied_seq = Column(BigInteger, nullable=False)
     summary = Column(JSON, nullable=False)
@@ -672,6 +673,7 @@ class CircleWork(Base):
     maker_name = Column(Text)
     source_mask = Column(String(120), default='')
     linked_rjcodes = Column(JSON)
+    edition_facts = Column(JSON)
     has_kikoeru = Column(Boolean, default=False, index=True)
     kikoeru_found_rjcodes = Column(JSON)
     kikoeru_subtitle_rjcodes = Column(JSON)
@@ -831,6 +833,7 @@ class DLsiteBonusProbeDate(Base):
     hit_count = Column(Integer, default=0)
     inserted_count = Column(Integer, default=0)
     budget_reached = Column(Boolean, default=False)
+    edition_assignment = Column(JSON)
     error_message = Column(Text)
     started_at = Column(DateTime)
     finished_at = Column(DateTime)
@@ -944,7 +947,9 @@ class WorkCanonicalLink(Base):
     canonical_rjcode = Column(String(20), index=True)
     linked_rjcode = Column(String(20), index=True)
     link_type = Column(String(20), default='linked')
-    lang = Column(String(20), default='')
+    # DLsite 原作语言字段可能返回多个语言代码（例如
+    # ``CHI_HANS,CHI_HANT,JPN``），不能用 20 字符截断。
+    lang = Column(Text, default='')
     evidence_source = Column(String(80), default='legacy')
     evidence_status = Column(String(30), default='legacy_unverified', index=True)
     cached_at = Column(DateTime, default=get_local_now)
@@ -4696,7 +4701,25 @@ def _migrate_library_index_consistency_tables(conn) -> None:
     """))
 
 
+def _migrate_circle_editions_schema(conn, existing_tables: Optional[set[str]] = None) -> None:
+    """让未使用 Alembic 的旧库在启动时补齐发行版本字段，不回填业务数据。"""
+    tables = existing_tables if existing_tables is not None else _existing_tables(
+        conn, ("circle_works", "circle_completion_heads", "work_canonical_links"),
+    )
+    for table_name, column_name in (
+        ("circle_works", "edition_facts"),
+        ("circle_completion_heads", "previous_snapshot"),
+    ):
+        if table_name in tables:
+            _add_column_if_missing(conn, table_name, column_name, "JSONB")
+    if ("work_canonical_links" in tables
+            and _column_udt_name(conn, "work_canonical_links", "lang") == "varchar"):
+        conn.execute(text("ALTER TABLE work_canonical_links ALTER COLUMN lang TYPE TEXT"))
+
+
 def _migrate_compat_schema(conn) -> None:
+    _migrate_circle_editions_schema(conn)
+    conn.execute(text("ALTER TABLE dlsite_bonus_probe_dates ADD COLUMN IF NOT EXISTS edition_assignment JSON"))
     from ..core.circle_completion_changes import install_change_capture
     install_change_capture(conn)
     # ``Base.metadata.create_all`` 只覆盖新部署。这里同时照顾没有先跑 Alembic
@@ -5063,5 +5086,5 @@ def get_database_url_info():
     return _mask_database_url(_DATABASE_URL)
 
 
-# 在统一 metadata 上注册链接库表，供新安装和 Alembic 共用。
+# 在统一 metadata 上注册妙蛙种子库表，供新安装和 Alembic 共用。
 from . import link_sheet as _link_sheet_models

@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useVirtualizer } from '@tanstack/vue-virtual'
-import { Calendar, Gift, PackageCheck } from 'lucide-vue-next'
+import { Calendar, Gift, Layers2, PackageCheck } from 'lucide-vue-next'
 import WorkCard from './WorkCard.vue'
 import WorkListRow from './WorkListRow.vue'
 import { sortBonusVariants } from './bonusVariantPriority'
@@ -41,14 +41,15 @@ const scrollRef = ref(null)
 const viewportRef = ref(null)
 const viewportWidth = ref(0)
 const motionActive = ref(false)
+const viewportScrolling = ref(false)
 const activeImageKeys = shallowRef(new Set())
 // 队列属于调度内部状态，不参与 Vue 深响应式追踪。
 const loadingImageKeys = new Set()
-const queuedImageKeys = new Set()
 const settledImages = new Map()
 const activeImageSignatures = new Map()
 let imagePumpFrame = null
 const activeBonusDetail = ref(null)
+const frontBonusKeys = ref(new Map())
 const failedBonusImageKeys = ref(new Set())
 const failedBonusCoverCodes = ref(new Set())
 
@@ -58,6 +59,7 @@ const plainVisibleKeys = shallowRef(new Set())
 const plainCells = new Map()
 let motionTimer = null
 let scrollIdleTimer = null
+let mutedHoverCard = null
 const imageLoadTimers = new Map()
 const MAX_ACTIVE_IMAGES = 8
 
@@ -258,6 +260,7 @@ function bonusHasCover(item) {
 
 function shouldDisplayBonus(item) {
   if (!isStrictTrue(item?.is_bonus_work)) return false
+  if (item.bonus_kind === 'dmm') return true
   if (item?.dlsite_cover_available === false) return false
   if (item?.cover_confirmed_missing === true) return false
   return true
@@ -322,23 +325,50 @@ function bonusActionItem(item, action = '') {
   return members[0] || item
 }
 
-function bonusCollectionViewModel(viewModel) {
+function bonusCollectionViewModels(viewModel) {
   const bonuses = Array.isArray(viewModel?.bonuses) ? viewModel.bonuses : []
-  const collection = bonusCollections.value.get(viewModel.item)?.value
-  if (!collection) return null
-  const members = collection._bonus_members
-  const first = members[0]
-  const owned = members.some(isCompletionOwned)
-  return {
-    item: collection,
-    key: bonusCollectionKey(viewModel),
-    code: bonusCode(first),
-    owned,
-    dimmed: groupHasOwnedWork(viewModel.item, bonuses) && !owned,
-    selected: members.some(member => isItemSelected(member)),
-    flashed: members.some(member => matchesWorkCodeSet(member, props.flashedCodes)),
-    located: members.some(member => matchesWorkCodeSet(member, props.locatedCodes)),
+  return (bonusCollections.value.get(viewModel.item)?.value || []).map(collection => {
+    const members = collection._bonus_members
+    const owned = members.some(isCompletionOwned)
+    return {
+      item: collection,
+      key: bonusCollectionKey(viewModel, collection),
+      code: bonusCode(members[0]),
+      owned,
+      dimmed: groupHasOwnedWork(viewModel.item, bonuses) && !owned,
+      selected: members.some(member => isItemSelected(member)),
+      flashed: members.some(member => matchesWorkCodeSet(member, props.flashedCodes)),
+      located: members.some(member => matchesWorkCodeSet(member, props.locatedCodes)),
+    }
+  })
+}
+
+function bonusKindLabel(item, paired = false) {
+  return item?.bonus_kind === 'dmm' ? 'DMM 特典' : paired ? '早期特典' : '特典'
+}
+
+function frontBonus(model, bonuses) {
+  return bonuses?.find(bonus => bonus.key === frontBonusKeys.value.get(model.key))
+    || bonuses?.find(bonus => bonus.located)
+    || bonuses?.[0]
+}
+
+watch(() => props.locatedCodes, codes => {
+  if (codes?.size) frontBonusKeys.value.clear()
+})
+
+function isRearBonus(model, bonus) {
+  return frontBonus(model, bonusViewModels.value.get(model.key))?.key !== bonus.key
+}
+
+function activateBonus(model, bonus, event) {
+  if (!isRearBonus(model, bonus)) {
+    openBonusDetail(bonus.item, event)
+    return
   }
+  frontBonusKeys.value.set(model.key, bonus.key)
+  if (frontBonusKeys.value.size > 200) frontBonusKeys.value.delete(frontBonusKeys.value.keys().next().value)
+  if (hasActiveBonus(model.bonuses)) closeBonusDetail()
 }
 
 function sortBonusMembers(members) {
@@ -389,7 +419,7 @@ watch(groupedItems, groups => {
     for (const bonus of group.bonuses || []) {
       if (bonusCodeList(bonus).some(code => activeCodes.has(code))) {
         const refreshed = bonusMembers(activeBonusDetail.value).length > 1
-          ? bonusCollectionViewModel(group)?.item || bonus
+          ? bonusCollections.value.get(group.item)?.value.find(item => item.bonus_kind === bonus.bonus_kind) || bonus
           : bonus
         activeBonusDetail.value = preferredBonusCollection(refreshed)
         return
@@ -424,16 +454,21 @@ const bonusCollections = computed(() => {
   for (const group of pagedGroups.value) {
     if (!group.bonuses.length) continue
     collections.set(group.item, computed(() => {
-      const members = sortBonusMembers(group.bonuses.flatMap(bonusMembers).filter(shouldDisplayBonus))
-      const first = members[0]
-      if (!first) return null
-      return {
-        ...first,
-        title: bonusDisplayTitle(first),
-        _bonus_display_title: bonusDisplayTitle(first),
-        _bonus_members: members,
-        linked_rjcodes: bonusCodeList({ _bonus_members: members }),
+      const early = [], dmm = []
+      for (const member of group.bonuses.flatMap(bonusMembers)) {
+        if (shouldDisplayBonus(member)) (member.bonus_kind === 'dmm' ? dmm : early).push(member)
       }
+      return [early, dmm].filter(members => members.length).map(groupMembers => {
+        const members = sortBonusMembers(groupMembers)
+        const first = members[0]
+        return {
+          ...first,
+          title: bonusDisplayTitle(first),
+          _bonus_display_title: bonusDisplayTitle(first),
+          _bonus_members: members,
+          linked_rjcodes: bonusCodeList({ _bonus_members: members }),
+        }
+      })
     }))
   }
   return collections
@@ -504,10 +539,17 @@ const rowViewModels = computed(() => {
   }
   return rows
 })
-// 合集只随作品、选择态或封面状态变化重算，不在滚动渲染中重复排序。
+// 虚拟行进出时复用留在视口里的作品结果，不重复计算特典及封面状态。
+const bonusModelCache = new WeakMap()
+function getBonusModel(model) {
+  if (!bonusModelCache.has(model)) {
+    bonusModelCache.set(model, computed(() => bonusCollectionViewModels(model)))
+  }
+  return bonusModelCache.get(model).value
+}
 const bonusViewModels = computed(() => new Map(
   renderedViewModels.value.filter(model => model.bonuses.length)
-    .map(model => [model.key, bonusCollectionViewModel(model)]),
+    .map(model => [model.key, getBonusModel(model)]),
 ))
 const usePlainRender = computed(() => viewportWidth.value > 0 && viewportWidth.value <= 640)
 const virtualRowHeight = computed(() => {
@@ -518,11 +560,16 @@ const virtualRowHeight = computed(() => {
 })
 const virtualOverscan = computed(() => {
   if (!isCardMode.value) return 10
-  return pagedGroups.value.length >= 50 || columnCount.value >= 6 ? 1 : 2
+  // 按单侧卡片数量限制缓冲，宽屏至少留一行，避免三行缓冲覆盖整页。
+  return Math.max(1, Math.min(3, Math.floor(12 / columnCount.value)))
 })
 const gridTemplateColumns = computed(() => `repeat(${columnCount.value}, minmax(0, 1fr))`)
+// 桌面分页最多一百组；固定行高交给浏览器滚动，不在手势途中重新挂载卡片。
+const nativeCardPage = computed(() => isCardMode.value && viewportWidth.value > 640 && rowCount.value > 0
+  && pagedGroups.value.length <= 100)
 
 const rowVirtualizer = useVirtualizer(computed(() => ({
+  enabled: !nativeCardPage.value && !usePlainRender.value,
   count: rowCount.value,
   getScrollElement: () => scrollRef.value,
   estimateSize: () => virtualRowHeight.value,
@@ -530,26 +577,32 @@ const rowVirtualizer = useVirtualizer(computed(() => ({
 })))
 
 const virtualRows = computed(() => rowVirtualizer.value.getVirtualItems())
+const virtualRowSlots = computed(() => nativeCardPage.value
+  ? rowViewModels.value.map((_, index) => ({ index, start: index * virtualRowHeight.value, size: virtualRowHeight.value }))
+  : virtualRows.value)
 const renderedViewModels = computed(() => usePlainRender.value ? itemViewModels.value
-  : virtualRows.value.flatMap(row => getRowItems(row.index)))
+  : virtualRowSlots.value.flatMap(row => getRowItems(row.index)))
 const visibleImageKeys = computed(() => {
+  if (nativeCardPage.value) return []
   if (usePlainRender.value) {
-    return itemViewModels.value.filter(item => plainVisibleKeys.value.has(item.key)).flatMap(item => [
-      item.key,
-      ...(props.mode === 'card' && item.bonuses.length ? [bonusCollectionKey(item)] : []),
-    ])
+    return itemViewModels.value.filter(item => plainVisibleKeys.value.has(item.key)).flatMap(item => {
+      return [item.key, ...(bonusViewModels.value.get(item.key) || []).map(bonus => bonus.key)]
+    })
   }
   const keys = []
-  for (const virtualRow of virtualRows.value) {
+  const rows = virtualRows.value
+  const range = rowVirtualizer.value.range
+  const onScreen = row => !range || (row.index >= range.startIndex && row.index <= range.endIndex)
+  for (const virtualRow of [...rows.filter(onScreen), ...rows.filter(row => !onScreen(row))]) {
     for (const cell of getRowItems(virtualRow.index)) {
       keys.push(cell.key)
-      if (props.mode === 'card' && cell.bonuses.length) keys.push(bonusCollectionKey(cell))
+      for (const bonus of bonusViewModels.value.get(cell.key) || []) keys.push(bonus.key)
     }
   }
   return keys
 })
 // 虚拟器每次滚动都会通知，先用标量拦住总高度不变的更新。
-const virtualCanvasHeight = computed(() => `${rowVirtualizer.value.getTotalSize()}px`)
+const virtualCanvasHeight = computed(() => nativeCardPage.value ? 'auto' : `${rowVirtualizer.value.getTotalSize()}px`)
 const virtualCanvasStyle = computed(() => ({ height: virtualCanvasHeight.value }))
 const currentPageModel = computed({
   get: () => normalizedPage.value,
@@ -744,31 +797,63 @@ function getRowItems(rowIndex) {
   return rowViewModels.value[rowIndex] || []
 }
 
-function isImageActive(key) {
-  const normalized = String(key || '')
-  return activeImageKeys.value.has(normalized)
-    && activeImageSignatures.get(normalized) === imageSignatures.value.get(normalized)
+function virtualRowMemo(row) {
+  const cells = getRowItems(row.index)
+  const memo = [
+    cells, row.start, row.size, props.mode, props.imageField, columnCount.value,
+    gridTemplateColumns.value, gridGap.value, !nativeCardPage.value && motionActive.value, bonusShelfStyle.value,
+    activeBonusDetail.value, activeBonusDetailCover.value, failedBonusImageKeys.value,
+  ]
+  if (!isCardMode.value) {
+    memo.push(props.selectedCodes, props.flashedCodes, props.locatedCodes, activeImageKeys.value)
+  }
+  for (const cell of cells) {
+    const bonuses = bonusViewModels.value.get(cell.key)
+    memo.push(
+      cell.selected, cell.flashed, cell.located,
+      isImageActive(cell.key), resolvedImageUrl(cell.key),
+      coverOverrideFor(cell.item), isCoverFetching(cell.item),
+      bonuses,
+      frontBonus(cell, bonuses)?.key,
+    )
+    for (const bonus of bonuses || []) memo.push(isImageActive(bonus.key), resolvedImageUrl(bonus.key))
+  }
+  return memo
 }
 
-function bonusCollectionKey(viewModel) {
-  const key = String(viewModel?.key || '').trim()
-  return key ? `${key}:bonus-collection` : ''
+function isImageActive(key) {
+  if (nativeCardPage.value) return true
+  const normalized = String(key || '')
+  return (activeImageKeys.value.has(normalized)
+    && activeImageSignatures.get(normalized) === imageSignatures.value.get(normalized))
+}
+
+function bonusCollectionKey(viewModel, collection) {
+  return `${viewModel.key}:bonus:${collection.bonus_kind || 'early'}`
+}
+
+const imageSignatureCache = new WeakMap()
+function getImageSignatures(model) {
+  if (!imageSignatureCache.has(model)) {
+    imageSignatureCache.set(model, computed(() => {
+      const item = model.item
+      const cover = JSON.stringify([
+        props.mode, item[props.imageField], item.remote_image_url,
+        item.display_rjcode, item.canonical_rjcode, coverOverrideFor(item),
+      ])
+      const collections = bonusCollections.value.get(item)?.value || []
+      return { cover, bonuses: collections.map(collection => [bonusCollectionKey(model, collection), bonusCoverUrl(collection)]) }
+    }))
+  }
+  return imageSignatureCache.get(model).value
 }
 
 const imageSignatures = computed(() => {
   const result = new Map()
-  for (const viewModel of renderedViewModels.value) {
-    for (const model of [viewModel]) {
-      const item = model.item || {}
-      result.set(model.key, JSON.stringify([
-        props.mode, item[props.imageField], item.remote_image_url,
-        item.display_rjcode, item.canonical_rjcode, coverOverrideFor(item),
-      ]))
-    }
-    if (viewModel.bonuses.length) {
-      const collection = bonusCollections.value.get(viewModel.item)?.value
-      if (collection) result.set(bonusCollectionKey(viewModel), bonusCoverUrl(collection))
-    }
+  for (const model of renderedViewModels.value) {
+    const { cover, bonuses } = getImageSignatures(model)
+    result.set(model.key, cover)
+    for (const [key, signature] of bonuses) result.set(key, signature)
   }
   return result
 })
@@ -795,7 +880,7 @@ function markImageSettled(key, result = null) {
     settledImages.set(normalized, { signature, url: result.url })
     while (settledImages.size > 512) settledImages.delete(settledImages.keys().next().value)
   }
-  releaseImageSlot(normalized)
+  if (loadingImageKeys.has(normalized)) releaseImageSlot(normalized)
 }
 
 function scheduleImagePump() {
@@ -807,6 +892,8 @@ function scheduleImagePump() {
 }
 
 function pumpImageQueue() {
+  // 连续滚动仍可加载封面，缩小并发避免解码挤占输入和绘制。
+  const limit = viewportScrolling.value ? 2 : MAX_ACTIVE_IMAGES
   const visible = new Set(visibleImageKeys.value.map(key => String(key || '')))
   const signatures = imageSignatures.value
   const active = new Set([...activeImageKeys.value].filter(key => visible.has(key)
@@ -817,21 +904,13 @@ function pumpImageQueue() {
     imageLoadTimers.delete(key)
     loadingImageKeys.delete(key)
   }
-  for (const key of queuedImageKeys) {
-    if (!visible.has(key)) queuedImageKeys.delete(key)
-  }
+  // 每次按当前可见顺序领槽，反向滚动时不会继续优先处理上一方向的缓冲行。
   for (const key of visible) {
     if (resolvedImageUrl(key)) {
       active.add(key)
-      queuedImageKeys.delete(key)
-    } else if (key && !active.has(key) && !loadingImageKeys.has(key)) {
-      queuedImageKeys.add(key)
+      continue
     }
-  }
-  for (const key of queuedImageKeys) {
-    if (loadingImageKeys.size >= MAX_ACTIVE_IMAGES) break
-    queuedImageKeys.delete(key)
-    if (active.has(key)) continue
+    if (!key || active.has(key) || loadingImageKeys.size >= limit) continue
     active.add(key)
     loadingImageKeys.add(key)
     imageLoadTimers.set(key, window.setTimeout(() => releaseImageSlot(key), 1600))
@@ -871,16 +950,59 @@ function triggerViewportMotion() {
 }
 
 function handleViewportScroll() {
-  if (!scrollIdleTimer) scrollRef.value?.classList.add('is-scrolling')
-  if (scrollIdleTimer) window.clearTimeout(scrollIdleTimer)
-  scrollIdleTimer = window.setTimeout(() => {
-    scrollRef.value?.classList.remove('is-scrolling')
-    scrollIdleTimer = null
-  }, 120)
+  if (scrollIdleTimer !== null) window.clearTimeout(scrollIdleTimer)
+  if (!viewportScrolling.value && isCardMode.value) {
+    muteCardHover(viewportRef.value?.querySelector('.work-card:hover'))
+  }
+  viewportScrolling.value = true
+  scrollIdleTimer = window.setTimeout(endViewportScroll, 120)
 }
+
+function muteCardHover(card) {
+  const next = card && viewportRef.value?.contains(card) ? card : null
+  if (mutedHoverCard === next) return
+  // 悬浮样式只与指针下的卡片有关，滚动时不重算整个作品区。
+  mutedHoverCard?.removeAttribute('data-scroll-hover-muted')
+  next?.setAttribute('data-scroll-hover-muted', '')
+  mutedHoverCard = next
+}
+
+function handleScrollPointerOver(event) {
+  if (viewportScrolling.value && event.pointerType !== 'touch') {
+    muteCardHover(event.target?.closest?.('.work-card'))
+  }
+}
+
+function resetViewportScroll() {
+  if (scrollIdleTimer !== null) window.clearTimeout(scrollIdleTimer)
+  scrollIdleTimer = null
+  muteCardHover(null)
+  viewportScrolling.value = false
+}
+
+function endViewportScroll() {
+  resetViewportScroll()
+  scheduleImagePump()
+}
+
+watch(scrollRef, endViewportScroll)
+
+watch(usePlainRender, (plain, _, onCleanup) => {
+  if (!plain) return
+  // 窄屏由页面外层滚动，只监听包含当前作品视口的滚动事件。
+  const onPageScroll = (event) => {
+    if (viewportRef.value && event.target?.contains?.(viewportRef.value)) handleViewportScroll()
+  }
+  window.addEventListener('scroll', onPageScroll, { capture: true, passive: true })
+  onCleanup(() => window.removeEventListener('scroll', onPageScroll, true))
+})
 
 function scrollToTop(options = {}) {
   nextTick(() => {
+    if (nativeCardPage.value) {
+      if (scrollRef.value) scrollRef.value.scrollTop = 0
+      return
+    }
     rowVirtualizer.value.scrollToOffset(0)
     if (options.measure !== false) rowVirtualizer.value.measure()
   })
@@ -904,13 +1026,13 @@ watch(locatedPosition, async (position) => {
   await nextTick()
   if (position !== locatedPosition.value) return
   const index = locatedIndex.value
-  if (!usePlainRender.value) {
+  if (!usePlainRender.value && !nativeCardPage.value) {
     rowVirtualizer.value.scrollToIndex(Math.floor(index / columnCount.value), { align: 'center' })
     await nextTick()
     if (position !== locatedPosition.value) return
   }
   viewportRef.value?.querySelector(`[data-work-index="${index}"]`)
-    ?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+    ?.scrollIntoView({ block: nativeCardPage.value ? 'center' : 'nearest', inline: 'nearest', behavior: 'instant' })
 }, { flush: 'post', immediate: true })
 
 watch(pageCount, (count) => {
@@ -967,10 +1089,7 @@ onBeforeUnmount(() => {
     window.clearTimeout(motionTimer)
     motionTimer = null
   }
-  if (scrollIdleTimer) {
-    window.clearTimeout(scrollIdleTimer)
-    scrollIdleTimer = null
-  }
+  resetViewportScroll()
   for (const timer of imageLoadTimers.values()) {
     window.clearTimeout(timer)
   }
@@ -981,7 +1100,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section ref="viewportRef" class="circle-work-viewport" :class="[`is-${mode}`]">
+  <section
+    ref="viewportRef"
+    class="circle-work-viewport"
+    :class="`is-${mode}`"
+    :data-circle-scrolling="viewportScrolling ? '' : undefined"
+    @pointerover="handleScrollPointerOver"
+  >
     <div v-if="!totalItems" class="circle-work-empty">
       <slot name="empty">
         <span>{{ emptyText }}</span>
@@ -1032,9 +1157,10 @@ onBeforeUnmount(() => {
               @retry-cover="emit('ensure-cover', $event, { force: true })"
               @image-settled="markImageSettled(viewModel.key, $event)"
             />
-            <div v-if="mode === 'card' && bonusViewModels.get(viewModel.key)" class="circle-bonus-shelf is-card">
+            <div v-if="mode === 'card' && bonusViewModels.get(viewModel.key)?.length" class="circle-bonus-shelf is-card"
+              :class="{ 'is-stacked': bonusViewModels.get(viewModel.key).length > 1 }">
               <button
-                v-for="bonusViewModel in [bonusViewModels.get(viewModel.key)]"
+                v-for="bonusViewModel in bonusViewModels.get(viewModel.key)"
                 :key="bonusViewModel.key"
                 type="button"
                 class="circle-bonus-gift"
@@ -1043,9 +1169,11 @@ onBeforeUnmount(() => {
                   'status-flash': bonusViewModel.flashed,
                   'locate-flash': bonusViewModel.located,
                   'is-dimmed': shouldDimBonusCard(bonusViewModel),
+                  'is-dmm': bonusViewModel.item.bonus_kind === 'dmm',
+                  'is-rear': isRearBonus(viewModel, bonusViewModel),
                 }"
-                :title="bonusTitle(bonusViewModel.item)"
-                @click.stop="openBonusDetail(bonusViewModel.item, $event)"
+                :title="isRearBonus(viewModel, bonusViewModel) ? `切换到${bonusKindLabel(bonusViewModel.item, true)}` : bonusTitle(bonusViewModel.item)"
+                @click.stop="activateBonus(viewModel, bonusViewModel, $event)"
                 @contextmenu.prevent.stop="emit('contextmenu', bonusActionItem(bonusViewModel.item, 'select'), $event)"
               >
                 <span class="circle-bonus-gift-cover">
@@ -1061,7 +1189,8 @@ onBeforeUnmount(() => {
                   />
                   <Gift v-else :size="16" />
                 </span>
-                <span class="circle-bonus-gift-badge">特典</span>
+                <span class="circle-bonus-gift-badge">{{ bonusKindLabel(bonusViewModel.item, bonusViewModels.get(viewModel.key).length > 1) }}</span>
+                <Layers2 v-if="isRearBonus(viewModel, bonusViewModel)" class="circle-bonus-rear-icon" :size="11" aria-hidden="true" />
               </button>
             </div>
             <article
@@ -1081,7 +1210,7 @@ onBeforeUnmount(() => {
                     @error="handleActiveBonusDetailCoverError"
                   />
                   <Gift v-else :size="38" />
-                  <span class="circle-bonus-detail-badge">特典</span>
+                  <span class="circle-bonus-detail-badge">{{ bonusKindLabel(activeBonusDetail) }}</span>
                 </div>
                 <div class="circle-bonus-detail-tags">
                   <span class="circle-bonus-detail-tag" :class="bonusOwnedTagClass(activeBonusDetail)">{{ bonusOwnedLabel(activeBonusDetail) }}</span>
@@ -1214,7 +1343,7 @@ onBeforeUnmount(() => {
                     @error="handleActiveBonusDetailCoverError"
                     />
                     <Gift v-else :size="38" />
-                    <span class="circle-bonus-detail-badge">特典</span>
+                    <span class="circle-bonus-detail-badge">{{ bonusKindLabel(activeBonusDetail) }}</span>
                   </div>
                   <div class="circle-bonus-detail-tags">
                     <span class="circle-bonus-detail-tag" :class="bonusOwnedTagClass(activeBonusDetail)">{{ bonusOwnedLabel(activeBonusDetail) }}</span>
@@ -1259,17 +1388,19 @@ onBeforeUnmount(() => {
         v-else
         ref="scrollRef"
         class="circle-work-scroll"
+        :class="{ 'is-native-card-scroll': nativeCardPage }"
         @scroll.passive="handleViewportScroll"
       >
-        <div class="circle-work-virtual-canvas" :style="virtualCanvasStyle">
+        <div class="circle-work-virtual-canvas" :class="{ 'is-native-page': nativeCardPage }" :style="virtualCanvasStyle">
           <div
-            v-for="virtualRow in virtualRows"
-            :key="virtualRow.key"
+            v-for="virtualRow in virtualRowSlots"
+            :key="virtualRow.index"
+            v-memo="virtualRowMemo(virtualRow)"
             class="circle-work-virtual-row"
             :class="[`is-${mode}`, { 'is-detail-active': getRowItems(virtualRow.index).some(cell => hasActiveBonus(cell.bonuses)) }]"
             :style="{
               height: `${virtualRow.size}px`,
-              transform: `translateY(${virtualRow.start}px)`,
+              transform: nativeCardPage ? undefined : `translateY(${virtualRow.start}px)`,
               gridTemplateColumns,
               gap: `${gridGap}px`,
             }"
@@ -1278,20 +1409,9 @@ onBeforeUnmount(() => {
               v-for="cell in getRowItems(virtualRow.index)"
               :key="cell.key"
               :data-work-index="cell.index"
-              v-memo="[cell.item, cell.index, cell.columnIndex, cell.selected, cell.flashed, cell.located,
-                cell.completionDimmed, cell.bonuses, mode, imageField, columnCount, motionActive,
-                bonusShelfStyle, activeBonusDetail, activeBonusDetailCover,
-                cell.cornerLabel, isImageActive(cell.key), resolvedImageUrl(cell.key),
-                coverOverrideFor(cell.item), isCoverFetching(cell.item), failedBonusImageKeys,
-                mode === 'list' ? selectedCodes : null, mode === 'list' ? flashedCodes : null,
-                mode === 'list' ? locatedCodes : null, mode === 'list' ? activeImageKeys : null,
-                bonusViewModels.get(cell.key)?.item, bonusViewModels.get(cell.key)?.selected,
-                bonusViewModels.get(cell.key)?.flashed, bonusViewModels.get(cell.key)?.located,
-                bonusViewModels.get(cell.key)?.dimmed,
-                isImageActive(bonusCollectionKey(cell)), resolvedImageUrl(bonusCollectionKey(cell))]"
               class="circle-work-virtual-cell"
               :class="[`is-${mode}`, {
-                'is-motion-active': motionActive,
+                'is-motion-active': !nativeCardPage && motionActive,
                 'is-detail-active': hasActiveBonus(cell.bonuses),
                 'is-left-edge': cell.columnIndex === 0,
                 'is-right-edge': cell.columnIndex === Math.max(1, columnCount) - 1,
@@ -1327,9 +1447,10 @@ onBeforeUnmount(() => {
                   @retry-cover="emit('ensure-cover', $event, { force: true })"
                   @image-settled="markImageSettled(cell.key, $event)"
                 />
-                <div v-if="mode === 'card' && bonusViewModels.get(cell.key)" class="circle-bonus-shelf is-card">
+                <div v-if="mode === 'card' && bonusViewModels.get(cell.key)?.length" class="circle-bonus-shelf is-card"
+                  :class="{ 'is-stacked': bonusViewModels.get(cell.key).length > 1 }">
                   <button
-                    v-for="bonusViewModel in [bonusViewModels.get(cell.key)]"
+                    v-for="bonusViewModel in bonusViewModels.get(cell.key)"
                     :key="bonusViewModel.key"
                     type="button"
                     class="circle-bonus-gift"
@@ -1338,9 +1459,11 @@ onBeforeUnmount(() => {
                       'status-flash': bonusViewModel.flashed,
                       'locate-flash': bonusViewModel.located,
                       'is-dimmed': shouldDimBonusCard(bonusViewModel),
+                      'is-dmm': bonusViewModel.item.bonus_kind === 'dmm',
+                      'is-rear': isRearBonus(cell, bonusViewModel),
                     }"
-                    :title="bonusTitle(bonusViewModel.item)"
-                    @click.stop="openBonusDetail(bonusViewModel.item, $event)"
+                    :title="isRearBonus(cell, bonusViewModel) ? `切换到${bonusKindLabel(bonusViewModel.item, true)}` : bonusTitle(bonusViewModel.item)"
+                    @click.stop="activateBonus(cell, bonusViewModel, $event)"
                     @contextmenu.prevent.stop="emit('contextmenu', bonusActionItem(bonusViewModel.item, 'select'), $event)"
                   >
                     <span class="circle-bonus-gift-cover">
@@ -1356,7 +1479,8 @@ onBeforeUnmount(() => {
                       />
                       <Gift v-else :size="16" />
                     </span>
-                    <span class="circle-bonus-gift-badge">特典</span>
+                    <span class="circle-bonus-gift-badge">{{ bonusKindLabel(bonusViewModel.item, bonusViewModels.get(cell.key).length > 1) }}</span>
+                    <Layers2 v-if="isRearBonus(cell, bonusViewModel)" class="circle-bonus-rear-icon" :size="11" aria-hidden="true" />
                   </button>
                 </div>
                 <article
@@ -1376,7 +1500,7 @@ onBeforeUnmount(() => {
                         @error="handleActiveBonusDetailCoverError"
                       />
                       <Gift v-else :size="38" />
-                      <span class="circle-bonus-detail-badge">特典</span>
+                      <span class="circle-bonus-detail-badge">{{ bonusKindLabel(activeBonusDetail) }}</span>
                     </div>
                     <div class="circle-bonus-detail-tags">
                       <span class="circle-bonus-detail-tag" :class="bonusOwnedTagClass(activeBonusDetail)">{{ bonusOwnedLabel(activeBonusDetail) }}</span>
@@ -1509,7 +1633,7 @@ onBeforeUnmount(() => {
                         @error="handleActiveBonusDetailCoverError"
                         />
                         <Gift v-else :size="38" />
-                        <span class="circle-bonus-detail-badge">特典</span>
+                        <span class="circle-bonus-detail-badge">{{ bonusKindLabel(activeBonusDetail) }}</span>
                       </div>
                       <div class="circle-bonus-detail-tags">
                         <span class="circle-bonus-detail-tag" :class="bonusOwnedTagClass(activeBonusDetail)">{{ bonusOwnedLabel(activeBonusDetail) }}</span>
@@ -1612,6 +1736,19 @@ onBeforeUnmount(() => {
 
 .circle-work-virtual-row.is-detail-active {
   z-index: 30;
+}
+
+.is-native-page > .circle-work-virtual-row {
+  position: relative;
+}
+
+/* 把滚动内容作为一层移动，悬浮、选中及状态反馈仍由原卡片绘制。 */
+.is-native-card-scroll {
+  will-change: transform;
+}
+
+.is-native-page :deep(.work-card:not(:hover, .selected, .locate-flash, .status-flash)) {
+  transform: none;
 }
 
 .circle-work-virtual-row.is-card {
@@ -1725,6 +1862,64 @@ onBeforeUnmount(() => {
   gap: 4px;
 }
 
+.circle-bonus-shelf.is-card.is-stacked {
+  isolation: isolate;
+  aspect-ratio: 4 / 3;
+}
+
+.circle-bonus-shelf.is-stacked > .circle-bonus-gift {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: var(--circle-surface-soft, #e8eef6);
+  transition: transform .3s cubic-bezier(.22, .8, .28, 1), box-shadow .2s ease;
+}
+
+.circle-bonus-shelf.is-stacked > .circle-bonus-gift.is-rear {
+  z-index: 1;
+  transform: translate(-18px, -14px);
+}
+
+.circle-bonus-shelf.is-stacked > .circle-bonus-gift.is-rear:hover {
+  transform: translate(-21px, -16px) scale(1.02);
+}
+
+.circle-bonus-shelf.is-stacked > .circle-bonus-gift.is-rear:active {
+  transform: translate(-18px, -14px) scale(.96);
+}
+
+.circle-bonus-shelf.is-stacked > .circle-bonus-gift.is-rear .circle-bonus-gift-badge {
+  inset: 0 5px auto auto;
+  padding: 1px 4px;
+}
+
+.circle-bonus-rear-icon {
+  position: absolute;
+  z-index: 3;
+  left: 3px;
+  top: 45%;
+  color: #fff;
+  filter: drop-shadow(0 1px 2px #172334);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .circle-bonus-shelf.is-stacked > .circle-bonus-gift {
+    transition: none;
+  }
+}
+.circle-bonus-shelf.is-stacked .circle-bonus-gift-badge,
+.circle-bonus-gift.is-dmm .circle-bonus-gift-badge {
+  padding: 2px 4px;
+  background: #5b430b;
+  -webkit-text-stroke: 0;
+  white-space: nowrap;
+}
+
+.circle-bonus-gift.is-dmm .circle-bonus-gift-badge {
+  background: #17324d;
+}
+
 .circle-bonus-gift {
   min-width: 0;
   position: relative;
@@ -1766,7 +1961,6 @@ onBeforeUnmount(() => {
     0 0 12px rgba(251, 191, 36, 0.08),
     0 10px 24px color-mix(in srgb, var(--circle-shadow, rgba(31, 53, 84, 0.20)) 60%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.42);
-  animation: bonusGiftCardBreath 2.8s ease-in-out infinite;
 }
 
 .circle-bonus-shelf.is-card .circle-bonus-gift::before {
@@ -1785,7 +1979,6 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 10px rgba(250, 204, 21, 0.18);
   opacity: 0.62;
   filter: blur(0.5px);
-  animation: bonusGiftRareHalo 2.8s ease-in-out infinite;
 }
 
 .circle-bonus-shelf.is-card .circle-bonus-gift::after {
@@ -1799,7 +1992,16 @@ onBeforeUnmount(() => {
     radial-gradient(circle at 82% 18%, rgba(255, 244, 179, 0.28), transparent 22%),
     linear-gradient(115deg, transparent 0%, rgba(255, 236, 153, 0.00) 35%, rgba(255, 236, 153, 0.28) 49%, rgba(255, 236, 153, 0.00) 63%, transparent 100%);
   opacity: 0.62;
-  animation: bonusGiftSoftGleam 2.9s ease-in-out infinite;
+}
+
+/* 金色标记常显；只有用户指向的特典需要持续绘制光晕。 */
+@media (hover: hover) {
+  .circle-bonus-shelf.is-card .circle-bonus-gift:hover::before {
+    animation: bonusGiftRareHalo 2.8s ease-in-out infinite;
+  }
+  .circle-bonus-shelf.is-card .circle-bonus-gift:hover::after {
+    animation: bonusGiftSoftGleam 2.9s ease-in-out infinite;
+  }
 }
 
 .circle-bonus-shelf.is-card .circle-bonus-gift:hover {
@@ -2595,17 +2797,10 @@ onBeforeUnmount(() => {
   will-change: auto;
 }
 
-.circle-work-scroll.is-scrolling :deep(.work-card),
-.circle-work-scroll.is-scrolling :deep(.work-cover),
-.circle-work-scroll.is-scrolling .circle-bonus-gift,
-.circle-work-scroll.is-scrolling .circle-bonus-gift::before,
-.circle-work-scroll.is-scrolling .circle-bonus-gift::after {
-  transition: none !important;
-  animation-play-state: paused !important;
-}
-
-.circle-work-scroll.is-scrolling :deep(.work-cover-shine) {
-  display: none;
+.circle-work-viewport[data-circle-scrolling] .circle-bonus-gift,
+.circle-work-viewport[data-circle-scrolling] .circle-bonus-gift::before,
+.circle-work-viewport[data-circle-scrolling] .circle-bonus-gift::after {
+  animation-play-state: paused;
 }
 
 .circle-work-viewport :deep(.work-actions) {

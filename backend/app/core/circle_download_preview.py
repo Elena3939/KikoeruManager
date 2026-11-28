@@ -36,7 +36,9 @@ class CircleDownloadPreviewMixin:
         valid_links = []
         for item in links:
             code = self._download_rjcode(item.get('rjcode'))
-            if code and item.get('work_type') in {'original', 'translation', 'child_translation'}:
+            if code and item.get('work_type') in {
+                'original', 'translation', 'child_translation', 'official_edition'
+            }:
                 valid_links.append({**item, 'rjcode': code})
         codes = list(dict.fromkeys([canonical, *[item['rjcode'] for item in valid_links]]))
         with SessionLocal() as db:
@@ -72,14 +74,38 @@ class CircleDownloadPreviewMixin:
             row = db.query(CircleWork).filter_by(circle_id=circle_id, canonical_rjcode=canonical).first()
             if catalog is None or row is None:
                 raise ValueError("社团作品不存在")
+            facts = row.edition_facts or []
             return dict(circle_id=circle_id, circle_name=catalog.circle_name,
                         canonical_rjcode=canonical, display_rjcode=canonical if row.is_bonus_work else row.display_rjcode or canonical,
-                        title=row.title, is_bonus_work=bool(row.is_bonus_work))
+                        title=row.title, is_bonus_work=bool(row.is_bonus_work),
+                        is_movie=any(fact.get("work_type") == "MOV" for fact in facts),
+                        edition_rjcodes=list(dict.fromkeys([canonical, row.display_rjcode, *(row.linked_rjcodes or [])]))
+                        if any(fact.get("group_id") for fact in facts) else [])
 
     def _download_preview_limiter(self):
         if not hasattr(self, '_version_preview_semaphore'):
             self._version_preview_semaphore = asyncio.Semaphore(4)
         return self._version_preview_semaphore
+
+    def _asmr_download_language(self, work_info, rjcode):
+        if (work_info.get('source_type') != 'DLSITE'
+                or self._download_rjcode(work_info.get('source_id')) != rjcode):
+            return ''
+        editions = work_info.get('language_editions') or []
+        if isinstance(editions, dict):
+            editions = editions.values()
+        langs = {}
+        for edition in editions:
+            if not isinstance(edition, dict) or self._download_rjcode(edition.get('workno')) != rjcode:
+                continue
+            lang = str(edition.get('lang') or '').strip()
+            if lang and lang.upper() != 'UNKNOWN':
+                langs[lang] = None
+        if langs:
+            return ','.join(langs)
+        info = work_info.get('translation_info') or {}
+        lang = str(info.get('lang') or '').strip() if isinstance(info, dict) else ''
+        return lang if lang.upper() != 'UNKNOWN' else ''
 
     def _describe_download_versions(self, versions):
         from .circle_completion_service import SessionLocal
@@ -115,7 +141,7 @@ class CircleDownloadPreviewMixin:
                 source = sources.get(code)
                 item['owned'] = code in owned
                 item['resource_sources'] = ([{'id': 'asmr.one', 'label': 'asmr.one'}]
-                    if code in asmr else [])
+                    if code in asmr and not item.get('is_movie') else [])
                 if source and any(group.get('complete') for group in source.candidates or []):
                     item['resource_sources'].append({'id': SOURCE, 'label': 'YAAS'})
                 if code in sheet_codes:
@@ -146,7 +172,9 @@ class CircleDownloadPreviewMixin:
                 for link in linked.values():
                     data = link if isinstance(link, dict) else link.to_dict()
                     code = self._download_rjcode(data.get('workno'))
-                    if (code and data.get('work_type') in {'original', 'translation', 'child_translation'}
+                    if (code and data.get('work_type') in {
+                        'original', 'translation', 'child_translation', 'official_edition'
+                    }
                             and data.get('evidence_status') == 'verified'):
                         versions[code] = dict(rjcode=code, title=data.get('title') or code,
                                               language_label=data.get('lang') or '未知语言')
@@ -157,7 +185,7 @@ class CircleDownloadPreviewMixin:
             # 只使用源站明确列出的 other_language_editions_in_db，不能以本地
             # 是否曾下载/缓存过文件来判定该语言是否可下载。
             # 展示编号可能是尚未收录的翻译发行页；原作的收录关系仍可指向真实译本。
-            seeds = dict.fromkeys([clicked, context['canonical_rjcode']])
+            seeds = () if context.get("is_movie") else dict.fromkeys([clicked, context['canonical_rjcode']])
             unreleased = await asyncio.to_thread(self._unreleased_download_codes, list(seeds))
             for seed in seeds:
                 if seed in unreleased:
@@ -166,8 +194,10 @@ class CircleDownloadPreviewMixin:
                     async with self._download_preview_limiter():
                         work_info, _ = await self.asmr_resource_service._get_remote_source_payload(seed, refresh=refresh)
                     source_available.add(seed)
-                    versions.setdefault(seed, dict(rjcode=seed, title=work_info.get('title') or seed,
-                                                   language_label='未知语言'))
+                    current = versions.setdefault(seed, dict(rjcode=seed, title=work_info.get('title') or seed,
+                                                            language_label='未知语言'))
+                    if current['language_label'] in {'', '未知语言', 'UNKNOWN'}:
+                        current['language_label'] = self._asmr_download_language(work_info, seed) or '未知语言'
                     for edition in work_info.get('other_language_editions_in_db') or []:
                         if edition.get('source_type') != 'DLSITE':
                             continue
@@ -227,12 +257,17 @@ class CircleDownloadPreviewMixin:
         if context['is_bonus_work']:
             if target != self.normalize_rjcode(context['display_rjcode']):
                 raise ValueError('特典只能下载自身精确 RJ')
+        elif context.get("edition_rjcodes"):
+            if target not in context["edition_rjcodes"]:
+                raise ValueError("下载编号不属于该发行版")
         elif target not in {context['display_rjcode'], context['canonical_rjcode']}:
             versions = await self._discover_download_versions(context, context['display_rjcode'])
             if target not in {item['rjcode'] for item in versions}:
                 raise ValueError('目标 RJ 不在已验证语言关联中')
 
         async def build_asmr():
+            if context.get("is_movie"):
+                return {}
             plan = await self.asmr_resource_service.build_download_plan(
                 rjcode=target, folder_path='', filters={}, refresh=False, emit_activity_log=False)
             if self.normalize_rjcode(plan.get('rjcode')) != target:
@@ -265,7 +300,7 @@ class CircleDownloadPreviewMixin:
                 plan = (deepcopy(sheet_plans.get(target)) if sheet_plans is not None
                         else await asyncio.to_thread(get_link_sheet_service().plan, target))
                 if not plan:
-                    raise ValueError('链接库清单已变化或已停用')
+                    raise ValueError('妙蛙种子库清单已变化或已停用')
             elif not include_resource_sources or available_sources == {'asmr.one'}:
                 plan = await build_asmr()
             else:
@@ -289,14 +324,24 @@ class CircleDownloadPreviewMixin:
         canonicals = list(dict.fromkeys(canonical_rjcodes))
         contexts = dict(zip(canonicals, await asyncio.gather(*(
             asyncio.to_thread(self._download_preview_context, circle_id, code) for code in canonicals))))
+        def selected(context, canonical):
+            exact_code = self._download_rjcode(next(iter(requested.get(canonical) or ()), ""))
+            clicked = exact_code or context['display_rjcode']
+            if context['is_bonus_work']:
+                return context['display_rjcode'], True
+            group = context.get('edition_rjcodes') or []
+            if exact_code and group:
+                if exact_code not in group:
+                    raise ValueError("下载编号不属于该发行版")
+                return exact_code, True
+            return clicked, False
+
         local_by_canonical = {}
         if include_resource_sources:
             descriptors = []
             for canonical, context in contexts.items():
-                clicked = self.normalize_rjcode(next(iter(requested.get(canonical) or []), '')) or context['display_rjcode']
-                if context['is_bonus_work']:
-                    clicked = context['display_rjcode']
-                codes = [clicked] if context['is_bonus_work'] else list(dict.fromkeys([
+                clicked, exact = selected(context, canonical)
+                codes = [clicked] if exact else list(dict.fromkeys([
                     clicked, context['display_rjcode'], context['canonical_rjcode']]))
                 descriptors.extend(dict(context, rjcode=code, requested_rjcode=clicked, clicked_rjcode=clicked,
                     resolved_rjcode=code, selected_version=code == clicked, language_label='未知语言',
@@ -312,10 +357,7 @@ class CircleDownloadPreviewMixin:
 
         async def prepare(canonical):
             context = contexts[canonical]
-            clicked = self.normalize_rjcode(next(iter(requested.get(canonical) or []), '')) or context['display_rjcode']
-            # 特典不接受历史候选字段或本篇编号替代。
-            if context['is_bonus_work']:
-                clicked = context['display_rjcode']
+            clicked, exact = selected(context, canonical)
             local_versions = local_by_canonical.get(canonical, [])
             available = [item for item in local_versions if item.get('resource_sources')]
             sheet_only = available and all(
@@ -323,6 +365,29 @@ class CircleDownloadPreviewMixin:
                 for item in available)
             if sheet_only:
                 versions = available
+            elif exact and not context['is_bonus_work']:
+                versions = local_versions
+                if not context.get("is_movie") and clicked not in await asyncio.to_thread(
+                    self._unreleased_download_codes, [clicked],
+                ):
+                    from .asmr_resource_service import ASMRSourceUnavailableError
+                    try:
+                        async with self._download_preview_limiter():
+                            work_info, _ = await self.asmr_resource_service._get_remote_source_payload(
+                                clicked, refresh=refresh)
+                    except (ValueError, ASMRSourceUnavailableError):
+                        pass
+                    else:
+                        if not versions:
+                            versions = [dict(context, rjcode=clicked, resolved_rjcode=clicked,
+                                             requested_rjcode=clicked, clicked_rjcode=clicked,
+                                             selected_version=True, language_label="未知语言",
+                                             discovery_only=True, resource_sources=[])]
+                        language = self._asmr_download_language(work_info, clicked)
+                        if language:
+                            versions[0]["language_label"] = language
+                        if not any(source["id"] == "asmr.one" for source in versions[0]["resource_sources"]):
+                            versions[0]["resource_sources"].append(dict(id="asmr.one", label="asmr.one"))
             else:
                 versions = await self._discover_download_versions(context, clicked, refresh=refresh)
                 known = {item['rjcode'] for item in versions}

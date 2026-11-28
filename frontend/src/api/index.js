@@ -2670,6 +2670,7 @@ export const circleCompletionApi = {
       params: {
         rjcode: query.rjcode || query.rjCode || '',
         tab: query.tab || 'missing',
+        view_mode: query.viewMode || query.view_mode || 'list',
         page_size: query.pageSize || query.page_size || 10,
         include_dl_only: query.includeDlOnly ?? query.include_dl_only ?? true,
         status_filters: Array.isArray(query.statusFilters) ? query.statusFilters.join(',') : (query.statusFilters || query.status_filters || ''),
@@ -2734,6 +2735,10 @@ export const circleCompletionApi = {
     const response = await apiClient.post('/circle-completion/cover/fetch', payload)
     return response.data
   },
+  fetchCoversBatch: async (payload) => {
+    const response = await apiClient.post('/circle-completion/cover/fetch-batch', payload)
+    return response.data
+  },
 
   startBonusProbe: async (payload) => {
     const response = await apiClient.post('/circle-completion/bonus-probe/start', payload)
@@ -2742,6 +2747,21 @@ export const circleCompletionApi = {
 
   getBonusProbeJobStatus: async (jobId) => {
     const response = await apiClient.get(`/circle-completion/bonus-probe/jobs/${jobId}`)
+    return response.data
+  },
+
+  getBonusReviews: async (circleId) => {
+    const response = await apiClient.get(`/circle-completion/circles/${encodeURIComponent(circleId)}/bonus-reviews`)
+    return response.data
+  },
+
+  resolveBonusReview: async (circleId, reviewId, payload) => {
+    const response = await apiClient.post(`/circle-completion/circles/${encodeURIComponent(circleId)}/bonus-reviews/${reviewId}`, payload)
+    return response.data
+  },
+
+  resolveManualBonusAssignments: async (circleId, payload) => {
+    const response = await apiClient.post(`/circle-completion/circles/${encodeURIComponent(circleId)}/bonus-manual-assignments`, payload)
     return response.data
   },
 

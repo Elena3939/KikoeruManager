@@ -6,6 +6,27 @@ from datetime import date
 from typing import Any, Optional
 
 
+def normalize_expected_release_date(value: Any) -> str:
+    """保留 DLsite 预告的日期精度，避免把月份或旬写成某一天。"""
+    text = str(value or "").strip()
+    match = re.search(
+        r"(20\d{2})\s*[-/.年]\s*(\d{1,2})(?!\d)"
+        r"(?:\s*[-/.月]\s*(\d{1,2})(?!\d))?\s*月?\s*([上中下]旬)?",
+        text,
+    )
+    if match:
+        year, month, day, phase = match.groups()
+        value = f"{year}-{int(month):02d}"
+        if day:
+            value += f"-{int(day):02d}"
+        elif phase:
+            value += f" {phase}"
+        return value if release_date_end(value) is not None else ""
+    if is_unreleased(text):
+        return "未定"
+    return ""
+
+
 def release_date_end(value: Any, *, today: Optional[date] = None) -> Optional[date]:
     """模糊日期取区间末日，避免在预计发售区间结束前探测资源。"""
     text = str(value or "").strip()

@@ -17,11 +17,13 @@ import unicodedata
 from typing import Any, Dict, List, Optional, Set
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from functools import lru_cache, wraps
 from contextvars import ContextVar
 from urllib.parse import parse_qs, urlparse
 from selectolax.lexbor import LexborHTMLParser
 
+from .release_dates import normalize_expected_release_date
 from .ttl_cache import TTLCache
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,31 @@ _DLSITE_HTTP_CIRCUIT: Dict[str, Any] = {
     "last_error": "",
 }
 _POSTGRES_BIGINT_MAX = 9223372036854775807
+_DLSITE_PRODUCT_COOLDOWN_UNTIL = 0.0
+_DLSITE_PRODUCT_RATE_LIMIT_DEFAULT_SECONDS = 60
+
+
+class _DLsiteApiFailure(Exception):
+    def __init__(self, message: str, *, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
+
+def _record_dlsite_product_rate_limit(retry_after: str) -> None:
+    global _DLSITE_PRODUCT_COOLDOWN_UNTIL
+    now = time.monotonic()
+    try:
+        if retry_after.isascii() and retry_after.isdecimal():
+            seconds = float(int(retry_after))
+        else:
+            retry_at = parsedate_to_datetime(retry_after)
+            seconds = retry_at.timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError, OSError):
+        seconds = _DLSITE_PRODUCT_RATE_LIMIT_DEFAULT_SECONDS
+    deadline = now + max(1.0, seconds)
+    if _DLSITE_PRODUCT_COOLDOWN_UNTIL <= now:
+        logger.warning("[DLsite] 商品接口返回 429，共享冷却 %.0f 秒", max(1.0, seconds))
+    _DLSITE_PRODUCT_COOLDOWN_UNTIL = max(_DLSITE_PRODUCT_COOLDOWN_UNTIL, deadline)
 
 
 def _dlsite_http_circuit_is_open() -> bool:
@@ -130,6 +157,7 @@ class LinkedWork:
     title: str = ""
     evidence_source: str = "unknown"
     evidence_status: str = "unverified"
+    display_order: int = 10**9
     
     def to_dict(self) -> dict:
         return {
@@ -139,6 +167,7 @@ class LinkedWork:
             'title': self.title,
             'evidence_source': self.evidence_source,
             'evidence_status': self.evidence_status,
+            'display_order': self.display_order,
         }
 
 
@@ -284,6 +313,15 @@ _LISTING_NON_AUDIO_WORK_TYPE_CODES: Set[str] = {
     "MOV", "VCM",  # 视频 / 动画 / 实拍
     "GAM",  # 通用游戏
 }
+_CIRCLE_INDEX_INCLUDED_WORK_TYPES = frozenset({"SOU", "VCM"})
+_MIXED_MEDIA_WORK_TYPES = frozenset({"MNG", "CMC", "COM", "ICG", "IMG"})
+_LISTING_EXPLICIT_NON_AUDIO_CODES = (
+    (_LISTING_NON_AUDIO_WORK_TYPE_CODES | {"NRE", "DGT", "MUS"})
+    - _CIRCLE_INDEX_INCLUDED_WORK_TYPES - _MIXED_MEDIA_WORK_TYPES - {"ETC", "GAM"}
+)
+_AUDIO_FILE_FORMAT = re.compile(r"(?<![A-Z0-9])(?:MP3|WAV|FLAC|OGG|OPUS|AAC|M4A|AIFF)(?![A-Z0-9])", re.I)
+_PICTURE_FILE_FORMATS = frozenset({"JPEG", "JPG", "PNG", "GIF", "WEBP", "PDF", "EPUB", "BMP"})
+_VIDEO_FILE_FORMATS = frozenset({"MP4", "WMV", "AVI", "MOV", "WEBM", "MKV", "MPEG", "MPG"})
 _LISTING_NON_AUDIO_ICON_CLASSES: Set[str] = {
     "type_RPG", "type_ADV", "type_SLN", "type_TBL",
     "type_ACN", "type_STG", "type_PZL", "type_QIZ",
@@ -298,6 +336,60 @@ _LISTING_NON_AUDIO_CATEGORY_KEYWORDS: List[str] = [
     "小説", "小说", "novel", "テキスト",
     "ボイスドラマ動画",
 ]
+
+
+def listing_audio_work_type(summary: DLsiteWorkSummary) -> Optional[bool]:
+    """按官方商品类型和文件格式判断是否进入社团索引。"""
+    codes = _listing_work_types(summary)
+    if "MOV" in codes:
+        return None
+    non_audio = codes & _LISTING_EXPLICIT_NON_AUDIO_CODES
+    if codes & _CIRCLE_INDEX_INCLUDED_WORK_TYPES:
+        return None if non_audio or codes & _MIXED_MEDIA_WORK_TYPES else True
+    if codes & _MIXED_MEDIA_WORK_TYPES:
+        return True if any(_AUDIO_FILE_FORMAT.search(label) for label in summary.file_format_labels) else None
+    return False if non_audio else None
+
+
+def _listing_work_types(summary: DLsiteWorkSummary) -> set[str]:
+    codes = {summary.work_type_code.strip().upper()}
+    codes.update(icon[5:].upper() for icon in summary.icon_classes if icon.startswith("type_"))
+    return codes
+
+
+def listing_may_have_mixed_media(summary: DLsiteWorkSummary) -> bool:
+    return bool(_listing_work_types(summary) & _MIXED_MEDIA_WORK_TYPES)
+
+
+def product_may_have_mixed_media(product: Dict[str, Any]) -> bool:
+    return _product_work_type(product) in _MIXED_MEDIA_WORK_TYPES
+
+
+def _product_work_type(product: Dict[str, Any]) -> str:
+    return str(product.get("work_type") or "").strip().upper()
+
+
+def product_audio_work_type(product: Dict[str, Any]) -> Optional[bool]:
+    """判断商品是否为音声。动画须由社团索引另行核验发行组。"""
+    work_type = _product_work_type(product)
+    if not work_type:
+        return None
+    if work_type in _CIRCLE_INDEX_INCLUDED_WORK_TYPES:
+        return True
+    if work_type not in _MIXED_MEDIA_WORK_TYPES:
+        return False
+
+    formats = [str(product.get(key) or "").strip().upper() for key in
+               ("file_type", "file_type_string", "file_type_special")]
+    if any(_AUDIO_FILE_FORMAT.search(value) for value in formats):
+        return True
+    # 批量商品接口没有包装字段；缺字段与官方明确未列附加格式不是一回事。
+    if "file_type_special" not in product:
+        return None
+    known_special = _PICTURE_FILE_FORMATS | _VIDEO_FILE_FORMATS | {""}
+    if (formats[0] in _PICTURE_FILE_FORMATS or formats[1] in _PICTURE_FILE_FORMATS) and formats[2] in known_special:
+        return False
+    return None
 
 
 class DLsiteApiService:
@@ -354,8 +446,17 @@ class DLsiteApiService:
 
     def _normalize_workno(self, rjcode: str) -> str:
         value = str(rjcode or '').strip().upper()
-        match = re.search(r'[RVB]J(?:\d{8}|\d{6})(?!\d)', value, re.IGNORECASE)
-        return match.group(0).upper() if match else value
+        match = re.fullmatch(r'[RVB]J(?:\d{8}|\d{6})', value, re.IGNORECASE)
+        return match.group(0).upper() if match else ''
+
+    def _extract_workno(self, value: Any, *, context: str = "") -> str:
+        raw = str(value or "").strip().upper()
+        normalized = self._normalize_workno(raw)
+        if normalized:
+            return normalized
+        if raw:
+            logger.warning("[DLsite] 跳过无效 workno: context=%s value=%r", context or "unknown", raw)
+        return ""
 
     def _safe_product_int(self, value: Any, *, field: str, workno: str) -> int:
         if value is None or isinstance(value, bool):
@@ -745,9 +846,13 @@ class DLsiteApiService:
                 if matched:
                     summary.release_date = self._normalize_date_text(html.unescape(matched.group(1)).strip())
             if not summary.release_date:
-                for node in card.css('[class*="date"]'):
-                    value = node.text(deep=False).strip()
-                    if value:
+                # 预售页明确使用 expected_date；不要用泛化的 date class，
+                # 否则情报更新日会先于预计发售日被取出。
+                for node in card.css(
+                    '[class*="expected_date"], [class*="release_date"], [class*="sales_date"]'
+                ):
+                    value = node.text(separator=' ').strip()
+                    if value and not re.search(r'情報更新|情报更新|更新日', value, re.IGNORECASE):
                         summary.release_date = self._normalize_date_text(value)
                         break
             if not summary.release_date:
@@ -791,8 +896,8 @@ class DLsiteApiService:
 
         - ``True`` → 列表强信号判定音声，``_collect_dlsite_circle_candidates`` 可跳过 metadata
           只做轻量校验（product.json maker_id + work_type）。
-        - ``False`` → 列表强信号判定非音声，直接丢弃这个 RJ，**不** 走 metadata 链路。
-        - ``None`` → 列表信号不足，fallback 到旧的 ``_fetch_metadata_dict`` + ``_classify_asmr_work_candidate``。
+        - ``False`` → 列表提示可能为非音声；索引只对明确的商品类型直接排除。
+        - ``None`` → 列表信号不足，需要用商品数据核对。
 
         分类顺序：work_type_code > icon_classes > category_label > file_format_labels > 标题关键词。
         命中 audio 强信号优先返 True；只在 audio 强信号全部 miss 时才看 non-audio 强信号。
@@ -1174,7 +1279,18 @@ class DLsiteApiService:
             re.IGNORECASE | re.DOTALL,
         )
         if not table_match:
-            return {}
+            expected_date_match = re.search(
+                r'<[^>]+class=["\'][^"\']*\bexpected_date\b[^"\']*["\'][^>]*>(.*?)</[^>]+>',
+                text,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if not expected_date_match:
+                return {}
+            return {
+                "expected_release_date": self._decode_html_value(
+                    re.sub(r'<[^>]+>', '', expected_date_match.group(1))
+                ).strip()
+            }
 
         result: Dict[str, object] = {}
         row_pattern = re.compile(r'<tr[^>]*>(.*?)</tr>', re.IGNORECASE | re.DOTALL)
@@ -1191,6 +1307,12 @@ class DLsiteApiService:
 
             if header in {"販売日", "发售日", "販賣日", "Release date"}:
                 result["release_date"] = body_text
+                continue
+            if header in {
+                "販売予定日", "発売予定日", "販賣予定日", "預計發售日",
+                "预定发售日", "预计发售日", "Expected release date",
+            }:
+                result["expected_release_date"] = body_text
                 continue
             if header in {"ジャンル", "分类", "分類", "Genre"}:
                 tags: List[str] = []
@@ -1212,13 +1334,15 @@ class DLsiteApiService:
                 result["work_category"] = body_text
                 continue
 
-        announce_date_match = re.search(
-            r'<strong[^>]+class=["\'][^"\']*\bwork_date_ana\b[^"\']*["\'][^>]*>(.*?)</strong>',
+        expected_date_match = re.search(
+            r'<[^>]+class=["\'][^"\']*\bexpected_date\b[^"\']*["\'][^>]*>(.*?)</[^>]+>',
             text,
             re.IGNORECASE | re.DOTALL,
         )
-        if announce_date_match and not result.get("release_date"):
-            result["release_date"] = self._decode_html_value(re.sub(r'<[^>]+>', '', announce_date_match.group(1))).strip()
+        if expected_date_match and not result.get("expected_release_date"):
+            result["expected_release_date"] = self._decode_html_value(
+                re.sub(r'<[^>]+>', '', expected_date_match.group(1))
+            ).strip()
 
         return result
 
@@ -1243,11 +1367,102 @@ class DLsiteApiService:
             page_html or '', re.IGNORECASE,
         ))
 
+    def _extract_announce_product(self, workno: str, url: str, page_html: str) -> Dict:
+        def matches_announce(candidate_url):
+            parsed = urlparse(candidate_url or '')
+            return (
+                parsed.hostname == 'www.dlsite.com'
+                and '/announce/=/product_id/' in parsed.path
+                and self._extract_product_codes_from_url(candidate_url) == {
+                    'product_workno': workno, 'translation_workno': '',
+                }
+            )
+
+        if not matches_announce(url) or 'c-purchaseSideAnnounce__main' not in page_html:
+            return {}
+        doc = LexborHTMLParser(page_html)
+        canonical = doc.css_first('link[rel="canonical"]')
+        if not canonical or not matches_announce(canonical.attributes.get('href')):
+            return {}
+        expected = ''
+        date_candidates = []
+        for item in doc.css('.c-purchaseSideAnnounce__main .c-purchaseBox__item'):
+            label = item.css_first('.c-purchaseBox__key')
+            value = item.css_first('.c-purchaseBox__value')
+            if not value:
+                continue
+            label_text = label.text().strip().rstrip('：:') if label else ''
+            label_is_release = label_text in {
+                '発売予定時期', '販売予定時期', '预定发售时期', '预计发售时期', '預定發售時期',
+                '預計發售時期', 'Expected release date',
+                '発売予定日', '販売予定日', '预定发售日期', '预计发售日期',
+                '預定發售日期', '預計發售日期',
+            }
+            semantic_nodes = [item, label, value, *value.css('time[datetime], [data-release-date]')]
+            semantic_text = ' '.join(
+                ' '.join(str(node.attributes.get(name) or '') for name in (
+                    'class', 'id', 'data-label', 'data-key', 'aria-label', 'datetime', 'data-release-date',
+                ))
+                for node in semantic_nodes if node
+            ).lower()
+            semantic_is_release = bool(re.search(
+                r'(?:release|sales|expected|予定|預定|预定|發售|发售)', semantic_text,
+                re.IGNORECASE,
+            ))
+            value_text = value.text().strip()
+            value_date = normalize_expected_release_date(value_text)
+            if not value_date:
+                time_node = value.css_first('time[datetime], [data-release-date]')
+                if time_node:
+                    value_date = normalize_expected_release_date(
+                        time_node.attributes.get('datetime') or time_node.attributes.get('data-release-date')
+                    )
+            if value_date:
+                date_candidates.append((value_date, label_is_release or semantic_is_release))
+
+        # 明确的日期字段语义优先；locale 标签未知时，仅在侧栏只有一个日期值时采用。
+        explicit_dates = list(dict.fromkeys(value for value, explicit in date_candidates if explicit))
+        if len(explicit_dates) == 1:
+            expected = explicit_dates[0]
+        elif not explicit_dates:
+            unique_dates = list(dict.fromkeys(value for value, _ in date_candidates))
+            if len(unique_dates) == 1:
+                expected = unique_dates[0]
+        if not expected:
+            return {}
+
+        for script in doc.css('script[type="application/ld+json"]'):
+            try:
+                product = json.loads(script.text())
+            except ValueError:
+                continue
+            if not isinstance(product, dict) or product.get('@type') != 'Product' or product.get('sku') != workno:
+                continue
+            brand = product.get('brand') or {}
+            if not isinstance(brand, dict) or not brand.get('name'):
+                continue
+            maker_match = re.search(r'/maker_id/(RG\d+)\.html$', urlparse(str(brand.get('url') or '')).path)
+            if not maker_match:
+                continue
+            type_links = doc.css('a[href*="/from/icon.work/"]')
+            work_types = {
+                match.group(1) for link in type_links
+                if (match := re.search(r'/work_type/([A-Z]+)/', link.attributes.get('href', '')))
+            }
+            return {
+                'workno': workno, 'work_name': product.get('name') or '',
+                'maker_name': brand['name'], 'maker_id': maker_match.group(1),
+                'work_type': next(iter(work_types)) if len(work_types) == 1 else '',
+                'regist_date': expected, 'metadata_evidence_source': 'dlsite_announce_product',
+            }
+        return {}
+
     def _parse_product_from_html(self, requested_workno: str, page_url: str, final_url: str, page_html: str) -> Optional[Dict]:
         if not page_html or self._is_unavailable_product_page(page_html):
             return None
 
-        embedded_product = self._extract_embedded_product(page_html, requested_workno) or {}
+        announce = self._extract_announce_product(requested_workno, final_url or page_url, page_html)
+        embedded_product = {**(self._extract_embedded_product(page_html, requested_workno) or {}), **announce}
         title = (
             str(embedded_product.get('work_name') or '')
             or self._extract_json_string(page_html, 'work_name')
@@ -1259,11 +1474,9 @@ class DLsiteApiService:
         maker_id = str(embedded_product.get('maker_id') or '') or self._extract_json_string(page_html, 'maker_id')
         series_name = str(embedded_product.get('series_name') or '') or self._extract_json_string(page_html, 'series_name')
         series_id = str(embedded_product.get('series_id') or '') or self._extract_json_string(page_html, 'series_id')
-        release_date = self._normalize_release_date(
+        release_date = announce.get('regist_date') or self._normalize_release_date(
             str(embedded_product.get('regist_date') or '')
             or self._extract_json_string(page_html, 'regist_date')
-            or self._extract_html_meta(page_html, 'article:published_time')
-            or self._extract_html_meta(page_html, 'release_date')
         )
         image_url = self._normalize_image_url(
             str((embedded_product.get('image_main') or {}).get('url') or '')
@@ -1275,8 +1488,13 @@ class DLsiteApiService:
         voice_by = self._extract_name_list(page_html, r'"voice_by"\s*:\s*\[(.*?)\]')
         outline_fields = self._extract_outline_field_values(page_html)
         outline_release_date = self._normalize_release_date(str(outline_fields.get('release_date') or ''))
+        expected_release_date = announce.get('regist_date') or normalize_expected_release_date(
+            outline_fields.get('expected_release_date')
+        )
         if not release_date:
             release_date = outline_release_date
+        if not release_date:
+            release_date = expected_release_date
         if not genres:
             genres = list(outline_fields.get('genres') or [])
         if not voice_by:
@@ -1309,6 +1527,38 @@ class DLsiteApiService:
             or requested_workno
         )
 
+        # DLsite 的翻译页经常不是独立商品 URL，而是
+        # ``/product_id/RJxxxx.html?translation=RJyyyy``。之前这里只保留
+        # 路径里的 RJxxxx，导致官方翻译 RJyyyy 在后续语言链里丢失。
+        # 把 URL 和页面内同类链接统一保存在 translation_info，供关联链继续传播。
+        translation_info = dict(embedded_product.get('translation_info') or {})
+        product_workno = self._normalize_workno(resolved_codes.get('product_workno') or resolved_workno)
+        translation_workno = self._normalize_workno(resolved_codes.get('translation_workno'))
+        page_worknos = self._extract_translation_worknos_from_html(
+            page_html,
+            base_workno=product_workno or requested_workno,
+        )
+        if product_workno and product_workno not in page_worknos:
+            page_worknos.insert(0, product_workno)
+        if translation_workno and translation_workno not in page_worknos:
+            page_worknos.append(translation_workno)
+        if not translation_workno and product_workno:
+            translation_workno = next((code for code in page_worknos if code != product_workno), '')
+        if page_worknos:
+            translation_info['worknos'] = list(dict.fromkeys(page_worknos))
+        if product_workno:
+            translation_info.setdefault('product_workno', product_workno)
+        if translation_workno:
+            translation_info['translation_workno'] = translation_workno
+            if translation_workno != product_workno:
+                translation_info.setdefault('is_original', False)
+                translation_info.setdefault('is_child', True)
+                translation_info.setdefault('parent_workno', product_workno)
+                translation_info.setdefault('original_workno', product_workno)
+                translation_info.setdefault('lang', str(embedded_product.get('lang_options') or '').strip().upper())
+        if page_worknos:
+            translation_info.setdefault('source', 'page_translation_parameter')
+
         if not any([title, maker_name, image_url, release_date, genres, voice_by]):
             return None
 
@@ -1318,6 +1568,7 @@ class DLsiteApiService:
             'maker_id': maker_id,
             'maker_name': maker_name,
             'regist_date': release_date,
+            'expected_release_date': expected_release_date,
             'series_name': series_name,
             'series_id': series_id,
             'image_main': {'url': image_url} if image_url else {},
@@ -1335,7 +1586,7 @@ class DLsiteApiService:
                 embedded_product.get('metadata_evidence_source')
                 or 'page_metadata_unverified'
             ),
-            'translation_info': embedded_product.get('translation_info') or {
+            'translation_info': translation_info or {
                 'is_original': False,
                 'lang': '',
                 'source': 'page_metadata_unverified',
@@ -1633,6 +1884,8 @@ class DLsiteApiService:
         self,
         rjcodes: List[str],
         locale: Optional[str] = None,
+        *,
+        strict: bool = False,
     ) -> Optional[Dict[str, Dict]]:
         worknos: List[str] = []
         for value in rjcodes or []:
@@ -1642,7 +1895,11 @@ class DLsiteApiService:
         if not worknos:
             return {}
 
-        data = await self._fetch_api(self._build_product_info_ajax_bulk_url(worknos, locale=locale))
+        url = self._build_product_info_ajax_bulk_url(worknos, locale=locale)
+        data = await self._fetch_api(url, strict=True) if strict else await self._fetch_api(url)
+        # DLsite returns an empty JSON array when none of the requested product IDs exist.
+        if data == []:
+            return {}
         if not isinstance(data, dict):
             return None
 
@@ -1652,6 +1909,16 @@ class DLsiteApiService:
             if workno in worknos and isinstance(value, dict):
                 payloads[workno] = value
         return payloads
+
+    async def language_issuers(self, product):
+        """按商品自身的发行社团及翻译身份核对语言成员，不能用原作的 maker 代替。"""
+        from .circle_editions import _members
+
+        target = self._normalize_workno(product.get("workno"))
+        codes = {self._normalize_workno(row.get("workno")) for row in _members(product.get("language_editions"))} - {""}
+        if not target or not product.get("maker_id") or not codes - {target}:
+            return {}
+        return await self._fetch_product_info_ajax_payloads(sorted(codes | {target})) or {}
 
     def _dl_count_is_zero(self, value: Any) -> bool:
         if isinstance(value, bool):
@@ -1902,6 +2169,8 @@ class DLsiteApiService:
                     'lang': (edition_info or {}).get('lang') or translation_info.get('lang', 'JPN'),
                 }
                 effective_product['workno'] = requested_workno
+                # 父商品的发售日不属于这个翻译 RJ。
+                effective_product['regist_date'] = (edition_info or {}).get('regist_date') or ''
                 if edition_info and edition_info.get('work_name'):
                     effective_product['work_name'] = edition_info.get('work_name')
 
@@ -2082,6 +2351,24 @@ class DLsiteApiService:
             self.client = None
             self._client_proxy_url = ""
 
+    @staticmethod
+    async def _get_response(client, url, *, decode_in_worker=False, **kwargs):
+        if not decode_in_worker:
+            return await client.get(url, **kwargs)
+        # aiter_bytes 会在主循环里同步解压。先读原始响应，再交给线程解压。
+        async with client.stream("GET", url, **kwargs) as response:
+            chunks = [chunk async for chunk in response.aiter_raw()]
+        return await asyncio.to_thread(
+            lambda: httpx.Response(
+                response.status_code,
+                headers=response.headers,
+                content=b"".join(chunks),
+                request=response.request,
+                extensions=response.extensions,
+                history=response.history,
+            ),
+        )
+
     async def _one_shot_get(self, url: str, *, proxy_url: Optional[str] = None, **kwargs) -> httpx.Response:
         from ..config.settings import get_config
 
@@ -2108,7 +2395,7 @@ class DLsiteApiService:
                     'https://': proxy_url,
                 }
         async with httpx.AsyncClient(**client_kwargs) as client:
-            return await client.get(url, **kwargs)
+            return await self._get_response(client, url, **kwargs)
 
     async def test_connectivity(self, http_proxy: Optional[str] = None) -> Dict[str, Any]:
         """测试当前 DLsite 元数据链路，绕过业务缓存直接请求 product API。"""
@@ -2237,14 +2524,27 @@ class DLsiteApiService:
         sleep_min = float(os.environ.get("DLSITE_HTTP_SLEEP_MIN", "0.1") or "0.1")
         sleep_max = float(os.environ.get("DLSITE_HTTP_SLEEP_MAX", "0.3") or "0.3")
         max_attempts = 3 if retry else 1
+        product_api = urlparse(url).path.endswith("/product/info/ajax")
+
+        def check_cooldown():
+            if product_api and time.monotonic() < _DLSITE_PRODUCT_COOLDOWN_UNTIL:
+                raise _DLsiteApiFailure("DLsite 商品接口限流冷却中", status=429)
+
+        def check_response(response):
+            if product_api and response.status_code == 429:
+                _record_dlsite_product_rate_limit(response.headers.get("Retry-After", "").strip())
+                raise _DLsiteApiFailure("DLsite 商品接口返回 HTTP 429", status=429)
+            _record_dlsite_http_success()
+            return response
+
         for attempt in range(max_attempts):
             try:
+                check_cooldown()
                 async with self._http_semaphore:
                     await asyncio.sleep(random.uniform(sleep_min, sleep_max))
                     client = await self._get_client()
-                    response = await client.get(url, **kwargs)
-                    _record_dlsite_http_success()
-                    return response
+                    check_cooldown()
+                    return check_response(await self._get_response(client, url, **kwargs))
             except (httpx.TimeoutException, httpx.NetworkError, httpx.ProtocolError) as exc:
                 wait = 2.0 * (2 ** attempt)  # 2s → 4s → 8s
                 _record_dlsite_http_failure(exc)
@@ -2261,9 +2561,8 @@ class DLsiteApiService:
                     raise
                 logger.warning("[DLsite] 复用客户端重试失败，改用一次性客户端: %s error=%s", url, self._format_exc(exc))
                 try:
-                    response = await self._one_shot_get(url, **kwargs)
-                    _record_dlsite_http_success()
-                    return response
+                    check_cooldown()
+                    return check_response(await self._one_shot_get(url, **kwargs))
                 except (httpx.TimeoutException, httpx.NetworkError, httpx.ProtocolError) as one_shot_exc:
                     _record_dlsite_http_failure(one_shot_exc)
                     raise
@@ -2300,7 +2599,7 @@ class DLsiteApiService:
                     makers[code] = maker_id
         return makers
 
-    async def _fetch_api(self, url: str) -> Optional[Dict]:
+    async def _fetch_api(self, url: str, *, strict: bool = False) -> Optional[Dict]:
         """从 DLsite API 获取数据，带内存缓存和并发去重（同一 URL 只发一次 HTTP 请求）"""
         cache_key = url
         scope = _index_api_snapshot.get()
@@ -2309,6 +2608,10 @@ class DLsiteApiService:
             return snapshot[cache_key]
 
         def remember(data):
+            if isinstance(data, _DLsiteApiFailure):
+                if strict:
+                    raise _DLsiteApiFailure(str(data), status=data.status)
+                return None
             if snapshot is not None and data is not None and len(snapshot) < 20000:
                 snapshot[cache_key] = data
             return data
@@ -2323,9 +2626,12 @@ class DLsiteApiService:
         if cache_key in self._inflight:
             logger.debug("[DLsite] 复用进行中的请求: %s", url)
             try:
-                return remember(await asyncio.shield(self._inflight[cache_key]))
+                data = await asyncio.shield(self._inflight[cache_key])
             except Exception:
+                if strict:
+                    raise
                 return None
+            return remember(data)
 
         task = asyncio.ensure_future(self._do_fetch_api(url))
         self._inflight[cache_key] = task
@@ -2334,7 +2640,7 @@ class DLsiteApiService:
         finally:
             self._inflight.pop(cache_key, None)
 
-    async def _do_fetch_api(self, url: str) -> Optional[Dict]:
+    async def _do_fetch_api(self, url: str) -> Dict | list | _DLsiteApiFailure:
         """实际 HTTP 请求逻辑，由 _fetch_api 唯一调用"""
         log_url = self._format_api_url_for_log(url)
         logger.info("[DLsite] 正在请求 API: %s", log_url)
@@ -2354,26 +2660,28 @@ class DLsiteApiService:
                 return data
             if response.status_code == 404:
                 logger.debug("[DLsite] 预期内页面不存在（404）: %s", log_url)
-                return None
+                return _DLsiteApiFailure("DLsite API 返回 HTTP 404", status=404)
 
             logger.error("API 请求失败: %s, 状态码: %s", log_url, response.status_code)
-            return None
+            return _DLsiteApiFailure(f"DLsite API 返回 HTTP {response.status_code}", status=response.status_code)
+        except _DLsiteApiFailure as exc:
+            return exc
         except httpx.ConnectError as e:
             logger.error("API 连接失败: %s", log_url)
             logger.error("错误详情: %s", self._format_exc(e))
             logger.error("可能原因: 1) 网络连接异常 2) DLsite 不可达 3) 代理或防火墙拦截")
-            return None
+            return _DLsiteApiFailure("DLsite API 连接失败")
         except httpx.ReadTimeout as e:
             logger.error("API 读取超时: %s (超过 45 秒)", log_url)
             logger.error("错误详情: %s", self._format_exc(e))
-            return None
+            return _DLsiteApiFailure("DLsite API 读取超时")
         except Exception as e:
             logger.error("API 请求异常: %s", log_url)
             logger.error("错误类型: %s", type(e).__name__)
             logger.error("错误详情: %s", self._format_exc(e))
             import traceback
             logger.debug(traceback.format_exc())
-            return None
+            return _DLsiteApiFailure(f"DLsite API 请求异常：{type(e).__name__}")
     
     async def get_translation_info(self, rjcode: str) -> TranslationInfo:
         """
@@ -2411,9 +2719,9 @@ class DLsiteApiService:
                 parent_workno=translation_info.get('parent_workno'),
                 original_workno=translation_info.get('original_workno'),
                 child_worknos=[
-                    self._normalize_workno(w)
+                    normalized
                     for w in list(translation_info.get('child_worknos') or [])
-                    if self._normalize_workno(w)
+                    if (normalized := self._extract_workno(w, context=f"{workno}.child_worknos"))
                 ],
                 lang=translation_info.get('lang', 'JPN'),
                 evidence_source=(
@@ -2604,11 +2912,12 @@ class DLsiteApiService:
             """
             priority = {
                 "original": 0,
-                "translation": 1,
-                "child_translation": 2,
-                "linked": 3,
-                "self": 4,
-                "unknown": 5,
+                "official_edition": 1,
+                "translation": 2,
+                "child_translation": 3,
+                "linked": 4,
+                "self": 5,
+                "unknown": 6,
             }
             result = dict(base or {})
             for workno, work in (incoming or {}).items():
@@ -2635,11 +2944,12 @@ class DLsiteApiService:
             return result
 
         async def _get_direct_linked_works(target_rjcode: str) -> Dict[str, LinkedWork]:
-            target_rjcode = self._normalize_workno(target_rjcode)
+            target_rjcode = self._extract_workno(target_rjcode, context="linked_works.target")
+            if not target_rjcode:
+                return {}
             trans = await self.get_translation_info(target_rjcode)
             product_info = await self.get_product_info(target_rjcode)
             product = dict((product_info or {}).get('product') or {})
-            api = product
             result: Dict[str, LinkedWork] = {}
             from .dlsite_metadata_trust import is_dlsite_linkage_product_verified
 
@@ -2652,6 +2962,140 @@ class DLsiteApiService:
                 getattr(trans, "evidence_source", "") or "translation_info"
             ).strip()
 
+            raw_editions = product.get("language_editions")
+            if isinstance(raw_editions, dict):
+                raw_editions = list(raw_editions.values())
+            editions = {}
+            edition_ids = {}
+            for edition in raw_editions if isinstance(raw_editions, list) else ():
+                if not isinstance(edition, dict):
+                    continue
+                workno = self._extract_workno(edition.get("workno"), context=f"{target_rjcode}.language_editions")
+                if not workno:
+                    continue
+                try:
+                    order = int(edition.get("display_order"))
+                except (ValueError, TypeError):
+                    order = 10**9
+                edition_id = edition.get("edition_id")
+                lang = str(edition.get("lang") or "").strip()
+                if workno in editions:
+                    node = editions[workno]
+                    if edition_ids[workno] == edition_id:
+                        node.lang = ",".join(sorted({part.strip() for part in
+                                                     f"{node.lang},{lang}".split(",") if part.strip()}))
+                        node.display_order = min(node.display_order, order)
+                    continue
+                edition_ids[workno] = edition_id
+                editions[workno] = LinkedWork(
+                    workno=workno, work_type="translation", lang=lang,
+                    title=str(edition.get("work_name") or "").strip(),
+                    evidence_source="language_editions",
+                    evidence_status="verified" if product_verified else "unverified",
+                    display_order=order,
+                )
+
+            # product.json 在部分简中译作上不会返回完整 language_editions，
+            # 但官方商品页仍会给出 ``product_id/<原作>.html?translation=<译作>``。
+            # 只在 API 关系不完整时读取一次页面元数据，并把该参数产生的 RJ
+            # 注入同一条官方语言链，避免译作被拆成独立作品。
+            page_translation_info = dict(product.get('translation_info') or {})
+            known_page_codes = {
+                self._normalize_workno(code)
+                for code in (page_translation_info.get('worknos') or [])
+                if self._normalize_workno(code)
+            }
+            # API 已返回完整语言组时不再额外抓 HTML；只有缺组或只剩单个 RJ
+            # 时才检查页面上的 translation 参数，避免社团索引为每个语言成员
+            # 额外发起一次页面请求。
+            if len(editions) <= 1 or target_rjcode not in editions:
+                try:
+                    page_product = await self._fetch_product_page_metadata(target_rjcode)
+                except Exception:
+                    page_product = None
+                if page_product:
+                    page_translation_info.update(dict(page_product.get('translation_info') or {}))
+                    known_page_codes.update(
+                        self._normalize_workno(code)
+                        for code in (page_translation_info.get('worknos') or [])
+                        if self._normalize_workno(code)
+                    )
+            page_product_code = self._normalize_workno(page_translation_info.get('product_workno'))
+            page_translation_code = self._normalize_workno(page_translation_info.get('translation_workno'))
+            page_codes = set(known_page_codes)
+            if page_product_code:
+                page_codes.add(page_product_code)
+            if page_translation_code:
+                page_codes.add(page_translation_code)
+            if page_codes and target_rjcode in page_codes:
+                # URL 参数只证明这两个编号属于同一语言商品；语言优先复用
+                # product.json 已有的 edition 语言，缺失时保留空值但仍保留 RJ 关系。
+                page_lang = str(page_translation_info.get('lang') or '').strip().upper()
+                for code in sorted(page_codes):
+                    if code == target_rjcode or code in editions:
+                        continue
+                    lang = page_lang if code == page_translation_code else 'JPN'
+                    editions[code] = LinkedWork(
+                        workno=code,
+                        work_type='translation' if code != page_product_code else 'original',
+                        lang=lang,
+                        evidence_source='page_translation_parameter',
+                        evidence_status='verified' if product_verified else 'unverified',
+                    )
+                if page_product_code and page_product_code not in editions:
+                    editions[page_product_code] = LinkedWork(
+                        workno=page_product_code,
+                        work_type='original',
+                        lang='JPN',
+                        evidence_source='page_translation_parameter',
+                        evidence_status='verified' if product_verified else 'unverified',
+                    )
+
+            # URL 参数本身是 DLsite 官方页面上的明确父/译作关系。即使
+            # product.json 没有返回 language_editions，也不能再把这两个 RJ
+            # 当成两条独立作品；把关系先写入 result，后面的常规分支会继续
+            # 合并其它语言/发行版本。
+            if page_product_code and page_translation_code:
+                parameter_status = 'verified'
+                result[page_product_code] = LinkedWork(
+                    workno=page_product_code,
+                    work_type='original',
+                    lang='JPN',
+                    evidence_source='page_translation_parameter',
+                    evidence_status=parameter_status,
+                )
+                result[page_translation_code] = LinkedWork(
+                    workno=page_translation_code,
+                    work_type='translation',
+                    lang=str(page_translation_info.get('lang') or '').strip().upper(),
+                    evidence_source='page_translation_parameter',
+                    evidence_status=parameter_status,
+                )
+            if product_verified and editions:
+                from .circle_editions import same_circle_release
+                group = {code: node for code, node in editions.items()
+                         if not edition_ids.get(target_rjcode) or edition_ids[code] == edition_ids[target_rjcode]}
+                identities = await self.language_issuers(product)
+                for code, node in group.items():
+                    if not same_circle_release(product.get("maker_id"), identities.get(code)):
+                        identity = identities.get(code) or {}
+                        role = identity.get("translation_info") or {}
+                        if role.get("is_parent") or role.get("is_child"):
+                            node.evidence_source = "translation_info"
+                            node.work_type = "child_translation" if role.get("is_child") else "translation"
+                        else:
+                            # 列表能证明关联，但不能证明由原社团发行。继续展开翻译父子链。
+                            node.evidence_source = "language_editions_listing"
+                japanese = [node for node in group.values() if "JPN" in node.lang.split(",")]
+                declared_original = self._normalize_workno(trans.original_workno or "")
+                if (edition_ids.get(target_rjcode) and len(group) > 1 and japanese and all(
+                        same_circle_release(product.get("maker_id"), identities.get(code)) for code in group)
+                        and (not relation_verified or not declared_original or declared_original in group)):
+                    min(japanese, key=lambda node: (
+                        node.workno != declared_original, node.display_order, node.workno,
+                    )).work_type = "original"
+                    return group
+
             if trans.is_original:
                 result[target_rjcode] = LinkedWork(
                     workno=target_rjcode,
@@ -2660,31 +3104,12 @@ class DLsiteApiService:
                     evidence_source=relation_source,
                     evidence_status="verified" if relation_verified else "unverified",
                 )
-                language_editions = api.get('language_editions', [])
-                if isinstance(language_editions, dict):
-                    language_editions = list(language_editions.values())
-                # ★ 修复用户反馈痛点（RJ01407907）：直接信 DLsite 父作品 API 返回的
-                #   ``language_editions`` 列表，不要再用 ``_is_public_work_available``
-                #   做"前台可见性"过滤。R18 翻译版在 DLsite 匿名公开 API 上常 404
-                #   （需要登录 / 年龄校验），但 work 本身明明就在 Kikoeru 上能搜到，
-                #   过滤后这些 RJ 就再也不会被送到 Kikoeru 查重，整条链路误报未命中。
-                #   油猴脚本 view.txt 的 ``getLinkedWorks`` 也是无条件信 ``language_editions``。
-                #   误报代价：把不存在的 RJ 多送一次给 Kikoeru，search 返回 0 即可，无副作用。
-                for edition in language_editions or []:
-                    workno = self._normalize_workno(edition.get('workno'))
-                    if not workno:
-                        continue
-                    edition_lang = str(edition.get('lang') or '').strip() or ''
-                    result[workno] = LinkedWork(
-                        workno=workno,
-                        work_type='translation',
-                        lang=edition_lang,
-                        title=str(edition.get('work_name') or '').strip(),
-                        evidence_source="language_editions",
-                        evidence_status="verified" if product_verified else "unverified",
-                    )
+                result.update({code: node for code, node in editions.items() if code != target_rjcode
+                               and (target_rjcode not in editions or edition_ids[code] == edition_ids[target_rjcode])})
             elif trans.is_parent:
-                original_workno = self._normalize_workno(trans.original_workno or '')
+                original_workno = self._extract_workno(
+                    trans.original_workno, context=f"{target_rjcode}.original_workno"
+                )
                 # ★ 修复"同一作品所有翻译版独立成卡"BUG（用户反馈：Lilith 社团补全里
                 # RJ01525048/RJ01525054、RJ01605924/RJ01605932 等翻译对各占一张卡）：
                 # 当 target_rjcode 本身就是 original_workno（DLsite 偶尔把"原作 + 有翻译子节点"
@@ -2718,8 +3143,14 @@ class DLsiteApiService:
                         evidence_status="verified" if relation_verified else "unverified",
                     )
                 for child_workno in list(trans.child_worknos or []):
-                    normalized_child = self._normalize_workno(child_workno)
+                    normalized_child = self._extract_workno(
+                        child_workno, context=f"{target_rjcode}.child_worknos"
+                    )
                     if not normalized_child:
+                        logger.warning(
+                            "[DLsite] 跳过无效 child_workno: source=%s value=%r",
+                            target_rjcode, child_workno,
+                        )
                         continue
                     result[normalized_child] = LinkedWork(
                         workno=normalized_child,
@@ -2729,8 +3160,12 @@ class DLsiteApiService:
                         evidence_status="verified" if relation_verified else "unverified",
                     )
             elif trans.is_child:
-                original_workno = self._normalize_workno(trans.original_workno or '')
-                parent_workno = self._normalize_workno(trans.parent_workno or '')
+                original_workno = self._extract_workno(
+                    trans.original_workno, context=f"{target_rjcode}.original_workno"
+                )
+                parent_workno = self._extract_workno(
+                    trans.parent_workno, context=f"{target_rjcode}.parent_workno"
+                )
                 if original_workno:
                     result[original_workno] = LinkedWork(
                         workno=original_workno,
@@ -2777,6 +3212,24 @@ class DLsiteApiService:
                     evidence_status="unverified",
                 )
 
+            # 页面 translation 参数优先级高于“无 translation_info”的未知结果。
+            # API 失败时不能让下面的 unknown 覆盖已经确认的官方父/译作关系。
+            if page_product_code and page_translation_code:
+                result[page_product_code] = LinkedWork(
+                    workno=page_product_code,
+                    work_type='original',
+                    lang='JPN',
+                    evidence_source='page_translation_parameter',
+                    evidence_status='verified',
+                )
+                result[page_translation_code] = LinkedWork(
+                    workno=page_translation_code,
+                    work_type='translation',
+                    lang=str(page_translation_info.get('lang') or '').strip().upper(),
+                    evidence_source='page_translation_parameter',
+                    evidence_status='verified',
+                )
+
             return result
 
         try:
@@ -2794,10 +3247,18 @@ class DLsiteApiService:
                 return result
 
             result = await _get_direct_linked_works(normalized_rjcode)
+            complete_official_group = any(
+                work.work_type == "original" and work.evidence_source == "language_editions"
+                and work.evidence_status == "verified" for work in result.values()
+            )
             probe_worknos = [
                 workno
                 for workno, work in list(result.items())
-                if workno != normalized_rjcode and str(getattr(work, 'lang', '') or '').strip().upper() != 'JPN'
+                if workno != normalized_rjcode
+                and not (complete_official_group and work.evidence_source == "language_editions")
+                and work.evidence_status == "verified"
+                and str(getattr(work, "work_type", "") or "").strip().lower()
+                in {"translation", "child_translation"}
             ]
             # ⚠ 性能优化：原作有 N 个翻译版时，对每个翻译版 ``_get_direct_linked_works``
             # 串行打 2N 次 HTTP（trans + product_info），加上 dlsite sem=3 + 0.1-0.3s 抖动，
@@ -3181,6 +3642,8 @@ class DLsiteApiService:
         any_http_success = False
         any_html_looked_normal = False
         empty_streak = 0
+        # 日期页实测会返回无法解码的 br 响应；请求时只协商 gzip/deflate。
+        date_headers = {**self._get_browser_headers(), "Accept-Encoding": "gzip, deflate"}
         for page in range(1, max(1, int(max_pages or 1)) + 1):
             new_count = 0
             page_loaded = False
@@ -3192,9 +3655,10 @@ class DLsiteApiService:
                 try:
                     response = await self._guarded_get(
                         url,
-                        headers=self._get_browser_headers(),
+                        headers=date_headers,
                         timeout=httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=None),
                         retry=False,
+                        decode_in_worker=True,
                     )
                     if response.status_code != 200:
                         logger.warning(
@@ -3307,6 +3771,7 @@ class DLsiteApiService:
                 "wishlist_count": wishlist_count,
                 "raw_wishlist_count": wishlist_value,
                 "raw_dl_count": dl_count_value,
+                "options": product.get("options") or "",
             },
         )
         return normalize_product_probe_feature_classification(feature)
@@ -3329,29 +3794,21 @@ class DLsiteApiService:
         semaphore = asyncio.Semaphore(max(1, int(concurrency or 1)))
         bulk_size = 500
 
-        async def probe_one(workno: str) -> tuple[str, DLsiteProductProbeFeature]:
-            async with semaphore:
-                try:
-                    product = await self._fetch_product_info_ajax_payload(workno, locale=locale)
-                    return workno, self.normalize_product_probe_feature(workno, product)
-                except Exception as exc:
-                    return workno, DLsiteProductProbeFeature(
-                        workno=workno,
-                        exists=False,
-                        probe_status="error",
-                        error_message=self._format_exc(exc),
-                    )
-
         async def probe_bulk(chunk: List[str]) -> Dict[str, DLsiteProductProbeFeature]:
-            async with semaphore:
-                try:
-                    payloads = await self._fetch_product_info_ajax_payloads(chunk, locale=locale)
-                except Exception:
-                    payloads = None
-
-            if payloads is None:
-                pairs = await asyncio.gather(*[probe_one(workno) for workno in chunk])
-                return {workno: feature for workno, feature in pairs}
+            try:
+                async with semaphore:
+                    payloads = await self._fetch_product_info_ajax_payloads(chunk, locale=locale, strict=True)
+                if payloads is None:
+                    raise _DLsiteApiFailure("DLsite 商品批量接口返回了无效数据")
+            except _DLsiteApiFailure as exc:
+                if exc.status == 404 and len(chunk) == 1:
+                    return {chunk[0]: self.normalize_product_probe_feature(chunk[0], None)}
+                return {
+                    workno: DLsiteProductProbeFeature(
+                        workno=workno, exists=False, probe_status="error", error_message=str(exc),
+                    )
+                    for workno in chunk
+                }
 
             return {
                 workno: self.normalize_product_probe_feature(workno, payloads.get(workno))

@@ -6,6 +6,7 @@ import southPlusIcon from '../../assets/platforms/south-plus.ico'
 
 const props = defineProps({
   item: { type: Object, required: true },
+  searchState: { type: Object, default: null },
 })
 
 const emit = defineEmits(['open'])
@@ -51,7 +52,7 @@ function fallbackSearchResult(source) {
 }
 
 const sources = computed(() => sourceMeta.map(meta => {
-  const payload = props.item?.external_search?.[meta.key] || {}
+  const payload = (props.searchState ?? props.item.external_search)?.[meta.key] || {}
   const status = String(payload.status || 'loading')
   const results = Array.isArray(payload.results) ? payload.results : []
   const searchResults = Array.isArray(payload.search_results) ? payload.search_results : []
@@ -183,6 +184,11 @@ function handleOpen(entry) {
 .is-error .external-source-status { background: #ef4444; }
 .is-pending .external-source-status { animation: externalSourcePulse 1s ease-in-out infinite; }
 .is-loading .external-source-status { animation: externalSourcePulse 1s ease-in-out infinite; }
+
+/* 滚动时保留 pending 状态，只暂停脉冲动画，避免每个卡片重复触发动画重绘。 */
+:global(.circle-work-viewport[data-circle-scrolling] .external-source-chip:is(.is-pending, .is-loading) .external-source-status) {
+  animation-play-state: paused;
+}
 
 @keyframes externalSourcePulse {
   0%, 100% { opacity: .45; transform: scale(.85); }

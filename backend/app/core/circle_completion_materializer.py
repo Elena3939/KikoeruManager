@@ -21,9 +21,12 @@ from ..models.database import (
 )
 from .circle_completion_changes import enqueue_in_session
 from .circle_completion_read_model import build_normalized_rows
+from .circle_dmm_bonus import load_dmm_bonus_parents
+from .circle_editions import apply_bundle_completion, related_codes
 from .release_dates import release_date_end
 
 logger = logging.getLogger(__name__)
+COMPLETION_RULES_VERSION = 14
 TABLES = (Work, Alias, Group, Member)
 KEYS = (("canonical_rjcode",), ("canonical_rjcode", "rjcode"),
         ("variant", "group_key"), ("variant", "group_key", "canonical_rjcode"))
@@ -38,7 +41,7 @@ class CircleCompletionMaterializer:
         self._last_maintenance = 0.0
 
     def bootstrap(self):
-        """只安排没有发布头的社团，重启不重复提升已有社团版本。"""
+        """安排首次发布和旧规则快照，分批重建受影响的社团。"""
         with self.sessions.begin() as db:
             circles = db.scalars(select(CircleCatalog.circle_id).outerjoin(
                 Head, Head.circle_id == CircleCatalog.circle_id).outerjoin(
@@ -47,11 +50,21 @@ class CircleCompletionMaterializer:
                 CircleCatalog.circle_id).limit(100)).all()
             if circles:
                 enqueue_in_session(db, circles, reason="initial_backfill", full=True)
+            outdated = db.scalars(select(Head.circle_id).join(
+                Control, Control.circle_id == Head.circle_id).where(
+                Head.summary["completion_rules_version"].as_integer().is_distinct_from(COMPLETION_RULES_VERSION),
+                Control.requested_seq == Head.applied_seq,
+            ).order_by(Head.circle_id).limit(20)).all()
+            if outdated:
+                enqueue_in_session(db, outdated, reason="completion_rules_changed", full=True)
 
-    def affected_sources(self, db, circle, old_items, sources):
+    def affected_sources(self, db, circle, old_items, sources, paid_bonus_parents=None):
         """沿新旧别名、父子和同社团同日关系求闭包，包含曾被去重隐藏的候选。"""
         dirty = set(db.scalars(select(Dirty.source_rjcode).where(Dirty.circle_id == circle)))
         codes = {code for row in sources for code in (row.canonical_rjcode, row.display_rjcode, *(row.linked_rjcodes or [])) if code}
+        links = db.execute(select(WorkCanonicalLink.canonical_rjcode, WorkCanonicalLink.linked_rjcode).where(
+            WorkCanonicalLink.canonical_rjcode.in_(codes))).all()
+        codes.update(code for row in links for code in row if code)
         metadata = db.execute(select(WorkMetadata.rjcode, WorkMetadata.maker_id, WorkMetadata.release_date,
                                      WorkMetadata.verified_parent_workno).where(WorkMetadata.rjcode.in_(codes))).all()
         edges = []
@@ -64,12 +77,22 @@ class CircleCompletionMaterializer:
         edges.extend(dates.values())
         for row in sources:
             edges.append({code for code in (row.canonical_rjcode, row.display_rjcode, *(row.linked_rjcodes or [])) if code})
-        links = db.execute(select(WorkCanonicalLink.canonical_rjcode, WorkCanonicalLink.linked_rjcode).where(
-            WorkCanonicalLink.canonical_rjcode.in_(codes))).all()
+            edition_codes = related_codes(getattr(row, "edition_facts", None))
+            if edition_codes:
+                edges.append(edition_codes | {row.canonical_rjcode})
         edges.extend(set(row) for row in links)
+        if paid_bonus_parents:
+            edges.extend({bonus, parent} for bonus, parent in paid_bonus_parents.items())
         old_dates = {}
         for item in old_items:
             edges.append(set(self.service._completion_item_codes(item)) | {item.get("bonus_parent_rjcode", "")})
+            if item.get("bonus_parent_from_dmm_title") and (
+                (paid_bonus_parents or {}).get(item["canonical_rjcode"]) != item.get("bonus_parent_rjcode")
+            ):
+                dirty.add(item["canonical_rjcode"])
+            edition_codes = related_codes(item.get("edition_facts"))
+            if edition_codes:
+                edges.append(edition_codes | {item["canonical_rjcode"]})
             date = item.get("original_release_date") or item.get("release_date")
             if item.get("maker_id") and date:
                 old_dates.setdefault((item["maker_id"], date), set()).add(item["canonical_rjcode"])
@@ -144,15 +167,27 @@ class CircleCompletionMaterializer:
             if circles:
                 enqueue_in_session(db, circles, reason="time_transition", full=True)
 
-    def claim(self):
+    def claim(self, *, coalesce=False):
         """领任务只持短事务，事实构建期间不锁住来源写入。"""
         now = get_local_now()
         with self.sessions.begin() as db:
-            control = db.scalars(select(Control).outerjoin(Head, Head.circle_id == Control.circle_id).where(
+            statement = select(Control).outerjoin(Head, Head.circle_id == Control.circle_id).where(
                 (Head.circle_id.is_(None)) | (Control.requested_seq > Head.applied_seq),
                 (Control.lease_until.is_(None)) | (Control.lease_until <= now),
                 (Control.next_retry_at.is_(None)) | (Control.next_retry_at <= now),
-            ).order_by(Control.next_retry_at.asc().nullsfirst(), Control.circle_id)
+            )
+            if coalesce:
+                pending = select(Dirty.circle_id).where(
+                    Dirty.circle_id == Control.circle_id, Dirty.last_seq > Head.applied_seq,
+                )
+                # 等同社团的连续写入安静下来，最长等 3 秒；全量任务无需等待。
+                statement = statement.where(
+                    Head.circle_id.is_(None)
+                    | (Control.full_requested_seq > Head.applied_seq)
+                    | ~pending.where(Dirty.updated_at > now - timedelta(seconds=1)).exists()
+                    | pending.where(Dirty.first_seen_at <= now - timedelta(seconds=3)).exists()
+                )
+            control = db.scalars(statement.order_by(Control.next_retry_at.asc().nullsfirst(), Control.circle_id)
                 .with_for_update(of=Control, skip_locked=True).limit(1)).first()
             if control is None:
                 return None
@@ -180,7 +215,8 @@ class CircleCompletionMaterializer:
             as_of = get_local_now()
             sources = db.execute(select(CircleWork.canonical_rjcode, CircleWork.display_rjcode,
                 CircleWork.linked_rjcodes, CircleWork.updated_at, CircleWork.source_tags,
-                CircleWork.email_watcher_first_seen_at, CircleWork.created_at
+                CircleWork.email_watcher_first_seen_at, CircleWork.created_at, CircleWork.edition_facts,
+                CircleWork.title, CircleWork.maker_id, CircleWork.is_bonus_work,
             ).where(CircleWork.circle_id == circle).order_by(CircleWork.updated_at.desc(), CircleWork.canonical_rjcode)).all()
             old = []
             for table, fields in zip(TABLES, KEYS):
@@ -191,12 +227,14 @@ class CircleCompletionMaterializer:
                     } for row in db.scalars(select(table).where(table.circle_id == circle, table.generation == generation))
                 })
             previous_items = [{**row["payload"], "source_compare": row["compare_payload"]} for row in old[0].values()]
-            affected = None if full else self.affected_sources(db, circle, previous_items, sources)
+            paid_bonus_parents = load_dmm_bonus_parents(db, sources)
+            affected = None if full else self.affected_sources(db, circle, previous_items, sources, paid_bonus_parents)
             fact_codes = {code for row in sources for code in (row.canonical_rjcode, row.display_rjcode, *(row.linked_rjcodes or [])) if code}
             facts = {row.rjcode: True if row.conclusion == "available" else False
                      for row in db.scalars(select(Cover).where(Cover.rjcode.in_(fact_codes), Cover.conclusion.in_(("available", "missing"))))}
             state = service._build_completion_view_state_uncached(circle, db=db, as_of=as_of,
-                source_codes=None if full else [row.canonical_rjcode for row in sources if row.canonical_rjcode in affected], cover_facts=facts)
+                source_codes=None if full else [row.canonical_rjcode for row in sources if row.canonical_rjcode in affected],
+                cover_facts=facts, paid_bonus_parents=paid_bonus_parents)
             items = state["items"]
             get_resource_source_service().decorate_items(db, items)
             get_circle_subtitle_repair_service().decorate_items(db, items)
@@ -204,6 +242,7 @@ class CircleCompletionMaterializer:
                 items.extend(item for item in previous_items if item["canonical_rjcode"] not in affected)
             by_code = {item["canonical_rjcode"]: item for item in items}
             items = [by_code[row.canonical_rjcode] for row in sources if row.canonical_rjcode in by_code]
+            items = apply_bundle_completion(items)
             rows = build_normalized_rows(service, items, order_keys={row.canonical_rjcode:
                 row.updated_at.isoformat() if row.updated_at else "" for row in sources})
             if full:
@@ -223,6 +262,7 @@ class CircleCompletionMaterializer:
                 completed_dates = self.completed_dates(db, circle, items)
                 for value in summary.values():
                     value["completed_bonus_probe_dates"] = completed_dates
+                summary["completion_rules_version"] = COMPLETION_RULES_VERSION
                 summary_delta = None
             else:
                 old_changed = [
@@ -237,20 +277,27 @@ class CircleCompletionMaterializer:
                 summary_delta = self._summary_delta(
                     service, state["catalog"], old_changed, current_changed
                 )
-            if full:
-                transitions = []
-                for work in sources:
-                    if "email_watcher" in (work.source_tags or []):
-                        anchor = work.email_watcher_first_seen_at or work.created_at
-                        if anchor:
-                            transitions.extend((anchor, anchor + timedelta(hours=48, microseconds=1)))
-                for item in items:
-                    end = release_date_end(item.get("release_date"), today=as_of.date())
-                    if item.get("is_unreleased") and end:
-                        transitions.append(datetime.combine(end, datetime.min.time()))
-                next_transition = min((date for date in transitions if date > as_of), default=None)
-            else:
-                next_transition = head.next_transition_at
+                if db.scalar(select(select(Dirty.circle_id).where(
+                    Dirty.circle_id == circle,
+                    Dirty.reasons.overlap(["dlsite_bonus_probe_dates", "dlsite_bonus_original_probe_states",
+                                           "circle_works", "work_metadata"]),
+                ).exists())):
+                    completed_dates = self.completed_dates(db, circle, items)
+                    for value in summary_delta.values():
+                        value["completed_bonus_probe_dates"] = completed_dates
+            # 增量构建也必须重算 transition。预售日期从错误值/空值修正后，
+            # 不能继续沿用旧的 NULL 或已过期时间，否则作品永远不会自动转态。
+            transitions = []
+            for work in sources:
+                if "email_watcher" in (work.source_tags or []):
+                    anchor = work.email_watcher_first_seen_at or work.created_at
+                    if anchor:
+                        transitions.extend((anchor, anchor + timedelta(hours=48, microseconds=1)))
+            for item in items:
+                end = release_date_end(item.get("release_date"), today=as_of.date())
+                if item.get("is_unreleased") and end:
+                    transitions.append(datetime.combine(end, datetime.min.time()))
+            next_transition = min((date for date in transitions if date > as_of), default=None)
             changed_codes = []
             if not full:
                 previous_by_code = {item["canonical_rjcode"]: item for item in previous_items}
@@ -270,13 +317,22 @@ class CircleCompletionMaterializer:
     def publish(self, build):
         circle, generation = build["circle"], build["generation"]
         with self.sessions.begin() as db:
+            # 封面结论触发器先锁封面行再更新社团控制行，发布必须遵守同一顺序。
+            bonus_codes = sorted(set(build.get("bonus_codes") or ()))
+            if bonus_codes:
+                existing = set(db.scalars(select(Cover.rjcode).where(Cover.rjcode.in_(bonus_codes))))
+                pending = [{"rjcode": code} for code in bonus_codes if code not in existing]
+                if pending:
+                    db.execute(pg_insert(Cover).values(pending).on_conflict_do_nothing())
             control = db.scalar(select(Control).where(Control.circle_id == circle).with_for_update())
             now = get_local_now()
             if control.lease_token != build["token"] or not control.lease_until or control.lease_until <= now:
+                db.rollback()
                 return False
             head = db.get(Head, circle)
             if (head.revision if head else 0) != build["expected_revision"] or (
                 head.active_generation if head else None) != build["expected_generation"]:
+                db.rollback()
                 return False
             writes = 0
             for table, fields, current, previous in zip(TABLES, KEYS, build["rows"], build["old"]):
@@ -307,6 +363,13 @@ class CircleCompletionMaterializer:
             if head is None:
                 head = Head(circle_id=circle, revision=0)
                 db.add(head)
+            elif build["full"] and head.active_generation != generation:
+                head.previous_snapshot = {
+                    "generation": head.active_generation, "summary": head.summary,
+                    "revision": head.revision, "applied_seq": head.applied_seq,
+                    "as_of": head.as_of.isoformat(),
+                    "next_transition_at": head.next_transition_at.isoformat() if head.next_transition_at else None,
+                }
             head.active_generation = generation
             head.applied_seq = build["seq"]
             head.as_of = build["as_of"]
@@ -340,8 +403,6 @@ class CircleCompletionMaterializer:
             control.attempts = 0
             control.last_error = ""
             control.next_retry_at = None
-            for code in build.get("bonus_codes", []):
-                db.execute(pg_insert(Cover).values(rjcode=code).on_conflict_do_nothing())
             logger.info("[社团物化] circle=%s seq=%s revision=%s full=%s writes=%s", circle,
                         build["seq"], head.revision, build["full"], writes)
             return True
@@ -374,9 +435,9 @@ class CircleCompletionMaterializer:
                 else:
                     event.sent_at = get_local_now()
 
-    def run_once(self):
+    def run_once(self, *, coalesce=False):
         from .resource_budget_service import get_resource_budget_service
-        claim = self.claim()
+        claim = self.claim(coalesce=coalesce)
         if claim is None:
             return False
         finished = threading.Event()
@@ -423,13 +484,14 @@ class CircleCompletionMaterializer:
         completed = {(row.maker_id, row.release_date) for row in rows
                      if service._can_reuse_completed_date_row(row, mode="deep")}
         codes = [item["canonical_rjcode"] for item in originals]
-        states = set(db.scalars(select(DLsiteBonusOriginalProbeState.original_rjcode).where(
+        states = set(db.execute(select(DLsiteBonusOriginalProbeState.original_rjcode,
+            DLsiteBonusOriginalProbeState.release_date).where(
             DLsiteBonusOriginalProbeState.circle_id == circle,
             DLsiteBonusOriginalProbeState.original_rjcode.in_(codes),
             DLsiteBonusOriginalProbeState.strategy_version == service.PROBE_STRATEGY_VERSION,
             DLsiteBonusOriginalProbeState.status.in_(("has_bonus", "no_bonus")))))
         return sorted(date for date in dates - {None, ""} if all(
-            (item.get("maker_id"), date) in completed and item["canonical_rjcode"] in states
+            (item.get("maker_id"), date) in completed and (item["canonical_rjcode"], date) in states
             for item in originals if (item.get("original_release_date") or item.get("release_date")) == date))
 
     def _run(self):
@@ -440,7 +502,7 @@ class CircleCompletionMaterializer:
                     self.cleanup()
                     self._last_maintenance = time.monotonic()
                 self.schedule_time_transitions()
-                worked = self.run_once()
+                worked = self.run_once(coalesce=True)
                 self.flush_outbox()
             except Exception:
                 logger.exception("[社团物化] 调度失败")
@@ -457,7 +519,10 @@ class CircleCompletionMaterializer:
                     db.execute(delete(table).where(table.circle_id.in_(orphaned)))
             obsolete = db.execute(select(Work.circle_id, Work.generation).distinct().outerjoin(
                 Head, Head.circle_id == Work.circle_id).where(
-                (Head.circle_id.is_(None)) | (Work.generation != Head.active_generation)).limit(10)).all()
+                (Head.circle_id.is_(None)) | (
+                    (Work.generation != Head.active_generation)
+                    & (Work.generation.is_distinct_from(Head.previous_snapshot["generation"].as_string()))
+                )).limit(10)).all()
             for circle, generation in obsolete:
                 for table in reversed(TABLES):
                     db.execute(delete(table).where(table.circle_id == circle, table.generation == generation))

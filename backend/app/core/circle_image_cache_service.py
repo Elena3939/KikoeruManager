@@ -1,8 +1,6 @@
 """社团补全封面缓存服务。
 
-负责把社团索引里出现的封面图（默认来自 DLsite 公开 CDN）下载到本地
-``data/img/`` 目录，让前端不用每次都跨网请求 dlsite，避免代理 / 网络抖动
-导致的图片 broken。
+把本体库存主图或 DLsite 封面写入 ``data/img/``，页面展示时直接读取缓存。
 
 设计要点：
 
@@ -23,21 +21,30 @@ import inspect
 import logging
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
+from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import urlsplit
 
 import httpx
 from PIL import Image
 
 from .http_client_lifecycle import HttpClientLifecycle
+from .ttl_cache import TTLCache
 
 logger = logging.getLogger(__name__)
 
 
 _RJCODE_PATTERN = re.compile(r"[RVB]J\d{6,8}")
+_IMAGE_EXT = r"\.(jpg|jpeg|png|webp)$"
+_INVENTORY_MAIN = r"^(メイン(画像)?([ _-]*560[x×]420)?|.+[_ -]560[x×]420)" + _IMAGE_EXT
+_INVENTORY_COVER = r"^(cover|front|jacket|folder|表紙|封面)" + _IMAGE_EXT
+_BONUS_DIRECTORY = re.compile(r"特典|おまけ|(^|[\s_\-])(bonus|sample|trial)($|[\s_\-])", re.I)
 
 
 class CircleImageCacheService:
@@ -65,6 +72,7 @@ class CircleImageCacheService:
         self._failed_until: Dict[str, float] = {}
         self._failure_details: Dict[str, str] = {}
         self._download_semaphore: Optional[asyncio.Semaphore] = None
+        self._inventory_cover_misses = TTLCache(max_size=2048, ttl_seconds=45)
         self._validated_images: Dict[Path, tuple] = {}
         self._cover_file_names: Optional[Set[str]] = None
         self._cover_facts_lock = threading.RLock()
@@ -166,6 +174,42 @@ class CircleImageCacheService:
             return f"{normalized}_sam.jpg"
         return f"{normalized}.jpg"
 
+    @staticmethod
+    def dlsite_cover_stage(source_url: str) -> str:
+        try:
+            value = urlsplit(source_url)
+            host = value.hostname
+        except ValueError:
+            return ""
+        if host not in {"img.dlsite.jp", "img.dlsite.com"}:
+            return ""
+        match = re.match(r"/(?:modpub|resize)/images2/(work|announce|ana)/", value.path)
+        if not match:
+            return ""
+        return "released" if match[1] == "work" else "preview"
+
+    def _preview_marker(self, rjcode: str, variant: str) -> Path:
+        return self.cache_dir / f".{self._filename_for(rjcode, variant)}.preview"
+
+    def mark_preview_cover(self, rjcode: str, variant: str) -> None:
+        try:
+            self._preview_marker(rjcode, variant).touch(exist_ok=True)
+        except OSError:
+            logger.warning("[社团补全/封面缓存] 记录预告封面失败 rjcode=%s variant=%s", rjcode, variant, exc_info=True)
+
+    def has_preview_cover(self, rjcode: str, variant: str) -> bool:
+        return self._preview_marker(rjcode, variant).is_file()
+
+    def cached_before_release(self, rjcode: str, variant: str, released_on: date) -> bool:
+        path = self.get_local_path(rjcode, variant)
+        try:
+            return path is not None and datetime.fromtimestamp(path.stat().st_mtime).date() < released_on
+        except OSError:
+            return False
+
+    def _needs_released_cover(self, rjcode: str, variant: str, url: str) -> bool:
+        return self.dlsite_cover_stage(url) == "released" and self.has_preview_cover(rjcode, variant)
+
     def _missing_marker_path(self, rjcode: str, variant: str = "card") -> Optional[Path]:
         filename = self._filename_for(rjcode, variant)
         if not filename:
@@ -212,7 +256,7 @@ class CircleImageCacheService:
             )
 
     def _get_download_semaphore(self) -> asyncio.Semaphore:
-        """限制真实 CDN 传输并发；队列等待不计入单张下载超时。"""
+        """限制库存取图和 CDN 传输；队列等待不计入网络超时。"""
         if self._download_semaphore is None:
             self._download_semaphore = asyncio.Semaphore(self.DEFAULT_CONCURRENCY)
         return self._download_semaphore
@@ -222,6 +266,41 @@ class CircleImageCacheService:
         if not filename:
             return None
         return self.cache_dir / filename
+
+    def cover_directory_revision(self) -> Tuple[int, ...]:
+        try:
+            info = self.cache_dir.stat()
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+        except OSError:
+            return ()
+
+    def local_cover_revision(
+        self, filename: str, *, directory_revision: Optional[Tuple[int, ...]] = None,
+    ) -> str:
+        """只读文件元数据；同一文件跨进程使用相同版本。"""
+        path = self.resolve_filename(filename)
+        if path is None:
+            return "0"
+        if directory_revision is None:
+            directory_revision = self.cover_directory_revision()
+        if not directory_revision:
+            return "0"
+        try:
+            return self._cover_revision_for_path(path, directory_revision)
+        except OSError:
+            # 临时 I/O 错误不能在同一目录版本下缓存成缺图。
+            return "0"
+
+    @lru_cache(maxsize=32768)
+    def _cover_revision_for_path(self, path: Path, _directory_revision: Tuple[int, ...]) -> str:
+        # 封面统一原子替换，目录版本变化时重新读取文件元数据，包括此前缺图的路径。
+        try:
+            info = path.stat()
+            if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= self.MAX_FILE_SIZE:
+                return f"{info.st_mtime_ns:x}-{info.st_ino:x}-{info.st_size:x}"
+        except FileNotFoundError:
+            return "0"
+        return "0"
 
     def has_local(self, rjcode: str, variant: str = "card") -> bool:
         path = self.get_local_path(rjcode, variant)
@@ -394,8 +473,9 @@ class CircleImageCacheService:
     def _failure_key(self, rjcode: str, variant: str) -> str:
         return self._filename_for(rjcode, variant)
 
-    def _download_lock_for(self, rjcode: str, variant: str) -> Optional[asyncio.Lock]:
-        key = self._filename_for(rjcode, variant)
+    def _download_lock_for(self, rjcode: str) -> Optional[asyncio.Lock]:
+        # 同一个 RJ 的库存主图会同时生成两种缓存，不能与另一种尺寸的下载并发覆盖。
+        key = self._filename_for(rjcode)
         if not key:
             return None
         lock = self._download_locks.get(key)
@@ -471,12 +551,12 @@ class CircleImageCacheService:
             return None
         return self.get_local_path(rjcode, variant)
 
-    def restore_list_from_card(self, rjcode: str) -> Optional[Path]:
-        """从同作品主图原子生成列表缓存；已有有效小图保持不变。"""
+    def restore_list_from_card(self, rjcode: str, *, force: bool = False) -> Optional[Path]:
+        """从同作品主图原子生成列表缓存；换源时同时更新小图。"""
         target = self.get_local_path(rjcode, "list")
         if target is None:
             return None
-        if self.has_local(rjcode, "list"):
+        if not force and self.has_local(rjcode, "list"):
             return target
         if not self.has_local(rjcode):
             return None
@@ -502,6 +582,64 @@ class CircleImageCacheService:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+    def _import_inventory_cover(self, rjcode: str) -> bool:
+        from .library_index.snapshot_store import get_snapshot_store
+
+        target = self.get_local_path(rjcode)
+        candidates = get_snapshot_store().find_work_cover_files(
+            rjcode, _INVENTORY_MAIN, _INVENTORY_COVER, max_size=self.MAX_FILE_SIZE,
+        )
+        for directory, filename, relative in candidates:
+            # 别把嵌套版本、特典或试阅素材当成本体封面。
+            if set(_RJCODE_PATTERN.findall(relative.upper())) - {rjcode}:
+                continue
+            if _BONUS_DIRECTORY.search(relative.replace("/", " ")):
+                continue
+            temporary = None
+            try:
+                root = Path(directory).resolve(strict=True)
+                source = Path(filename).resolve(strict=True)
+                if not source.is_relative_to(root):
+                    continue
+                info = source.stat()
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= self.MAX_FILE_SIZE:
+                    continue
+                with Image.open(source) as image:
+                    if image.width * image.height > 20_000_000:
+                        continue
+                    image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                    with tempfile.NamedTemporaryFile(
+                        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent, delete=False,
+                    ) as output:
+                        temporary = Path(output.name)
+                        image.convert("RGB").save(output, format="JPEG", quality=90)
+                os.replace(temporary, target)
+                temporary = None
+                self._remember_valid_image(target)
+                self._clear_known_missing(rjcode)
+                self._clear_failure(rjcode, "card")
+                self.restore_list_from_card(rjcode, force=True)
+                return True
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                logger.debug("[社团补全/封面缓存] 库存候选图不可用 rjcode=%s", rjcode)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        return False
+
+    async def _try_inventory_cover(self, rjcode: str, *, force: bool) -> bool:
+        if not force and self._inventory_cover_misses.get(rjcode):
+            return False
+        async with self._get_download_semaphore():
+            try:
+                if await asyncio.to_thread(self._import_inventory_cover, rjcode):
+                    self._inventory_cover_misses.pop(rjcode)
+                    return True
+            except Exception:
+                logger.debug("[社团补全/封面缓存] 读取库存封面失败 rjcode=%s", rjcode, exc_info=True)
+            self._inventory_cover_misses.set(rjcode, True)
+        return False
 
     @staticmethod
     def _dlsite_folder_for(rjcode: str) -> str:
@@ -547,11 +685,7 @@ class CircleImageCacheService:
         force: bool = False,
         log_failure: bool = True,
     ) -> Optional[Path]:
-        """按需下载并返回本地缓存路径。
-
-        用于前端首屏直接请求 ``/api/circle-completion/cover/RJxxxx_sam.jpg`` 的场景：
-        文件已存在时只走本地磁盘；文件缺失时按 RJ 推导 DLsite CDN 地址下载一次。
-        """
+        """补齐封面缓存，先读本体库存主图，再查 DLsite CDN。"""
 
         rjcode, variant = self._parse_filename(filename)
         if not rjcode:
@@ -559,33 +693,23 @@ class CircleImageCacheService:
         target = self.get_local_path(rjcode, variant)
         if target is None:
             return None
-        if not force and self.has_local(rjcode, variant):
-            if variant == "card":
-                await asyncio.to_thread(self.restore_list_from_card, rjcode)
-            return target
-        if not force and variant == "list":
-            restored = await asyncio.to_thread(self.restore_list_from_card, rjcode)
-            if restored is not None:
-                return restored
-        if not force and self.has_known_missing(rjcode, variant):
-            return None
-        if not force and self._is_in_failure_cooldown(rjcode, variant):
-            logger.debug(
-                "[社团补全/封面缓存] 命中失败冷却 rjcode=%s variant=%s",
-                rjcode,
-                variant,
-            )
-            return None
-
-        lock = self._download_lock_for(rjcode, variant)
+        lock = self._download_lock_for(rjcode)
         if lock is None:
             return None
         async with lock:
             if not force and self.has_local(rjcode, variant):
+                if variant == "card":
+                    await asyncio.to_thread(self.restore_list_from_card, rjcode)
                 return target
+            if await self._try_inventory_cover(rjcode, force=force):
+                return target if self.has_local(rjcode, variant) else None
+            if not force and variant == "list":
+                restored = await asyncio.to_thread(self.restore_list_from_card, rjcode)
+                if restored is not None:
+                    return restored
             if force:
                 self._clear_known_missing(rjcode, variant)
-            if not force and self._is_in_failure_cooldown(rjcode, variant):
+            elif self.has_known_missing(rjcode, variant) or self._is_in_failure_cooldown(rjcode, variant):
                 return None
             failures: List[str] = []
             self._failure_details.pop(self._failure_key(rjcode, variant), None)
@@ -601,6 +725,7 @@ class CircleImageCacheService:
                                 rjcode,
                                 source_url,
                                 variant=variant,
+                                force=force,
                             )
                             if ok:
                                 self._clear_failure(rjcode, variant)
@@ -650,8 +775,8 @@ class CircleImageCacheService:
     ) -> Optional[Path]:
         """立即补齐指定 RJ 的本地封面缓存。
 
-        只根据 RJ 推导 DLsite CDN 候选地址，不接收外部 URL，避免把这个交互入口
-        变成服务端请求任意地址的通道。手动补图可跳过短失败冷却。
+        只按 RJ 查本体目录或推导 DLsite CDN 地址，不接收外部路径或 URL。
+        手动补图跳过失败冷却和库存负缓存。
         """
 
         normalized = self.normalize_rjcode(rjcode)
@@ -815,8 +940,6 @@ class CircleImageCacheService:
         rjcode, variant = self._parse_filename(filename)
         if not rjcode or self.has_local(rjcode, variant):
             return None
-        if self.has_known_missing(rjcode, variant) and not (variant == "list" and self.has_local(rjcode)):
-            return None
         task_key = self._filename_for(rjcode, variant)
         if not task_key:
             return None
@@ -853,6 +976,7 @@ class CircleImageCacheService:
         source_url: str,
         *,
         variant: str = "card",
+        force: bool = False,
     ) -> Tuple[bool, str, bool]:
         """执行一次下载，返回 ``成功 / 诊断 / 是否为瞬态失败``。"""
 
@@ -888,7 +1012,9 @@ class CircleImageCacheService:
             client = await self._get_client()
             mode = "proxy" if self._client_proxy_url else "direct"
             async with self._client_lifecycle.use(client, self._discard_client), client.stream(
-                "GET", url, extensions={"trace": trace}
+                "GET", url,
+                headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"} if force else None,
+                extensions={"trace": trace},
             ) as response:
                 if response.status_code != 200:
                     status = int(response.status_code)
@@ -935,12 +1061,22 @@ class CircleImageCacheService:
                 if not await asyncio.to_thread(self._is_valid_image, tmp_path):
                     return False, "invalid-image", False
 
+            stage = self.dlsite_cover_stage(url)
+            if stage == "preview":
+                self.mark_preview_cover(normalized, variant)
+                if self._normalize_variant(variant) == "card" and not self.has_local(normalized, "list"):
+                    self.mark_preview_cover(normalized, "list")
             # 原子替换不删除已有目标；另一并发请求或读者始终只会看到完整文件。
             os.replace(tmp_path, target_path)
             tmp_path = None
             self._remember_valid_image(target_path)
             if self._normalize_variant(variant) == "card":
-                await asyncio.to_thread(self.restore_list_from_card, normalized)
+                replace_thumb = stage == "released" and self.has_preview_cover(normalized, "list")
+                thumb = await asyncio.to_thread(self.restore_list_from_card, normalized, force=replace_thumb)
+                if replace_thumb and thumb is not None:
+                    self._preview_marker(normalized, "list").unlink(missing_ok=True)
+            if stage == "released":
+                self._preview_marker(normalized, variant).unlink(missing_ok=True)
             return True, "", False
         except httpx.TransportError as exc:
             return False, f"{type(exc).__name__}:{phase}:{mode}", True
@@ -962,6 +1098,7 @@ class CircleImageCacheService:
         source_url: str,
         *,
         variant: str = "card",
+        force: bool = False,
     ) -> Tuple[bool, str, bool]:
         """对瞬态网络错误执行有限重试，避免封面请求无限占用首屏。"""
 
@@ -972,6 +1109,7 @@ class CircleImageCacheService:
                 rjcode,
                 source_url,
                 variant=variant,
+                force=force,
             )
             if (ok or not retryable or attempt >= self.MAX_TRANSIENT_RETRIES
                     or outcome.startswith(("ConnectTimeout", "PoolTimeout"))):
@@ -987,23 +1125,26 @@ class CircleImageCacheService:
         variant: str = "card",
         force: bool = False,
     ) -> bool:
-        """下载单张封面到本地，返回是否成功（已存在算成功）。"""
+        """将库存主图或指定来源的封面写入缓存（已存在算成功）。"""
 
         url = str(source_url or "").strip()
         normalized = self.cache_rjcode_for_url(url, rjcode)
         if not normalized or not url.startswith(("http://", "https://")):
             return False
-        lock = self._download_lock_for(normalized, variant)
+        lock = self._download_lock_for(normalized)
         if lock is None:
             return False
         async with lock:
-            if not force and self.has_local(normalized, variant):
+            replace_preview = self._needs_released_cover(normalized, variant, url)
+            if not force and not replace_preview and self.has_local(normalized, variant):
                 if self._normalize_variant(variant) == "card":
                     await asyncio.to_thread(self.restore_list_from_card, normalized)
                 self._clear_failure(normalized, variant)
                 self._clear_known_missing(normalized, variant)
                 return True
-            if force:
+            if not replace_preview and await self._try_inventory_cover(normalized, force=force):
+                return self.has_local(normalized, variant)
+            if force or replace_preview:
                 self._clear_known_missing(normalized, variant)
             elif self.has_known_missing(normalized, variant):
                 return False
@@ -1013,12 +1154,22 @@ class CircleImageCacheService:
                     normalized,
                     url,
                     variant=variant,
+                    force=force or replace_preview,
                 )
+                if replace_preview and outcome == "status=404":
+                    for candidate in self._candidate_source_urls(normalized, variant):
+                        if candidate == url or self.dlsite_cover_stage(candidate) != "released":
+                            continue
+                        ok, outcome, _ = await self._download_with_outcome(
+                            normalized, candidate, variant=variant, force=True,
+                        )
+                        if ok or outcome != "status=404":
+                            break
             if ok:
                 self._clear_failure(normalized, variant)
                 self._clear_known_missing(normalized, variant)
                 return True
-            if outcome == "status=404":
+            if outcome == "status=404" and not replace_preview:
                 self._mark_known_missing(normalized, variant)
             logger.debug(
                 "[社团补全/封面缓存] 下载失败 rjcode=%s variant=%s outcome=%s",
@@ -1064,7 +1215,7 @@ class CircleImageCacheService:
         semaphore = asyncio.Semaphore(max(1, int(concurrency or self.DEFAULT_CONCURRENCY)))
 
         async def _run(rjcode: str, url: str) -> Tuple[str, bool]:
-            if not force and self.has_local(rjcode, variant):
+            if not force and self.has_local(rjcode, variant) and not self._needs_released_cover(rjcode, variant, url):
                 return rjcode, True
             async with semaphore:
                 ok = await self.download_one(rjcode, url, variant=variant, force=force)

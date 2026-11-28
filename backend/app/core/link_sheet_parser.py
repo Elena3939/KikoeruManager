@@ -1,4 +1,4 @@
-"""固定格式链接表解析，不访问网络，也不将完整工作表装入内存。"""
+"""固定格式妙蛙种子表解析，不访问网络，也不将完整工作表装入内存。"""
 from __future__ import annotations
 
 import hashlib
@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 
 NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 REQUIRED = {"RJcode", "MEGA链接"}
+HEADER_ALIASES = {"dlsite_rjcode": "RJcode", "links_mega": "MEGA链接"}
 MAX_XML_BYTES = 512 * 1024 * 1024
 MAX_ROWS = 200_000
 MAX_FILES_PER_ROW = 2000
@@ -174,7 +175,19 @@ def parse_record(cells, row_number):
     errors, files = [], []
     try:
         raw = json.loads(cells.get("MEGA链接", ""))
-        entries = raw["C"]
+        if isinstance(raw, dict) and "C" in raw:
+            entries = raw["C"]
+        elif isinstance(raw, dict) and "Document" in raw:
+            documents = raw["Document"]
+            if not isinstance(documents, list):
+                raise ValueError()
+            entries = [
+                {"F": entry.get("FileNames"), "S": entry.get("Size"), "L": entry.get("MEGALinks")}
+                if isinstance(entry, dict) else entry
+                for entry in documents
+            ]
+        else:
+            raise ValueError()
         if not isinstance(entries, list) or not entries or len(entries) > MAX_FILES_PER_ROW:
             raise ValueError()
     except (ValueError, KeyError, TypeError):
@@ -244,7 +257,10 @@ def _sheet_rows(archive, target, shared):
                 if cell.find(NS + "f") is not None:
                     raise ValueError(f"第 {number} 行包含不支持的公式")
             if headers is None:
-                headers = {col: value.strip() for col, value in values.items()}
+                headers = {
+                    col: HEADER_ALIASES.get(value.strip().casefold(), value.strip())
+                    for col, value in values.items()
+                }
                 if not REQUIRED.issubset(headers.values()):
                     raise ValueError("缺少 RJcode 或 MEGA链接 列")
             else:

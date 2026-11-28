@@ -1,4 +1,4 @@
-"""链接库使用不可变修订，任务只引用修订和候选文件。"""
+"""妙蛙种子库使用不可变修订，任务只引用修订和候选文件。"""
 from sqlalchemy import Column, String, Integer, BigInteger, Boolean, DateTime, Text, ForeignKey, Index
 from sqlalchemy.dialects.postgresql import JSONB
 from .database import Base

@@ -271,7 +271,6 @@
             <div class="toolbar-copy">
               <div class="toolbar-title">{{ detail.circle_name || '未选择社团' }}</div>
               <div v-if="detail.last_indexed_at" class="toolbar-subtitle">上次刷新 {{ formatDateTime(detail.last_indexed_at) }}</div>
-              <div v-if="detail.status && detail.status !== 'ready'" class="toolbar-subtitle">{{ detail.status === 'building' ? '正在准备作品列表' : detail.status === 'stale' ? '正在更新，显示上次结果' : '更新失败，正在重试' }}</div>
             </div>
             <div v-if="detail.total_works || circleWorksPage.total || detail.works?.length" class="toolbar-actions">
               <el-button
@@ -291,6 +290,9 @@
                 <Gift :size="13" style="margin-right:4px" />
                 {{ bonusProbeActionLabel }}
               </StatefulButton>
+              <el-button v-if="selectedBonusAssignmentCount" class="batch-action-button bonus" @click="openBonusAssignmentDialog">
+                <Gift :size="13" style="margin-right:4px" />加入分配窗口（{{ selectedBonusAssignmentCount }}）
+              </el-button>
               <StatefulButton
                 class="batch-action-button bonus"
                 unstyled
@@ -544,12 +546,20 @@
 
               <div v-if="missingWorks.length > 0 && selectedActiveCanonicalRJCodes.length > 0" class="selection-bar">
                 <span class="selection-count">已选 {{ selectedActiveCanonicalRJCodes.length }} / {{ activeSelectableWorksTotal }}</span>
-                <div class="flex items-center gap-2">
+                <div class="selection-actions">
                   <button type="button" class="batch-action-button" :class="{ 'is-busy': selectingAllWorks }" :disabled="selectingAllWorks" @click="selectAllVisibleWorks">
                     <RefreshCw v-if="selectingAllWorks" :size="13" class="batch-action-spinner" />
                     {{ selectingAllWorks ? '正在全选' : '全选' }}
                   </button>
                   <button type="button" class="batch-action-button ghost" @click="clearSelection">清空</button>
+                  <button
+                    v-if="selectedBonusAssignmentCount"
+                    type="button"
+                    class="batch-action-button bonus"
+                    @click="openBonusAssignmentDialog"
+                  >
+                    <Gift :size="13" />加入分配窗口（{{ selectedBonusAssignmentCount }}）
+                  </button>
                   <button
                     type="button"
                     class="batch-action-button refresh"
@@ -562,7 +572,7 @@
                   </button>
                   <button
                     type="button"
-                    class="batch-action-button primary ml-2"
+                    class="batch-action-button primary"
                     :class="{ 'is-busy': previewing }"
                     :disabled="previewing || selectedActiveDownloadableRJCodes.length === 0"
                     @click="openBatchPreview()"
@@ -617,7 +627,7 @@
                 v-model:current-page="missingPage"
                 v-model:page-size="worksPageSize"
                 :items="missingWorks"
-                :total-items="circleWorksPage.tab === 'missing' ? circleWorksPage.total : missingWorks.length"
+                :total-items="pendingEditionPage?.tab === 'missing' ? pendingEditionPage.total : circleWorksPage.tab === 'missing' ? circleWorksPage.total : missingWorks.length"
                 server-paging
                 :mode="viewMode"
                 :page-sizes="worksPageSizes"
@@ -772,12 +782,20 @@
               <template v-else>
                 <div v-if="ownedWorks.length > 0 && selectedActiveCanonicalRJCodes.length > 0" class="selection-bar">
                   <span class="selection-count">已选 {{ selectedActiveCanonicalRJCodes.length }} / {{ activeSelectableWorksTotal }}</span>
-                  <div class="flex items-center gap-2">
+                  <div class="selection-actions">
                     <button type="button" class="batch-action-button" :class="{ 'is-busy': selectingAllWorks }" :disabled="selectingAllWorks" @click="selectAllVisibleWorks">
                       <RefreshCw v-if="selectingAllWorks" :size="13" class="batch-action-spinner" />
                       {{ selectingAllWorks ? '正在全选' : '全选' }}
                     </button>
                     <button type="button" class="batch-action-button ghost" @click="clearSelection">清空</button>
+                    <button
+                      v-if="selectedBonusAssignmentCount"
+                      type="button"
+                      class="batch-action-button bonus"
+                      @click="openBonusAssignmentDialog"
+                    >
+                      <Gift :size="13" />加入分配窗口（{{ selectedBonusAssignmentCount }}）
+                    </button>
                     <button
                       type="button"
                       class="batch-action-button refresh"
@@ -794,7 +812,7 @@
                   v-model:current-page="ownedPage"
                   v-model:page-size="worksPageSize"
                   :items="ownedWorks"
-                  :total-items="circleWorksPage.tab === 'owned' ? circleWorksPage.total : ownedWorks.length"
+                  :total-items="pendingEditionPage?.tab === 'owned' ? pendingEditionPage.total : circleWorksPage.tab === 'owned' ? circleWorksPage.total : ownedWorks.length"
                   server-paging
                   :mode="viewMode"
                   :page-sizes="worksPageSizes"
@@ -1187,6 +1205,12 @@
     </Transition>
 
     <SubtitleRepairTargetsDialog :model="subtitleRepair" />
+    <BonusAssignmentDialog
+      v-model="bonusAssignmentVisible"
+      :selected-codes="bonusAssignmentSelectionCodes"
+      :selected-works="selectedBonusAssignmentWorks"
+      :save="saveBonusAssignment"
+    />
     <Teleport to="body">
       <div
         v-if="workContextMenu.visible && workContextMenu.item"
@@ -1198,6 +1222,9 @@
           <span>{{ workContextMenu.item.title || workContextMenu.item.canonical_rjcode || '作品操作' }}</span>
           <small>{{ circleWorkVersionRjcode(workContextMenu.item) }}</small>
         </div>
+        <button v-if="editionMenuLabel(workContextMenu.item)" type="button" class="circle-work-context-item" @click="handleWorkContextAction('editions')">
+          <Layers :size="14" />{{ editionMenuLabel(workContextMenu.item) }} <ChevronDown :size="13" class="ml-auto" />
+        </button>
         <StatefulButton
           v-if="workContextParent"
           unstyled
@@ -1241,6 +1268,50 @@
           <ImageDown :size="14" :class="{ 'spin-icon': isCoverFetchBusy(workContextMenu.item) }" />
           <span>{{ isCoverFetchBusy(workContextMenu.item) ? '获取中...' : '获取封面' }}</span>
         </button>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div
+        v-if="editionDropdown.visible && editionItem"
+        class="circle-edition-dropdown"
+        :style="{ left: `${editionDropdown.x}px`, top: `${editionDropdown.y}px` }"
+        @pointerdown.stop
+      >
+        <div class="circle-edition-heading"><Layers :size="15" /><span>{{ editionItem.edition_label || editionMenuLabel(editionItem) }}</span></div>
+        <div v-if="editionItem.edition_members?.length" class="circle-edition-members">
+          <button v-for="member in editionItem.edition_members" :key="member.rjcode"
+            type="button" :class="{ active: isCurrentEditionMember(member, editionItem) }"
+            :disabled="isCurrentEditionMember(member, editionItem)"
+            @click="jumpToEditionMember(member)">{{ member.label }}</button>
+        </div>
+        <div v-if="editionLanguageOptions.length" class="circle-edition-section-label">原作 / 翻译作</div>
+        <div v-if="editionLanguageOptions.length" class="circle-edition-options">
+          <button v-for="{ variant, owned, active } in editionLanguageOptions" :key="variant.rjcode"
+            type="button" class="circle-edition-option" :class="{ active }"
+            :disabled="!owned"
+            :aria-pressed="active"
+            @click="editionRjcode = variant.rjcode">
+            <span class="circle-edition-radio"><Check v-if="active" :size="11" /></span>
+            <span>{{ editionVariantLabel(variant, owned) }}</span>
+          </button>
+        </div>
+        <template v-if="!editionBonusDownloads.alternate && editionBonusDownloads.items.length">
+          <div class="circle-edition-section-label">当前语言特典</div>
+          <div class="circle-edition-options">
+            <StatefulButton v-for="bonus in editionBonusDownloads.items" :key="bonus.canonical_rjcode" unstyled
+              class="circle-edition-option" :title="bonus.title" @click="openEditionBonus(bonus)">
+              <Gift :size="13" />
+              <span>{{ bonus.canonical_rjcode }}{{ bonus.owned ? ' · 已收录' : '' }}</span>
+            </StatefulButton>
+          </div>
+        </template>
+        <div class="circle-edition-actions">
+          <StatefulButton unstyled :disabled="locatingLibraryWork || !isEditionVariantOwned({ rjcode: editionRjcode }, editionItem)" @click="locateWorkInLibrary(editionItem, editionRjcode)">
+            <LibraryBig :size="14" />前往库存
+          </StatefulButton>
+          <StatefulButton unstyled @click="openEditionDownload"><Download :size="14" />下载预览</StatefulButton>
+        </div>
       </div>
     </Teleport>
 
@@ -1296,12 +1367,13 @@
 import { usePersistentTaskWorkbench, dismissPersistentTaskCard, dismissWorkbenchTask } from '../composables/usePersistentTaskCards'
 import { getAsmrDownloadSessionId, getDownloadEngineTaskId } from '../utils/downloadTaskIdentity.js'
 import { cleanupFailedDownloadTask } from '../utils/failedDownloadTaskCleanup.js'
-import { computed, markRaw, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, reactive, ref, shallowReactive, watch } from 'vue'
+import { computed, markRaw, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useRoute, useRouter } from 'vue-router'
 import { circleWorkVersionRjcode } from '../utils/circleWorkVersion'
 import StatefulButton from '../components/ui/stateful-button.vue'
 import SubtitleRepairTargetsDialog from '../components/circle/SubtitleRepairTargetsDialog.vue'
+import BonusAssignmentDialog from '../components/circle/BonusAssignmentDialog.vue'
 import { useCircleSubtitleRepair } from '../composables/useCircleSubtitleRepair'
 import { DotLottieVue } from '@lottiefiles/dotlottie-vue'
 import celebrateImg from '../assets/celebrate.png'
@@ -1327,6 +1399,7 @@ import { normalizeTaskCenterRealtimePayloads } from '../composables/taskCenterEv
 import { showSystemConfirm, showSystemPrompt } from '../composables/useSystemPrompt'
 import { useRealtimeEvents } from '../composables/useRealtimeEvents'
 import { reconcileCircleCompletionOwnedState } from '../utils/circleCompletionOwnedState'
+import { bonusDownloadChoices } from '../utils/circleBonusScope.js'
 import {
   createLatestRequestGuard,
   mergeTrackedDownloadTaskIds,
@@ -1338,6 +1411,16 @@ const route = useRoute()
 const router = useRouter()
 const locatingLibraryWork = ref(false)
 const libraryLocationsVisible = ref(false)
+const editionDropdown = reactive({ visible: false, x: 0, y: 0 })
+const editionItem = shallowRef(null)
+const editionRjcode = ref('')
+const editionLanguageOptions = computed(() => editionMenuVariants(editionItem.value).map(variant => {
+  const owned = isEditionVariantOwned(variant, editionItem.value)
+  return { variant, owned, active: owned && editionRjcode.value === variant.rjcode }
+}))
+let editionLocationRequest = null
+const pendingEditionPage = shallowRef(null)
+const editionBonusDownloads = computed(() => bonusDownloadChoices(editionItem.value, editionRjcode.value))
 const libraryLocations = ref([])
 const CIRCLE_COMPLETION_TARGET_SUBDIRS_KEY = 'kikoerumanager.circleCompletion.targetSubdirs'
 const CIRCLE_COMPLETION_DOWNLOAD_WORKBENCH_KEY = 'kikoerumanager.circleCompletion.downloadWorkbench'
@@ -1439,9 +1522,40 @@ const previewProgressLabel = ref('正在分析资源结构并生成下载计划.
 const previewProgressDescription = ref('聚合资源分组、语言版本和推荐项')
 const starting = ref(false)
 const activeCircleId = ref('')
+const bonusAssignmentVisible = ref(false)
+const bonusAssignmentSelectionCodes = ref([])
+const selectedBonusAssignmentCount = computed(() => selectedCanonicalRJCodes.value.length)
+const selectedBonusAssignmentWorks = computed(() => selectedCanonicalRJCodes.value
+  .map(code => selectedWorkSnapshots.value.get(normalizeRjcode(code)) || detailWorksByCanonical.value.get(normalizeRjcode(code)))
+  .filter(Boolean))
+
+function openBonusAssignmentDialog() {
+  bonusAssignmentSelectionCodes.value = [...selectedCanonicalRJCodes.value]
+  bonusAssignmentVisible.value = true
+}
+
+async function saveBonusAssignment(assignments) {
+  const circleId = activeCircleId.value
+  try {
+    const result = await circleCompletionApi.resolveManualBonusAssignments(circleId, { assignments })
+    if (activeCircleId.value !== circleId) return
+    ElMessage.success(`已保存 ${Object.keys(assignments).length} 项，分配 ${result.assigned_count} 个特典`)
+    await refreshActiveCircle({ summaryOnly: false })
+  } catch (error) {
+    ElMessage.error(error.response?.data?.detail || '保存特典分配失败')
+    throw error
+  }
+}
+
+watch(activeCircleId, () => {
+  bonusAssignmentSelectionCodes.value = []
+  bonusAssignmentVisible.value = false
+})
 const circleDetailLoading = ref(false)
 const circleDetailLoaded = ref(false)
 const circleList = ref([])
+// 左侧列表使用虚拟渲染承载完整目录；接口只返回摘要，不再用 24 条限制截断可选社团。
+const CIRCLE_LIST_LIMIT = 1000
 const detail = reactive({
   circle_id: '',
   status: '',
@@ -1483,7 +1597,7 @@ watch(() => realtimeEvents.connected.value, (connected, wasConnected) => {
   dirtyCircleFacts.add(activeCircleId.value)
   circleWorksRefreshRevision += 1
   scheduleCircleWorksRefresh(100)
-  void (circleSearch.value.trim() ? searchCachedCircles() : loadRecentCircles({ selectDefault: false })).catch(() => {})
+  void (circleSearch.value.trim() ? performCachedCircleSearch() : loadRecentCircles({ selectDefault: false })).catch(() => {})
 })
 const externalSearchWorkCache = new Map()
 // 外搜运行态独立于作品实体，按键订阅，避免结果批次重建整页作品和虚拟分组。
@@ -1496,10 +1610,12 @@ let circleDetailAbortController = null
 let externalSearchRequestSeq = 0
 let externalSearchAbortController = null
 let externalSearchRealtimeRefreshTimer = null
+let externalSearchScheduleTimer = null
 let circlePageActive = true
 const dirtyCircleFacts = new Set()
 let circleWorksFetchTimer = null
 let circleSearchFetchTimer = null
+let circleListSearchTimer = null
 let heroWorkSearchFetchTimer = null
 let heroWorkSearchAbortController = null
 let lastAppliedRouteCircleKey = ''
@@ -1609,6 +1725,7 @@ function resetCircleDetail() {
   circleDetailLoaded.value = false
   circleDetailLoading.value = false
   selectedCanonicals.value = new Set()
+  selectedWorkSnapshots.value = new Map()
   selectedDownloadableCanonicals.value = new Set()
   selectedRequestedRjcodes.value = {}
   selectionAnchorCanonical.value = ''
@@ -1839,6 +1956,7 @@ const externalSearchDialogVisible = ref(false)
 const externalSearchDialogItem = ref(null)
 const externalSearchDialogEntries = ref([])
 const selectedCanonicals = ref(new Set())
+const selectedWorkSnapshots = ref(new Map())
 const selectedDownloadableCanonicals = ref(new Set())
 const selectedRequestedRjcodes = ref({})
 const selectingAllWorks = ref(false)
@@ -1847,6 +1965,10 @@ const coverOverrides = ref({})
 const coverFailures = ref(new Set())
 const coverFetchInFlight = ref(new Set())
 const coverFetchTasks = new Map()
+const coverAutoRetryAttempted = new Set()
+const coverAutoRetryQueue = new Map()
+let coverAutoRetryTimer = null
+let coverAutoRetryRunning = false
 const workContextMenu = reactive({
   visible: false,
   x: 0,
@@ -2013,7 +2135,7 @@ function applyCircleWorksPayload(payload = {}) {
       owned: { ...(payload.status_filter_counts.owned || {}) },
     }
   }
-  void refreshExternalSearchForPage()
+  scheduleExternalSearchForPage()
 }
 
 function applyCircleWorkEvent(payload = {}) {
@@ -2176,8 +2298,8 @@ async function refreshExternalSearchForPage() {
         resultMap[canonical] = responseItems[canonical]
         setExternalSearchWorkCache(circleId, canonical, responseItems[canonical])
       }
-      mergeExternalSearchResults(responseItems)
     }
+    mergeExternalSearchResults(resultMap)
     const missingItems = Object.fromEntries(pendingCodes
       .filter(canonical => !resultMap[canonical])
       .map(canonical => [canonical, buildExternalSearchFailure(canonical)]))
@@ -2193,6 +2315,14 @@ async function refreshExternalSearchForPage() {
   } finally {
     if (requestSeq === externalSearchRequestSeq) externalSearchAbortController = null
   }
+}
+
+function scheduleExternalSearchForPage() {
+  if (externalSearchScheduleTimer) clearTimeout(externalSearchScheduleTimer)
+  externalSearchScheduleTimer = window.setTimeout(() => {
+    externalSearchScheduleTimer = null
+    void refreshExternalSearchForPage()
+  }, 1000)
 }
 
 function openExternalSearch(payload = {}) {
@@ -2564,22 +2694,22 @@ const displayCircleList = computed(() => {
   return list
 })
 const circleListScrollRef = ref(null)
-const circleListVirtualizer = useVirtualizer(computed(() => ({
-  count: displayCircleList.value.length,
-  getScrollElement: () => circleListScrollRef.value,
-  getItemKey: index => displayCircleList.value[index]?.circle_id || index,
-  estimateSize: () => 136,
-  gap: 6,
-  overscan: 4,
-})))
+const circleListVirtualizer = useVirtualizer(computed(() => {
+  const circles = displayCircleList.value
+  return {
+    count: circles.length,
+    getScrollElement: () => circleListScrollRef.value,
+    getItemKey: index => circles[index].circle_id,
+    estimateSize: () => 136,
+    paddingStart: 8,
+    paddingEnd: 8,
+    gap: 6,
+    overscan: 8,
+  }
+}))
 const visibleCircleRows = computed(() => circleListVirtualizer.value.getVirtualItems())
-const circleListVirtualizerKey = computed(() =>
-  displayCircleList.value.map(circle => [
-    circle.circle_id,
-    circle.unreleased_count || 0,
-    circle.new_works_48h_count || 0,
-    circle.last_indexed_at || '',
-  ].join('\u001e')).join('\u001f'),
+const activeCircleInList = computed(() =>
+  displayCircleList.value.some(circle => circle.circle_id === activeCircleId.value),
 )
 let circleListSyncFrame = null
 
@@ -2591,9 +2721,7 @@ function scheduleCircleListVirtualizerSync() {
     const scrollElement = circleListScrollRef.value
     if (!scrollElement || !displayCircleList.value.length) return
 
-    // 先清掉旧列表的高度缓存，再定位新列表中的选中项，避免旧 start
-    // 在滚动位置已被浏览器校正后继续渲染成顶部空洞。
-    virtualizer.measure()
+    // 保留按社团 ID 保存的行高；卡片高度变化交给虚拟列表的 ResizeObserver。
     const index = displayCircleList.value.findIndex(circle => circle.circle_id === activeCircleId.value)
     if (index >= 0) {
       virtualizer.scrollToIndex(index, { align: 'auto' })
@@ -2606,7 +2734,11 @@ function scheduleCircleListVirtualizerSync() {
   })
 }
 
-watch([activeCircleId, circleListVirtualizerKey], scheduleCircleListVirtualizerSync, { flush: 'post' })
+watch(
+  [activeCircleId, activeCircleInList, circleListScrollRef, circleSearch, circleCompletionFilter, circleSortKey],
+  scheduleCircleListVirtualizerSync,
+  { flush: 'post' },
+)
 const showMissingWorksCompleteState = computed(() =>
   Boolean(activeCircleId.value)
   && circleDetailLoaded.value
@@ -2646,6 +2778,7 @@ const compareAutoAnimateOptions = {
 }
 
 function scheduleCircleSearchRefresh() {
+  if (suppressCircleWorksRefresh) return
   if (circleSearchFetchTimer) {
     clearTimeout(circleSearchFetchTimer)
     circleSearchFetchTimer = null
@@ -2803,6 +2936,7 @@ async function resolveRouteCircleCandidate(circleId, circleName) {
 
 async function jumpToRouteRjcode(rjcode, circleName = '') {
   heroWorkSearchQuery.value = rjcode
+  await nextTick()
   await searchHeroWork(rjcode)
   const normalizedName = String(circleName || '').trim()
   const lowerName = normalizedName.toLowerCase()
@@ -3231,7 +3365,7 @@ const isBonusProbeJobActive = computed(() =>
 const canCancelBonusProbeJob = computed(() => isBonusProbeJobActive.value)
 
 onMounted(async () => {
-  window.addEventListener('pointerdown', closeWorkContextMenu)
+  window.addEventListener('pointerdown', closeWorkMenus)
   window.addEventListener('keydown', handleCircleCompletionKeydown)
   window.addEventListener('kikoerumanager:notification:new', handleNewReleaseNotification)
   window.addEventListener('kikoerumanager:events:message', handleCircleTaskRealtimeEvent)
@@ -3292,14 +3426,29 @@ onActivated(() => {
 
 onDeactivated(() => {
   circlePageActive = false
+  editionLocationRequest?.abort()
   if (circleWorksFetchTimer) {
     clearTimeout(circleWorksFetchTimer)
     circleWorksFetchTimer = null
+  }
+  if (externalSearchScheduleTimer) {
+    clearTimeout(externalSearchScheduleTimer)
+    externalSearchScheduleTimer = null
+  }
+  if (externalSearchAbortController) {
+    externalSearchAbortController.abort()
+    externalSearchAbortController = null
   }
 })
 
 onBeforeUnmount(() => {
   circlePageDisposed = true
+  if (coverAutoRetryTimer !== null) {
+    clearTimeout(coverAutoRetryTimer)
+    coverAutoRetryTimer = null
+  }
+  coverAutoRetryQueue.clear()
+  editionLocationRequest?.abort()
   if (circleListSyncFrame !== null) {
     cancelAnimationFrame(circleListSyncFrame)
     circleListSyncFrame = null
@@ -3308,7 +3457,11 @@ onBeforeUnmount(() => {
     clearTimeout(externalSearchRealtimeRefreshTimer)
     externalSearchRealtimeRefreshTimer = null
   }
-  window.removeEventListener('pointerdown', closeWorkContextMenu)
+  if (externalSearchScheduleTimer) {
+    clearTimeout(externalSearchScheduleTimer)
+    externalSearchScheduleTimer = null
+  }
+  window.removeEventListener('pointerdown', closeWorkMenus)
   window.removeEventListener('keydown', handleCircleCompletionKeydown)
   window.removeEventListener('kikoerumanager:notification:new', handleNewReleaseNotification)
   window.removeEventListener('kikoerumanager:events:message', handleCircleTaskRealtimeEvent)
@@ -3323,6 +3476,10 @@ onBeforeUnmount(() => {
   if (circleWorksFetchTimer) {
     clearTimeout(circleWorksFetchTimer)
     circleWorksFetchTimer = null
+  }
+  if (circleListSearchTimer) {
+    clearTimeout(circleListSearchTimer)
+    circleListSearchTimer = null
   }
   if (circleSearchFetchTimer) {
     clearTimeout(circleSearchFetchTimer)
@@ -4692,7 +4849,7 @@ function handleCircleTaskRealtimeEvent(event) {
         circleWorksRefreshRevision += 1
         scheduleCircleWorksRefresh(100)
       }
-      void (circleSearch.value.trim() ? searchCachedCircles() : loadRecentCircles({ selectDefault: false })).catch(() => {})
+      void (circleSearch.value.trim() ? performCachedCircleSearch() : loadRecentCircles({ selectDefault: false })).catch(() => {})
     }
   }
   if (['circle.subtitle.synced', 'circle.owned.synced', 'circle.resource_source.changed'].includes(detail.type)) {
@@ -4813,11 +4970,19 @@ async function pollIndexJob(jobId) {
       activeCircleId.value = result.circle_id || result.result?.circle_id || ''
       await Promise.all([loadRecentCircles(), refreshActiveCircle()])
       const onlyNewWorks = Boolean(result.meta?.only_new_works)
-      const newlyIndexedCount = Number(result.result?.incremental?.newly_indexed_count || result.meta?.newly_indexed_count || 0)
+      const incremental = result.result?.incremental
+      const newlyIndexedCount = Number(incremental?.newly_indexed_count ?? result.meta?.newly_indexed_count ?? 0)
+      const updatedGroups = Number(incremental?.updated_version_group_count || 0)
+      const pendingRelations = Number(incremental?.pending_relation_count || 0)
       if (result.meta?.is_batch) {
         ElMessage.success(`批量社团补全完成，成功 ${result.meta.completed_queries || 0} 个，失败 ${result.meta.failed_queries || 0} 个`)
       } else {
-        ElMessage.success(onlyNewWorks ? `新作索引完成，新增 ${newlyIndexedCount} 个作品` : '社团索引已刷新')
+        const counts = `新增 ${newlyIndexedCount} 个作品，更新 ${updatedGroups} 个版本组`
+        if (onlyNewWorks && pendingRelations) {
+          ElMessage.warning(`新作索引部分完成，${counts}，${pendingRelations} 个关联待确认`)
+        } else {
+          ElMessage.success(onlyNewWorks ? `新作索引完成，${counts}` : '社团索引已刷新')
+        }
       }
       return
     }
@@ -4864,7 +5029,11 @@ async function pollRefreshJob(jobId, options = {}) {
         .filter(item => item?.changed)
         .map(item => item.canonical_rjcode)
       flashChangedWorks(changedCodes)
-      refreshJob.current_step = `批量刷新完成，${changedCodes.length} 个状态变更，10 秒后自动隐藏`
+      const repairedBonusCount = Number(result.result?.repaired_bonus_parent_count || 0)
+      const bonusSummary = repairedBonusCount
+        ? `，补齐 ${repairedBonusCount} 个特典归属${result.result?.bonus_publication_pending ? '（等待发布）' : ''}`
+        : ''
+      refreshJob.current_step = `批量刷新完成，${changedCodes.length} 个状态变更${bonusSummary}，10 秒后自动隐藏`
       refreshJob.status = 'completed'
       refreshJob.progress = 100
       refreshJob.error_message = ''
@@ -4875,7 +5044,7 @@ async function pollRefreshJob(jobId, options = {}) {
       refreshJob.changed_codes = changedCodes
       scheduleRefreshJobAutoHide(10000)
       if (!silentFinish) {
-        ElMessage.success(`已刷新 ${result.result?.refreshed_count || result.meta?.processed_count || refreshJob.selected_count || 0} 个作品`)
+        ElMessage.success(`已刷新 ${result.result?.refreshed_count || result.meta?.processed_count || refreshJob.selected_count || 0} 个作品${bonusSummary}`)
       }
       return
     }
@@ -4924,7 +5093,7 @@ async function pollBonusProbeJob(jobId, options = {}) {
       const insertedCount = Number(summary.inserted_count || result.meta?.inserted_count || 0)
       const incompleteCount = Number(summary.incomplete_count || result.meta?.incomplete_count || 0)
       bonusProbeJob.current_step = incompleteCount
-        ? `特典探测完成，命中 ${hitCount} 个，写入 ${insertedCount} 个，${incompleteCount} 个发售日未产出无特典结论`
+        ? `特典探测部分完成，命中 ${hitCount} 个，写入 ${insertedCount} 个，${incompleteCount} 个发售日未查完`
         : `特典探测完成，命中 ${hitCount} 个，写入 ${insertedCount} 个`
       bonusProbeJob.status = 'completed'
       bonusProbeJob.progress = 100
@@ -4941,7 +5110,7 @@ async function pollBonusProbeJob(jobId, options = {}) {
       scheduleBonusProbeJobAutoHide(10000)
       if (!silentFinish) {
         if (incompleteCount) {
-          ElMessage.warning(`特典补全完成，但 ${incompleteCount} 个发售日超出 RJ 预算，未产出无特典结论`)
+          ElMessage.warning(`${incompleteCount} 个发售日未查完，不能判定为无特典`)
         } else {
           ElMessage.success(`特典补全完成，命中 ${hitCount} 个，写入 ${insertedCount} 个`)
         }
@@ -5033,7 +5202,7 @@ async function initializeCircleView() {
 }
 
 async function loadRecentCircles(options = {}) {
-  const result = await circleCompletionApi.listRecentIndexes(24)
+  const result = await circleCompletionApi.listRecentIndexes(CIRCLE_LIST_LIMIT)
   const circles = result.circles || []
   // 请求期间选中的直达社团可能不在 recent 内，保留它及其作品视图。
   const active = circleList.value.find(circle => circle.circle_id === activeCircleId.value)
@@ -5057,10 +5226,18 @@ async function loadLibraries() {
   }
 }
 
-async function searchCachedCircles() {
+function searchCachedCircles() {
+  if (circleListSearchTimer) clearTimeout(circleListSearchTimer)
+  circleListSearchTimer = setTimeout(() => {
+    circleListSearchTimer = null
+    void performCachedCircleSearch()
+  }, 220)
+}
+
+async function performCachedCircleSearch() {
   const requestSeq = ++circleSearchRequestSeq.value
   const keyword = String(circleSearch.value || '').trim()
-  const result = await circleCompletionApi.searchCircles(keyword, 24)
+  const result = await circleCompletionApi.searchCircles(keyword, CIRCLE_LIST_LIMIT)
   if (requestSeq !== circleSearchRequestSeq.value) {
     return
   }
@@ -5104,6 +5281,10 @@ function scheduleHeroWorkSearch() {
 async function searchHeroWork(keyword) {
   const query = String(keyword || heroWorkSearchQuery.value || '').trim()
   if (!query) return
+  if (heroWorkSearchFetchTimer) {
+    clearTimeout(heroWorkSearchFetchTimer)
+    heroWorkSearchFetchTimer = null
+  }
   const requestSeq = ++heroWorkSearchRequestSeq.value
   if (heroWorkSearchAbortController) {
     heroWorkSearchAbortController.abort()
@@ -5132,6 +5313,19 @@ async function searchHeroWork(keyword) {
 
 function clearHeroWorkSearch() {
   heroWorkSearchQuery.value = ''
+}
+
+function dismissHeroWorkSearchResults() {
+  if (heroWorkSearchFetchTimer) {
+    clearTimeout(heroWorkSearchFetchTimer)
+    heroWorkSearchFetchTimer = null
+  }
+  heroWorkSearchRequestSeq.value += 1
+  heroWorkSearchAbortController?.abort()
+  heroWorkSearchAbortController = null
+  heroWorkSearchLoading.value = false
+  heroWorkSearchResults.value = []
+  heroWorkSearchSearched.value = false
 }
 
 async function jumpToFirstHeroWorkSearchResult() {
@@ -5190,7 +5384,7 @@ async function ensureHeroSearchCircleVisible(item, options = {}) {
   const exists = circleList.value.some(circle => String(circle?.circle_id || '').trim() === circleId)
   if (exists) return
   try {
-    const result = await circleCompletionApi.searchCircles(item.circle_name || circleId, 24)
+    const result = await circleCompletionApi.searchCircles(item.circle_name || circleId, CIRCLE_LIST_LIMIT)
     const circles = Array.isArray(result.circles) ? result.circles : []
     if (circles.length) {
       const hasTarget = circles.some(circle => String(circle?.circle_id || '').trim() === circleId)
@@ -5217,11 +5411,9 @@ function buildHeroSearchCircleListItem(item) {
 
 async function jumpToHeroWorkSearchResult(item) {
   const circleId = String(item?.circle_id || '').trim()
-  const rjcode = normalizeRjcode(item?.display_rjcode || item?.canonical_rjcode || heroWorkSearchQuery.value)
+  const rjcode = normalizeRjcode(item?.requested_rjcode || item?.display_rjcode || item?.canonical_rjcode || heroWorkSearchQuery.value)
   if (!circleId || !rjcode) return
-  heroWorkSearchQuery.value = rjcode
-  heroWorkSearchResults.value = []
-  heroWorkSearchSearched.value = false
+  dismissHeroWorkSearchResults()
   let targetTab = item?.owned ? 'owned' : 'missing'
   suppressCircleWorksRefresh = true
   try {
@@ -5769,7 +5961,7 @@ async function refreshCurrentCircleBonusOwnedState() {
       ElMessage.warning('当前社团没有可刷新的特典')
       return
     }
-    ElMessage.info(`已找到 ${codes.length} 个特典，开始刷新本地拥有状态`)
+    ElMessage.info(`已找到 ${codes.length} 个特典，开始刷新拥有状态和归属`)
     await refreshSelectedCircleIndex(codes, { ownedOnly: true })
   } catch (error) {
     ElMessage.error(error.response?.data?.detail || '获取当前社团特典失败')
@@ -5788,11 +5980,14 @@ async function selectCircle(circleId, options = {}) {
 
   activeCircleId.value = targetCircleId
   selectedCanonicals.value = new Set()
+  selectedWorkSnapshots.value = new Map()
   selectedDownloadableCanonicals.value = new Set()
   selectedRequestedRjcodes.value = {}
   selectionAnchorCanonical.value = ''
   coverOverrides.value = {}
   coverFailures.value = new Set()
+  coverAutoRetryAttempted.clear()
+  coverAutoRetryQueue.clear()
   flashedWorkCodes.value = new Set()
   locatedWorkCodes.value = new Set()
   missingPage.value = 1
@@ -5922,7 +6117,7 @@ async function refreshActiveCircleWorks(options = {}) {
   }
   const worksQuery = buildCircleWorksQuery()
   const cachedWorks = getCachedCircleWorksPage(circleId, worksQuery)
-  if (cachedWorks) {
+  if (cachedWorks && Number(cachedWorks.revision || 0) >= Number(options.minRevision || 0)) {
     applyCircleSummaryPayload(cachedWorks)
     applyCircleWorksPayload(cachedWorks)
     circleWorksPage.loading = false
@@ -5975,22 +6170,28 @@ function scheduleExternalSearchRealtimeRefresh() {
   if (externalSearchRealtimeRefreshTimer) return
   externalSearchRealtimeRefreshTimer = window.setTimeout(() => {
     externalSearchRealtimeRefreshTimer = null
-    void refreshExternalSearchForPage()
+    scheduleExternalSearchForPage()
   }, 200)
 }
 
 function applySelectedCodes(codes) {
   const next = new Set([...new Set(codes)].map(value => normalizeRjcode(value)).filter(Boolean))
+  const nextSnapshots = new Map(selectedWorkSnapshots.value)
   const nextDownloadable = new Set()
   const nextRequested = {}
   for (const code of next) {
     const item = activeSelectableWorksByCanonical.value.get(code) || detailWorksByCanonical.value.get(code)
+    if (item) nextSnapshots.set(code, item)
     if (selectedDownloadableCanonicals.value.has(code) || (item?.has_downloadable_source ?? item?.has_asmr_one)) nextDownloadable.add(code)
     const existing = selectedRequestedRjcodes.value?.[code]
     const candidates = Array.isArray(existing) && existing.length ? existing : requestedRjcodesForItem(item)
     if (candidates.length) nextRequested[code] = candidates
   }
   selectedCanonicals.value = next
+  for (const code of nextSnapshots.keys()) {
+    if (!next.has(code)) nextSnapshots.delete(code)
+  }
+  selectedWorkSnapshots.value = nextSnapshots
   selectedDownloadableCanonicals.value = nextDownloadable
   selectedRequestedRjcodes.value = nextRequested
 }
@@ -6038,6 +6239,54 @@ function markWorkCoverFailed(item) {
   const next = new Set(coverFailures.value)
   next.add(code)
   coverFailures.value = next
+  if (!coverAutoRetryAttempted.has(code)) {
+    coverAutoRetryQueue.set(code, item)
+    scheduleAutoCoverRetry()
+  }
+}
+
+function scheduleAutoCoverRetry() {
+  if (coverAutoRetryTimer !== null || coverAutoRetryRunning) return
+  coverAutoRetryTimer = window.setTimeout(() => {
+    coverAutoRetryTimer = null
+    void runAutoCoverRetry()
+  }, 280)
+}
+
+async function runAutoCoverRetry() {
+  if (coverAutoRetryRunning || !coverAutoRetryQueue.size) return
+  coverAutoRetryRunning = true
+  const entries = [...coverAutoRetryQueue.entries()].slice(0, 64)
+  entries.forEach(([code]) => {
+    coverAutoRetryQueue.delete(code)
+    coverAutoRetryAttempted.add(code)
+  })
+  try {
+    const result = await circleCompletionApi.fetchCoversBatch({
+      rjcodes: entries.map(([code]) => code),
+      variant: viewMode.value === 'list' ? 'list' : 'card',
+      force: true,
+    })
+    const succeeded = new Set()
+    for (const item of result?.results || []) {
+      const code = normalizeRjcode(item?.rjcode)
+      if (!code) continue
+      if (item.success && item.cover_url) {
+        succeeded.add(code)
+        coverOverrides.value = { ...coverOverrides.value, [code]: item.cover_url }
+      }
+    }
+    if (succeeded.size) {
+      const nextFailures = new Set(coverFailures.value)
+      succeeded.forEach(code => nextFailures.delete(code))
+      coverFailures.value = nextFailures
+    }
+  } catch (error) {
+    console.debug('[社团补全] 封面自动批量补齐失败', error)
+  } finally {
+    coverAutoRetryRunning = false
+    if (coverAutoRetryQueue.size) scheduleAutoCoverRetry()
+  }
 }
 
 function isCoverFetchBusy(item) {
@@ -6099,7 +6348,7 @@ async function ensureWorkCover(item, options = {}) {
       }
       coverOverrides.value = {
         ...coverOverrides.value,
-        [resolvedCode]: `${result.cover_url}?v=${Date.now()}`,
+        [resolvedCode]: result.cover_url,
       }
       const nextFailures = new Set(coverFailures.value)
       nextFailures.delete(code)
@@ -6127,17 +6376,23 @@ function closeWorkContextMenu() {
   workContextMenu.item = null
 }
 
+function closeWorkMenus() {
+  closeWorkContextMenu()
+  editionDropdown.visible = false
+}
+
 function handleCircleCompletionKeydown(event) {
-  if (event.key === 'Escape') closeWorkContextMenu()
+  if (event.key === 'Escape') closeWorkMenus()
 }
 
 function openWorkContextMenu(item, event) {
   if (!item) return
+  editionDropdown.visible = false
   const code = selectionCode(item)
   if (!selectedCanonicals.value.has(code)) toggleSelection(item, event)
   workContextMenu.item = item
   const menuWidth = 212
-  const menuHeight = (workContextNeedsCover.value ? 160 : 124) + (workContextParent.value ? 62 : 0) + 76
+  const menuHeight = (workContextNeedsCover.value ? 160 : 124) + (workContextParent.value ? 62 : 0) + (item.edition_label ? 36 : 0) + 76
   workContextMenu.x = Math.max(8, Math.min(Number(event?.clientX || 0), window.innerWidth - menuWidth - 8))
   workContextMenu.y = Math.max(8, Math.min(Number(event?.clientY || 0), window.innerHeight - menuHeight - 8))
   workContextMenu.visible = true
@@ -6148,6 +6403,10 @@ async function handleWorkContextAction(action) {
   const parent = workContextParent.value
   closeWorkContextMenu()
   if (!item) return
+  if (action === 'editions') {
+    showEditionDetails(item)
+    return
+  }
   if (action === 'parent' && parent) {
     try {
       await jumpToHeroWorkSearchResult(parent)
@@ -6174,9 +6433,148 @@ async function goToLibraryLocation(location) {
   })
 }
 
-async function locateWorkInLibrary(item) {
-  if (!item?.owned || locatingLibraryWork.value) return
-  const rjcode = normalizeRjcode(circleWorkVersionRjcode(item))
+function editionMenuVariants(item) {
+  return item?.edition_variants?.length ? item.edition_variants : (item?.language_variants || [])
+}
+
+function editionMenuLabel(item) {
+  if (item.edition_members?.length || (item.edition_label && item.edition_variants?.length)) return '发行版本'
+  if (editionMenuVariants(item).length) return '语言版本'
+  const bonuses = bonusDownloadChoices(item, defaultEditionRjcode(item))
+  if (!bonuses.alternate && bonuses.items.length) return '特典'
+  return ''
+}
+
+function editionLanguageName(lang) {
+  const languages = { JPN: '日文', CHI_HANS: '简中', CHI_HANT: '繁中', ENG: '英文', THA: '泰文', KO_KR: '韩文' }
+  return languages[lang] || lang
+}
+
+function editionVariantLabel(variant, owned) {
+  const translated = variant.link_type !== 'original' && variant.lang && variant.lang !== 'JPN'
+  const status = owned ? ' · 已收录' : ''
+  return `${translated ? `翻译作 · ${editionLanguageName(variant.lang)}` : '原作'} · ${variant.rjcode}${status}`
+}
+
+function isEditionVariantOwned(variant, item) {
+  const rjcode = normalizeRjcode(variant?.rjcode)
+  if (!rjcode || !item) return false
+  const ownedCodes = [
+    ...(Array.isArray(item.server_match_rjcodes) ? item.server_match_rjcodes : []),
+    ...(Array.isArray(item.kikoeru_found_rjcodes) ? item.kikoeru_found_rjcodes : []),
+    item.owned_variant?.rjcode,
+    item.server_match_primary_rjcode,
+    item.source_compare?.kikoeru?.matched_rjcode,
+  ].map(normalizeRjcode).filter(Boolean)
+  return ownedCodes.includes(rjcode)
+}
+
+function isCurrentEditionMember(member, item) {
+  const code = normalizeRjcode(member.rjcode)
+  return code === normalizeRjcode(item.canonical_rjcode)
+    || (item.edition_facts || []).some(fact => normalizeRjcode(fact.rjcode) === code)
+}
+
+function defaultEditionRjcode(item) {
+  const variants = editionMenuVariants(item)
+  const inventoryCode = item.owned ? item.owned_variant?.rjcode : ''
+  const ownedVariant = variants.find(value => isEditionVariantOwned(value, item))
+  const displayedVariant = variants.find(value => normalizeRjcode(value.rjcode) === normalizeRjcode(item.display_rjcode))
+  return inventoryCode || ownedVariant?.rjcode || displayedVariant?.rjcode || variants[0]?.rjcode || item.display_rjcode || item.canonical_rjcode || ''
+}
+
+function showEditionDetails(item) {
+  editionItem.value = item
+  editionRjcode.value = defaultEditionRjcode(item)
+  const { x, y } = workContextMenu
+  editionDropdown.x = Math.max(8, Math.min(x, window.innerWidth - 328))
+  editionDropdown.y = Math.max(8, Math.min(y, window.innerHeight - Math.min(420, window.innerHeight - 16) - 8))
+  closeWorkContextMenu()
+  editionDropdown.visible = true
+}
+
+async function jumpToEditionMember(member) {
+  const circleId = activeCircleId.value
+  const rjcode = normalizeRjcode(member?.rjcode)
+  editionDropdown.visible = false
+  editionLocationRequest?.abort()
+  if (!rjcode || editionItem.value?.circle_id !== circleId) return
+  dismissHeroWorkSearchResults()
+  if (detail.circle_id === circleId && circleWorksPage.tab === activeTab.value
+    && circleWorksPage.page === getActiveWorksPage() && detailWorksByCanonical.value.has(rjcode)) {
+    flashLocatedWork(rjcode)
+    return
+  }
+
+  const controller = new AbortController()
+  editionLocationRequest = controller
+  const currentView = getCircleWorksPageCacheKey(circleId)
+  try {
+    const location = await circleCompletionApi.getCircleWorkLocation(circleId, {
+      tab: 'edition', rjcode, pageSize: worksPageSize.value,
+      viewMode: viewMode.value, sort: getCircleWorksSort(),
+    }, { signal: controller.signal })
+    if (controller.signal.aborted || !circlePageActive || currentView !== getCircleWorksPageCacheKey(activeCircleId.value)) return
+    if (!location.matched) {
+      ElMessage.warning(`当前社团没有可定位的版本：${rjcode}`)
+      return
+    }
+
+    // 新标签的数据尚未到达时，分页器仍需要目标标签的总数。
+    pendingEditionPage.value = location
+    suppressCircleWorksRefresh = true
+    try {
+      clearSelection()
+      ownedWorksSearchQuery.value = ''
+      ownedWorksFilterType.value = 'all'
+      statusFilters.value = []
+      filters.includeDlOnly = true
+      activeTab.value = location.tab
+      await nextTick()
+      if (location.tab === 'owned') ownedPage.value = location.page
+      else missingPage.value = location.page
+      if (circleWorksFetchTimer) {
+        clearTimeout(circleWorksFetchTimer)
+        circleWorksFetchTimer = null
+      }
+      if (circleSearchFetchTimer) {
+        clearTimeout(circleSearchFetchTimer)
+        circleSearchFetchTimer = null
+      }
+      await nextTick()
+    } finally {
+      suppressCircleWorksRefresh = false
+    }
+    if (controller.signal.aborted || !circlePageActive || activeCircleId.value !== circleId) return
+    await refreshActiveCircleWorks({ showLoading: false, minRevision: location.revision })
+    if (!controller.signal.aborted && circlePageActive && activeCircleId.value === circleId
+      && activeTab.value === location.tab && getActiveWorksPage() === location.page
+      && detailWorksByCanonical.value.has(rjcode)) flashLocatedWork(rjcode)
+  } catch (error) {
+    if (!controller.signal.aborted) ElMessage.error(error.response?.data?.detail || '定位发行版本失败')
+  } finally {
+    if (editionLocationRequest === controller) {
+      pendingEditionPage.value = null
+      editionLocationRequest = null
+    }
+  }
+}
+
+function openEditionDownload() {
+  const item = editionItem.value
+  if (!item) return
+  editionDropdown.visible = false
+  return openBatchPreview({ ...item, display_rjcode: editionRjcode.value, _bonus_members: [] }, editionRjcode.value)
+}
+
+function openEditionBonus(bonus) {
+  editionDropdown.visible = false
+  return openBatchPreview(bonus)
+}
+
+async function locateWorkInLibrary(item, selectedCode = '') {
+  if ((!item?.owned && !selectedCode) || locatingLibraryWork.value) return
+  const rjcode = normalizeRjcode(selectedCode || circleWorkVersionRjcode(item))
   if (!rjcode) return
   locatingLibraryWork.value = true
   try {
@@ -6215,6 +6613,12 @@ async function selectAllVisibleWorks() {
       return
     }
     selectedCanonicals.value = new Set((result.canonical_rjcodes || []).filter(Boolean))
+    const selectedSnapshots = new Map()
+    for (const code of selectedCanonicals.value) {
+      const item = activeSelectableWorksByCanonical.value.get(code) || detailWorksByCanonical.value.get(code)
+      if (item) selectedSnapshots.set(code, item)
+    }
+    selectedWorkSnapshots.value = selectedSnapshots
     selectedDownloadableCanonicals.value = new Set((result.downloadable_rjcodes || []).filter(Boolean))
     selectedRequestedRjcodes.value = {}
     selectionAnchorCanonical.value = ''
@@ -6227,6 +6631,7 @@ async function selectAllVisibleWorks() {
 
 function clearSelection() {
   selectedCanonicals.value = new Set()
+  selectedWorkSnapshots.value = new Map()
   selectedDownloadableCanonicals.value = new Set()
   selectedRequestedRjcodes.value = {}
   selectionAnchorCanonical.value = ''
@@ -6290,14 +6695,24 @@ watch(previewDialogVisible, (visible) => {
   }
 })
 
-async function openBatchPreview(singleCanonical = '') {
+async function openBatchPreview(singleCanonical = '', editionCode = '') {
   if (previewing.value) return
   const requestId = ++downloadPreviewRequestId
   const requestCircleId = detail.circle_id
   const clickedItem = singleCanonical && typeof singleCanonical === 'object' ? singleCanonical : null
   if (clickedItem) singleCanonical = clickedItem.canonical_rjcode
   const clickedMembers = clickedItem?._bonus_members?.length ? clickedItem._bonus_members : clickedItem ? [clickedItem] : []
-  const codes = clickedMembers.length ? [...new Set(clickedMembers.map(item => item.canonical_rjcode))] : singleCanonical ? [singleCanonical] : selectedActiveDownloadableRJCodes.value
+  const primaryCodes = clickedMembers.length ? [...new Set(clickedMembers.map(item => item.canonical_rjcode))] : singleCanonical ? [singleCanonical] : selectedActiveDownloadableRJCodes.value
+  const alternates = new Map()
+  for (const item of clickedItem ? [clickedItem] : primaryCodes.map(code => activeSelectableWorksByCanonical.value.get(code) || selectedWorkSnapshots.value.get(code))) {
+    if (!item || item.is_bonus_work || !item.owned) continue
+    const variant = editionCode || item.bundle_covered_variant?.rjcode || item.owned_variant?.rjcode
+    const choices = bonusDownloadChoices(item, variant)
+    if (choices.alternate) for (const bonus of choices.items) {
+      if (!bonus.owned && !primaryCodes.includes(bonus.canonical_rjcode)) alternates.set(bonus.canonical_rjcode, bonus)
+    }
+  }
+  const codes = [...primaryCodes, ...alternates.keys()]
   if (!codes.length) {
     ElMessage.warning(singleCanonical ? '当前作品没有可下载资源' : '选中的作品里没有可下载项')
     return
@@ -6313,7 +6728,10 @@ async function openBatchPreview(singleCanonical = '') {
       include_resource_sources: true,
       discovery_only: false,
       refresh: true,
-      requested_rjcodes: clickedItem ? Object.fromEntries(clickedMembers.map(item => [item.canonical_rjcode, [item.display_rjcode || item.canonical_rjcode]])) : getPreviewRequestedRjcodes(codes)
+      requested_rjcodes: {
+        ...(clickedItem ? Object.fromEntries(clickedMembers.map(item => [item.canonical_rjcode, [item.display_rjcode || item.canonical_rjcode]])) : getPreviewRequestedRjcodes(primaryCodes)),
+        ...Object.fromEntries([...alternates].map(([code, bonus]) => [code, [bonus.display_rjcode || code]])),
+      },
     }, codes.length, requestId)
     if (requestId !== downloadPreviewRequestId) return
     // 关联关系已由预览接口写回，页面刷新不阻塞已就绪的预览。
@@ -6325,7 +6743,12 @@ async function openBatchPreview(singleCanonical = '') {
       previewDialogVisible.value = false
       return
     }
-    previewPlans.value = result.plans || []
+    previewPlans.value = (result.plans || []).map(plan => {
+      const bonus = alternates.get(normalizeRjcode(plan.canonical_rjcode || plan.rjcode))
+      if (!bonus) return plan
+      const lang = bonus.bonus_parent_language
+      return { ...plan, selected_version: false, language_label: lang ? `备选特典 · ${editionLanguageName(lang)}` : '备选特典' }
+    })
     if (!previewPlans.value.length) throw new Error('当前作品的关联语言版本没有可下载资源')
     downloadSettings.downloadBasePath = result.download_base_path || downloadSettings.downloadBasePath || ''
     if (!downloadSettings.targetLibraryId) {
@@ -8169,15 +8592,15 @@ body.kikoerumanager-dark .circle-works-loading-state :deep(.app-loading-animatio
     0 6px 14px rgba(0, 0, 0, 0.20) !important;
 }
 .circle-list {
-  display: grid;
-  gap: 6px;
-  padding: 8px 6px 8px 2px;
+  padding: 0 6px 0 2px;
+  height: 100%;
   min-height: 0;
   max-height: none;
-  /* 数量少时不要被 1fr 行拉伸，按内容高度堆在顶部 */
-  align-content: start;
-  grid-auto-rows: max-content;
   overflow-y: auto;
+  /* 行高变化由虚拟列表补偿，避免浏览器再调整一次滚动位置。 */
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  contain: layout paint;
   scrollbar-width: none;
   -ms-overflow-style: none;
   /* 只保留底部滚动暗示，避免第一张卡片被顶部遮罩吃掉 */
@@ -8559,19 +8982,62 @@ body.kikoerumanager-dark .circle-works-loading-state :deep(.app-loading-animatio
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin: 4px 0 8px;
-  padding: 8px 12px;
+  gap: 8px;
+  min-height: 40px;
+  margin: 2px 0 6px;
+  padding: 4px 8px;
   border: 1px solid var(--circle-border-soft, rgba(226, 232, 240, 0.8));
-  border-radius: 12px;
+  border-radius: 9px;
   background: var(--circle-surface-muted, rgba(248, 250, 252, 0.8));
   box-shadow: var(--circle-shadow-soft, 0 1px 2px rgba(15, 23, 42, 0.04));
-  backdrop-filter: blur(10px);
 }
 .selection-count {
-  font-size: 14px;
+  flex: 0 0 auto;
+  font-size: 11px;
   font-weight: 700;
+  line-height: 1;
   color: var(--circle-text, #334155);
+  white-space: nowrap;
+}
+.selection-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  min-width: 0;
+  flex-wrap: wrap;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 16px;
+}
+.selection-actions .batch-action-button {
+  min-width: auto;
+  height: 30px;
+  padding: 0 12px;
+  gap: 6px;
+  border-radius: 7px;
+  font: inherit;
+  white-space: nowrap;
+}
+.selection-actions .batch-action-button svg {
+  flex-shrink: 0;
+  width: 11px;
+  height: 11px;
+}
+@media (max-width: 760px) {
+  .selection-bar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .selection-actions {
+    justify-content: flex-start;
+  }
+}
+@media (max-width: 480px) {
+  .selection-actions .batch-action-button {
+    flex: 1 1 auto;
+  }
 }
 .owned-empty-state {
   display: flex;
@@ -10245,4 +10711,98 @@ body.kikoerumanager-dark .circle-works-loading-state :deep(.app-loading-animatio
 :global(body.kikoerumanager-dark .circle-external-search-option-main small) {
   color: #a1a1aa;
 }
+
+.circle-edition-dropdown {
+  position: fixed;
+  z-index: 3010;
+  width: min(320px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 16px));
+  overflow-y: auto;
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, var(--circle-border-soft, #dbe4ef) 86%, transparent);
+  border-radius: 12px;
+  background: var(--circle-surface-elevated, #fff);
+  color: var(--circle-text, #334155);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, .2), 0 3px 9px rgba(15, 23, 42, .08);
+  animation: circleContextMenuIn .16s cubic-bezier(.34, 1.56, .64, 1) both;
+}
+.circle-edition-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 3px 9px;
+  border-bottom: 1px solid color-mix(in srgb, var(--circle-border-soft, #dbe4ef) 72%, transparent);
+  font-size: 13px;
+  font-weight: 850;
+}
+.circle-edition-members { display: flex; flex-wrap: wrap; gap: 6px; padding: 9px 0 7px; }
+.circle-edition-members button,
+.circle-edition-option,
+.circle-edition-actions button {
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.circle-edition-members button {
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--circle-surface-soft, #f8fafc);
+  color: var(--circle-text-muted, #64748b);
+  font-size: 11px;
+  font-weight: 800;
+}
+.circle-edition-members button.active {
+  background: color-mix(in srgb, var(--circle-primary, #2563eb) 12%, transparent);
+  color: var(--circle-primary, #2563eb);
+}
+.circle-edition-members button:disabled { cursor: default; }
+.circle-edition-section-label {
+  padding: 5px 3px;
+  color: var(--circle-text-muted, #64748b);
+  font-size: 10px;
+  font-weight: 800;
+}
+.circle-edition-options { display: grid; gap: 3px; }
+.circle-edition-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 750;
+  transition: all .3s cubic-bezier(.34, 1.56, .64, 1);
+}
+.circle-edition-option:hover { transform: translateY(-1px); background: color-mix(in srgb, var(--circle-primary, #2563eb) 9%, transparent); }
+.circle-edition-option.active { background: color-mix(in srgb, var(--circle-primary, #2563eb) 12%, transparent); color: var(--circle-primary, #2563eb); }
+.circle-edition-option.unavailable,
+.circle-edition-option:disabled { cursor: not-allowed; opacity: .38; }
+.circle-edition-option.unavailable:hover,
+.circle-edition-option:disabled:hover { transform: none; background: transparent; }
+.circle-edition-radio {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+.circle-edition-actions { display: flex; gap: 7px; padding-top: 9px; margin-top: 6px; border-top: 1px solid color-mix(in srgb, var(--circle-border-soft, #dbe4ef) 72%, transparent); }
+.circle-edition-actions button { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 9px; border-radius: 7px; background: var(--circle-surface-soft, #f8fafc); color: inherit; font-size: 11px; font-weight: 800; transition: all .3s cubic-bezier(.34, 1.56, .64, 1); }
+.circle-edition-actions button:hover { transform: translateY(-2px) scale(1.02); color: var(--circle-primary, #2563eb); }
+.circle-edition-dropdown button:focus,
+.circle-edition-dropdown button:focus-visible { outline: none; box-shadow: none; }
+:global(html.kikoerumanager-dark .circle-edition-dropdown),
+:global(body.kikoerumanager-dark .circle-edition-dropdown) { border-color: rgba(148, 163, 184, .24); background: rgba(24, 25, 29, .98); color: rgba(248, 250, 252, .92); box-shadow: 0 22px 50px rgba(0, 0, 0, .42); }
+:global(html.kikoerumanager-dark .circle-edition-members button),
+:global(body.kikoerumanager-dark .circle-edition-members button),
+:global(html.kikoerumanager-dark .circle-edition-actions button),
+:global(body.kikoerumanager-dark .circle-edition-actions button) { background: rgba(39, 40, 45, .86); color: #d4d4d8; }
+
 </style>

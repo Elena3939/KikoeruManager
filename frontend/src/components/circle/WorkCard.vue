@@ -41,10 +41,10 @@ const props = defineProps({
 })
 
 const externalSearchResult = inject('circleExternalSearchResult', null)
-const externalSearchItem = computed(() => {
-  const state = externalSearchResult?.(props.item?.canonical_rjcode)
-  return state ? { ...props.item, external_search: state } : props.item
-})
+const externalSearchState = computed(() => externalSearchResult?.(props.item?.canonical_rjcode) || null)
+const externalSearchItem = computed(() => externalSearchState.value
+  ? { ...props.item, external_search: externalSearchState.value }
+  : props.item)
 
 const emit = defineEmits(['select', 'preview', 'reimport', 'image-settled', 'image-failed', 'retry-cover', 'contextmenu', 'external-search'])
 
@@ -314,14 +314,14 @@ function preventNativeShiftSelection(event) {
       </div>
       <div v-if="isBonusWork" :class="['work-bonus-flag', bonusFlagClass]" title="特典作品">
         <Gift :size="12" />
-        <span>特典</span>
+        <span>{{ item.bonus_kind === 'dmm' ? 'DMM 特典' : '特典' }}</span>
       </div>
 
       <div class="work-cover-shine" />
     </div>
 
     <div class="work-card-body">
-      <div class="work-rj">{{ displayCode }}</div>
+      <div class="work-rj">{{ displayCode }}<template v-if="item.edition_label"> · {{ item.edition_label }}</template></div>
       <div class="work-title" :title="item.title">{{ item.title || '未命名作品' }}</div>
       <slot name="meta">
         <div class="work-linked">
@@ -340,11 +340,12 @@ function preventNativeShiftSelection(event) {
             发售 {{ releaseLabel }}
           </span>
           <template v-else>
-            <span class="tag-chip" :class="item.server_owned ? 'is-primary' : 'is-danger'">{{ item.server_owned ? '已收录' : '未收录' }}</span>
+            <span class="tag-chip" :class="item.server_owned || item.covered_by_bundle ? 'is-primary' : 'is-danger'"
+              :title="item.covered_by_bundle">{{ item.covered_by_bundle ? '整合版已满足' : item.server_owned ? '已收录' : '未收录' }}</span>
             <span v-if="showOriginalSubtitleState" class="tag-chip" :class="['pending', 'incomplete'].includes(item.subtitle_target_status) ? 'is-disabled' : item.subtitle_present && !item.subtitle_missing_target_count ? 'is-subtitle' : 'is-subtitle-none'">{{ originalSubtitleLabel }}</span>
             <span v-if="item.subtitle_missing_target_count && !showOriginalSubtitleState" class="tag-chip is-subtitle-none">原作无字幕</span>
             <span class="tag-chip" :class="(item.has_downloadable_source ?? item.has_asmr_one) ? 'is-success' : 'is-disabled'">{{ (item.has_downloadable_source ?? item.has_asmr_one) ? '可下载' : '无源' }}</span>
-            <ExternalSearchSourceChips :item="externalSearchItem" @open="emit('external-search', $event)" />
+            <ExternalSearchSourceChips v-memo="[externalSearchState]" :item="externalSearchItem" :search-state="externalSearchState" @open="emit('external-search', $event)" />
           </template>
         </div>
       </slot>
@@ -420,7 +421,7 @@ function preventNativeShiftSelection(event) {
   pointer-events: none;
   transition: none;
 }
-.work-card:hover .work-cover-shine {
+.work-card:hover:where(:not([data-scroll-hover-muted])) .work-cover-shine {
   opacity: 1;
   transform: translateX(100%);
   transition: transform .6s ease, opacity .15s ease;
@@ -449,7 +450,7 @@ function preventNativeShiftSelection(event) {
   object-position: center;
   transition: transform .45s cubic-bezier(.4,0,.2,1), filter .3s ease;
 }
-.work-card:hover .work-cover {
+.work-card:hover:where(:not([data-scroll-hover-muted])) .work-cover {
   transform: scale(1.08);
 }
 .work-card.is-completion-dimmed .work-cover {
@@ -506,7 +507,7 @@ function preventNativeShiftSelection(event) {
     radial-gradient(circle at top right, color-mix(in srgb, var(--circle-tag-success, #059669) 14%, transparent), transparent 40%),
     var(--circle-work-card-bg, linear-gradient(180deg, #fbfefb 0%, #f3fbf5 100%));
 }
-.work-card.is-downloaded:hover {
+.work-card.is-downloaded:hover:where(:not([data-scroll-hover-muted])) {
   border-color: color-mix(in srgb, var(--circle-tag-success, #059669) 38%, transparent);
   box-shadow: var(--circle-work-card-hover-shadow, 0 10px 20px rgba(53, 102, 72, 0.09));
 }
@@ -516,13 +517,13 @@ function preventNativeShiftSelection(event) {
     radial-gradient(circle at top left, color-mix(in srgb, var(--circle-tag-primary, #2563eb) 12%, transparent), transparent 42%),
     var(--circle-work-card-bg, linear-gradient(180deg, #fbfcff 0%, #f5f8ff 100%));
 }
-.work-card.is-unreleased:hover {
+.work-card.is-unreleased:hover:where(:not([data-scroll-hover-muted])) {
   border-color: color-mix(in srgb, var(--circle-tag-primary, #2563eb) 42%, transparent);
   box-shadow: var(--circle-work-card-hover-shadow, 0 10px 20px rgba(38, 74, 134, 0.08));
 }
 
 /* ── hover / selected / flash ── */
-.work-card:hover {
+.work-card:hover:where(:not([data-scroll-hover-muted])) {
   transform: translateY(-3px) scale(1.012);
   border-color: var(--circle-work-card-hover-border, rgba(52, 120, 246, 0.28));
   box-shadow: var(--circle-work-card-hover-shadow, inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 14px 30px rgba(38, 74, 134, 0.12));
@@ -546,7 +547,7 @@ function preventNativeShiftSelection(event) {
   background: var(--circle-primary, #2563eb);
   pointer-events: none;
 }
-.work-card.selected:hover {
+.work-card.selected:hover:where(:not([data-scroll-hover-muted])) {
   transform: translateY(-3px) scale(1.01);
 }
 .work-card.status-flash {
@@ -676,7 +677,7 @@ function preventNativeShiftSelection(event) {
   z-index: 10;
   transition: transform .2s ease;
 }
-.work-card:hover .work-corner-flag {
+.work-card:hover:where(:not([data-scroll-hover-muted])) .work-corner-flag {
   transform: scale(1.06);
 }
 .work-corner-flag::after {
@@ -712,7 +713,7 @@ function preventNativeShiftSelection(event) {
   box-shadow: 0 2px 8px rgba(38, 74, 134, 0.08);
   transition: transform .2s cubic-bezier(.34,1.56,.64,1), border-color .2s ease, background .2s ease;
 }
-.work-card:hover .work-unreleased-flag {
+.work-card:hover:where(:not([data-scroll-hover-muted])) .work-unreleased-flag {
   transform: translateY(-1px) scale(1.03);
   border-color: color-mix(in srgb, var(--circle-tag-primary, #2563eb) 34%, transparent);
   background: color-mix(in srgb, var(--circle-surface, #ffffff) 78%, transparent);
@@ -741,7 +742,7 @@ function preventNativeShiftSelection(event) {
 .work-new-flag--below {
   top: 38px;
 }
-.work-card:hover .work-new-flag {
+.work-card:hover:where(:not([data-scroll-hover-muted])) .work-new-flag {
   transform: translateY(-1px) scale(1.03);
   border-color: color-mix(in srgb, var(--circle-tag-orange, #ea580c) 36%, transparent);
   background: color-mix(in srgb, var(--circle-tag-orange-soft, rgba(255, 248, 240, 0.62)) 88%, transparent);
@@ -773,7 +774,7 @@ function preventNativeShiftSelection(event) {
 .work-bonus-flag--double-below {
   top: 68px;
 }
-.work-card:hover .work-bonus-flag {
+.work-card:hover:where(:not([data-scroll-hover-muted])) .work-bonus-flag {
   transform: translateY(-1px) scale(1.03);
   background: color-mix(in srgb, var(--circle-tag-violet-soft, rgba(250, 245, 255, 0.9)) 96%, transparent);
 }
@@ -782,7 +783,7 @@ function preventNativeShiftSelection(event) {
   border-color: color-mix(in srgb, var(--circle-tag-orange, #f97316) 55%, transparent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--circle-tag-orange, #f97316) 12%, transparent), 0 0 22px color-mix(in srgb, var(--circle-tag-orange, #f97316) 20%, transparent);
 }
-.work-card.is-new-work:hover {
+.work-card.is-new-work:hover:where(:not([data-scroll-hover-muted])) {
   border-color: color-mix(in srgb, var(--circle-tag-orange, #f97316) 72%, transparent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--circle-tag-orange, #f97316) 16%, transparent), 0 0 30px color-mix(in srgb, var(--circle-tag-orange, #f97316) 28%, transparent);
 }
@@ -795,7 +796,7 @@ function preventNativeShiftSelection(event) {
   border-color: color-mix(in srgb, var(--circle-tag-primary, #3478f6) 45%, transparent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--circle-tag-primary, #3478f6) 10%, transparent), 0 0 18px color-mix(in srgb, var(--circle-tag-primary, #3478f6) 16%, transparent);
 }
-.work-card.is-unreleased:hover {
+.work-card.is-unreleased:hover:where(:not([data-scroll-hover-muted])) {
   border-color: color-mix(in srgb, var(--circle-tag-primary, #3478f6) 65%, transparent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--circle-tag-primary, #3478f6) 14%, transparent), 0 0 26px color-mix(in srgb, var(--circle-tag-primary, #3478f6) 22%, transparent);
 }
@@ -991,7 +992,7 @@ function preventNativeShiftSelection(event) {
   min-width: 0;
   box-sizing: border-box;
 }
-.work-card:hover .tag-chip {
+.work-card:hover:where(:not([data-scroll-hover-muted])) .tag-chip {
   transform: translateY(-1px);
 }
 .tag-chip.is-primary {

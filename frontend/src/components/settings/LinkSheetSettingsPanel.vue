@@ -2,7 +2,7 @@
   <div class="link-sheet-settings">
     <div class="sheet-toolbar sheet-import-toolbar">
       <div class="sheet-file-picker">
-        <input ref="fileInput" class="sheet-file-input" type="file" accept=".xlsx" aria-label="选择 Excel 链接表" tabindex="-1" @change="file = $event.target.files?.[0] || null" />
+        <input ref="fileInput" class="sheet-file-input" type="file" accept=".xlsx" aria-label="选择 Excel 妙蛙种子库文件" tabindex="-1" @change="file = $event.target.files?.[0] || null" />
         <button type="button" class="sheet-file-trigger" @click="fileInput?.click()"><FolderOpen :size="16" />选择文件</button>
         <span class="sheet-file-name" :class="{ 'has-file': file }" :title="file?.name || ''">
           <FileSpreadsheet v-if="file" class="sheet-file-type" :size="16" aria-hidden="true" />
@@ -10,7 +10,7 @@
         </span>
       </div>
       <StatefulButton class="sheet-action-primary" :disabled="!file" size="sm" @click="upload"><Upload :size="16" />上传并解析</StatefulButton>
-      <StatefulButton class="sheet-action-icon sheet-refresh" :show-default-icons="false" :success-hold="0" size="sm" tone="neutral" title="刷新" aria-label="刷新链接库" @click="refreshWithFeedback">
+      <StatefulButton class="sheet-action-icon sheet-refresh" :show-default-icons="false" :success-hold="0" size="sm" tone="neutral" title="刷新" aria-label="刷新妙蛙种子库" @click="refreshWithFeedback">
         <template #prefix="{ loading }"><span class="sheet-refresh-glyph" :class="{ 'sheet-refresh-spinning': loading }"><RefreshCw :size="16" /></span></template>
       </StatefulButton>
       <AppDropdown
@@ -41,8 +41,8 @@
 
     <section class="sheet-section">
       <div class="sheet-toolbar">
-        <h3>{{ batch ? '批次明细' : '当前链接库' }}</h3>
-        <input v-model="search" type="search" placeholder="RJ / 标题" aria-label="搜索链接库" @keydown.enter="loadWorks(1)" />
+        <h3>{{ batch ? '批次明细' : '当前妙蛙种子库' }}</h3>
+        <input v-model="search" type="search" placeholder="RJ / 标题" aria-label="搜索妙蛙种子库" @keydown.enter="loadWorks(1)" />
         <label v-if="batch"><input v-model="errorsOnly" type="checkbox" @change="loadWorks(1)" />仅异常</label>
         <StatefulButton class="sheet-action-quiet" size="sm" tone="neutral" @click="loadWorks(1)">查询</StatefulButton>
       </div>
@@ -210,7 +210,7 @@ const versionOptions = computed(() => {
   const entries = [...history.value]
   if (batch.value && !entries.some(entry => entry.id === batch.value.id)) entries.unshift(batch.value)
   const options = [
-    { value: '', label: '当前链接库', description: '已生效的作品清单', icon: Database },
+    { value: '', label: '当前妙蛙种子库', description: '已生效的作品清单', icon: Database },
     ...entries.map(entry => ({
       value: entry.id, label: entry.file_name, icon: FileSpreadsheet,
       description: (entry.created_at || '').replace('T', ' ').slice(0, 19),
@@ -228,7 +228,7 @@ function switchVersion({ value }) {
   return value ? openBatch(value) : showLibrary()
 }
 const changeLabels = { added: '新增', updated: '更新', unchanged: '未变', error: '异常', pending: '暂存' }
-const statisticFields = [['rows', '已读取行'], ['rj_rows', 'RJ 行'], ['files', '文件记录'], ['par2', 'PAR2'], ['added', '新增'], ['updated', '更新'], ['unchanged', '未变'], ['error', '异常'], ['skipped', '非 RJ']]
+const statisticFields = [['rows', '已读取行'], ['rj_rows', 'RJ 行'], ['files', '文件记录'], ['par2', 'PAR2'], ['added', '新增'], ['updated', '更新'], ['unchanged', '未变'], ['error', '异常'], ['skipped', '非 RJ'], ['completion_matched_works', '匹配社团作品'], ['new_downloadable_works', '预计新增可下载作品'], ['link_sheet_new_sources', '新增妙蛙种子源 RJ'], ['link_sheet_updated_sources', '更新妙蛙种子源 RJ'], ['unmatched_circle_rj', '未匹配已发布社团 RJ']]
 
 function updateBatch(next, notifyCompleted = false) {
   const wasParsing = batch.value?.id === next.id && isParsing.value
@@ -246,6 +246,7 @@ function updateBatch(next, notifyCompleted = false) {
       { label: '读取行数', value: `${count('rows')} 行 · RJ ${count('rj_rows')} · 非 RJ ${count('skipped')}` },
       { label: 'RJ 入库', value: `${count('stored_works')} / ${count('total_works')} · 重复行 ${count('duplicate_rows')}` },
       { label: '变更结果', value: `新增 ${count('added')} · 更新 ${count('updated')} · 未变 ${count('unchanged')} · 异常 ${count('error')}` },
+      { label: '社团补全对比', value: `预计新增可下载作品 ${count('new_downloadable_works')} · 新增妙蛙种子源 RJ ${count('link_sheet_new_sources')} · 更新源 RJ ${count('link_sheet_updated_sources')} · 未匹配已发布社团 RJ ${count('unmatched_circle_rj')}` },
       { label: '文件记录', value: `${count('files')} 条 · PAR2 ${count('par2')} 条` },
       { label: '解析耗时', value: `${stats.elapsed_seconds ?? '—'} 秒` },
     ],

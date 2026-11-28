@@ -16,10 +16,10 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from ..config.settings import get_config
 from ..models.database import (
@@ -47,11 +47,16 @@ from .asmr_download_service import (
 )
 from .asmr_resource_service import get_asmr_resource_service
 from .circle_download_preview import CircleDownloadPreviewMixin
+from .circle_dmm_bonus import dmm_bonus_parents, is_dmm_bonus_title
+from .circle_editions import edition_fact, language_edition_codes, normalize_edition_fact, reciprocal
 from .circle_image_cache_service import get_circle_image_cache_service
-from .dlsite_service import DLsiteWorkSummary, get_dlsite_service, with_dlsite_api_snapshot
+from .dlsite_service import (
+    DLsiteWorkSummary, get_dlsite_service, listing_audio_work_type, listing_may_have_mixed_media,
+    product_audio_work_type, product_may_have_mixed_media, with_dlsite_api_snapshot,
+)
 from .dlsite_bonus_probe_service import DLsiteBonusProbeService, get_dlsite_bonus_probe_service
 from .metadata_service import MetadataService
-from .release_dates import is_unreleased, release_date_end
+from .release_dates import is_unreleased, normalize_expected_release_date, release_date_end
 from .release_dates import is_unreleased as release_is_unreleased
 from .ttl_cache import TTLCache
 
@@ -86,6 +91,7 @@ class CircleIndexPerfTracker:
     """
     stage_ms: Dict[str, float] = field(default_factory=dict)
     counters: Dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    diagnostics: List[Dict[str, Any]] = field(default_factory=list)
     started_at_monotonic: float = field(default_factory=time.monotonic)
 
     def inc(self, key: str, amount: int = 1) -> None:
@@ -113,16 +119,31 @@ class CircleIndexPerfTracker:
         """上下文管理：``with perf.timed('phase'): ...``。"""
         return _PerfStageScope(self, stage)
 
+    def add_diagnostics(self, entries: Any, *, limit: int = 20) -> None:
+        """保留少量结构化诊断，避免把坏值或候选树无限写进任务详情。"""
+        if not entries:
+            return
+        for entry in entries:
+            if len(self.diagnostics) >= limit:
+                break
+            if isinstance(entry, dict):
+                self.diagnostics.append(dict(entry))
+            else:
+                self.diagnostics.append({"reason": str(entry)[:120]})
+
     def snapshot(self) -> Dict[str, Any]:
         """打包写入 ``index_completed.detail['perf']``。``total_ms`` 是从 tracker 实例化
         起到 snapshot 调用为止的总耗时；和外层 ``index_circle_catalog`` 自己算的
         ``duration_ms`` 不必完全相同（外层覆盖 progress callback 等额外阶段）。
         """
-        return {
+        payload = {
             "total_ms": max(0, int((time.monotonic() - self.started_at_monotonic) * 1000)),
             "stage_ms": {k: int(round(v)) for k, v in self.stage_ms.items()},
             "counters": dict(self.counters),
         }
+        if self.diagnostics:
+            payload["diagnostics"] = self.diagnostics[:20]
+        return payload
 
 
 class _PerfStageScope:
@@ -223,7 +244,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
     _COMPLETION_BUILD_LOCK_SECONDS = 12
     _COMPLETION_ALIAS_REDIS_TTL_SECONDS = 86400
     # 同名特典保留待验证候选，并按真实封面选择代表项；升级后重建历史视图缓存。
-    _COMPLETION_CACHE_SCHEMA_VERSION = 25
+    _COMPLETION_CACHE_SCHEMA_VERSION = 30
 
     def __init__(self):
         self.metadata_service = MetadataService()
@@ -236,6 +257,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         # variant / probe 是 RJ × link_type × lang 维度，量大但单条小，给较大上限。
         self._public_variant_cache: TTLCache = TTLCache(max_size=4096, ttl_seconds=3600, name="circle.public_variant")
         self._asmr_probe_cache: TTLCache = TTLCache(max_size=2048, ttl_seconds=3600, name="circle.asmr_probe")
+        self._mixed_media_audio_cache: TTLCache = TTLCache(
+            max_size=8192, ttl_seconds=86400, name="circle.mixed_media_audio",
+        )
         # metadata / canonical 单条体积大，限严些；1h TTL 足以覆盖一次社团补全流程。
         self._metadata_cache: TTLCache = TTLCache(max_size=512, ttl_seconds=3600, name="circle.metadata")
         self._completion_view_cache: TTLCache = TTLCache(max_size=128, ttl_seconds=600, name="circle.completion_view")
@@ -293,6 +317,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         # 把待写 ``(canonical_rjcode, link_rows)`` append 到这里，with 退出时一次性
         # 批量 DELETE + INSERT + COMMIT。设为 ``None`` 表示走原直写路径。
         self._canonical_write_buffer: Optional[List[Tuple[str, List[Dict[str, Any]]]]] = None
+        self._canonical_write_lock = threading.Lock()
         # ⚠ 性能修复：`_fetch_metadata_dict` 单飞锁。
         # 实测 322 件作品社团索引 ``stage_prepare_candidates`` 耗时 16 分钟，root cause 是
         # 278 个 candidate 并发 await 同一个 ~150 个 canonical 的 metadata，每个 canonical
@@ -469,7 +494,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
 
     def _completion_items_with_resources(self, scope, state):
         if self._completion_state_builder_overridden():
-            # 物化状态保存的是基础作品快照；链接库 / YAAS 属于可变来源覆盖层，
+            # 物化状态保存的是基础作品快照；妙蛙种子库 / YAAS 属于可变来源覆盖层，
             # 每次刷新或建立索引都必须从当前表状态重新装饰，不能直接返回裸 items。
             items = self._completion_prune_bonus_items(deepcopy(state['items']))
             from .resource_source_service import get_resource_source_service
@@ -963,7 +988,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             return 0
         if normalized == "self":
             return 1
-        if normalized == "original":
+        if normalized in {"original", "official_edition"}:
             return 2
         return 3
 
@@ -997,14 +1022,22 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             variants.append({
                 "rjcode": normalized_rj,
                 "link_type": str(meta.get("link_type") or ("self" if normalized_rj == fallback_rjcode else "")).strip().lower() or "self",
-                "lang": self._normalize_lang_code(meta.get("lang")),
+                "lang": str(meta.get("lang") or "").strip() if self._is_official_language_link(meta)
+                        else self._normalize_lang_code(meta.get("lang")),
+                "display_order": int(meta["display_order"]) if meta.get("display_order") is not None else 10**9,
+                "official_language": self._is_official_language_link(meta),
             })
         variants.sort(key=lambda item: (
             self._work_type_priority(item["link_type"]),
             self._lang_priority(item["lang"]),
+            item.get("display_order", 10**9),
             item["rjcode"],
         ))
         return variants
+
+    @staticmethod
+    def _is_official_language_link(meta: Dict[str, Any]) -> bool:
+        return meta.get("evidence_source") == "language_editions" and meta.get("evidence_status") == "verified"
 
     def _preferred_variant(self, canonical_info: Dict[str, Any], fallback_rjcode: str) -> Dict[str, Any]:
         variants = self._sort_linked_variants(canonical_info, fallback_rjcode)
@@ -1058,7 +1091,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         variants = self._sort_linked_variants(canonical_info, fallback_rjcode)
         allowed = [
             variant for variant in variants
-            if self._is_displayable_variant(variant.get("link_type"), variant.get("lang"))
+            if variant["official_language"] or self._is_displayable_variant(variant.get("link_type"), variant.get("lang"))
         ]
         metadata_map = metadata_map or {}
         for variant in allowed:
@@ -1175,6 +1208,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 continue
             link_type = variant.get("link_type")
             lang = variant.get("lang")
+            if variant["official_language"]:
+                public_variants.append(variant)
+                seen.add(normalized)
+                continue
             if not self._is_displayable_variant(link_type, lang):
                 continue
             normalized_variant = {
@@ -1252,6 +1289,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             normalized = self.normalize_rjcode(variant.get("rjcode"))
             if not normalized or is_unreleased((metadata_map.get(normalized) or {}).get("release_date")):
                 return None
+            if variant.get("official_language"):
+                return normalized
             async with sem:
                 ok = await self._is_public_catalog_variant(
                     normalized,
@@ -1275,6 +1314,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             ), None)
             if variant is None:
                 return None
+            if variant.get("official_language"):
+                return normalized
             async with sem:
                 ok = await self._is_public_catalog_variant(
                     normalized,
@@ -1427,11 +1468,111 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             "JPN": "日文原版",
         }
         lang_label = lang_label_map.get(normalized_lang, normalized_lang or "未标记")
+        if normalized_type == "official_edition":
+            return f"翻译作 {lang_label}" if normalized_lang not in {"", "JPN"} else "原作"
         if normalized_type in {"translation", "child_translation"}:
             return f"优先版本 {lang_label}"
         if normalized_type == "original":
             return "优先版本 原版"
         return f"优先版本 {lang_label}"
+
+    def _load_incremental_circle_members(self, circle_id: str) -> tuple[set[str], set[str], set[str]]:
+        """批量读取增量索引可复用的作品及其已确认版本成员。"""
+        db = SessionLocal()
+        try:
+            rows = db.query(CircleWork).filter(CircleWork.circle_id == circle_id).all()
+            canonicals: set[str] = set()
+            members: set[str] = set()
+            repair: set[str] = set()
+            for row in rows:
+                canonical = self.normalize_rjcode(row.canonical_rjcode)
+                if canonical:
+                    canonicals.add(canonical)
+                    members.add(canonical)
+                for value in row.linked_rjcodes or []:
+                    normalized = self.normalize_rjcode(value)
+                    if normalized:
+                        members.add(normalized)
+            if canonicals:
+                verified_links = (
+                    db.query(WorkCanonicalLink.canonical_rjcode, WorkCanonicalLink.linked_rjcode,
+                             WorkCanonicalLink.evidence_source)
+                    .filter(
+                        WorkCanonicalLink.evidence_status == "verified",
+                        WorkCanonicalLink.link_type != "bonus",
+                        WorkCanonicalLink.canonical_rjcode.in_(canonicals),
+                    )
+                    .all()
+                )
+                official_canonicals = {canonical for canonical, _, source in verified_links
+                                       if source == "language_editions"}
+                for canonical, linked, source in verified_links:
+                    normalized_canonical = self.normalize_rjcode(canonical)
+                    normalized_linked = self.normalize_rjcode(linked)
+                    if normalized_canonical:
+                        members.add(normalized_canonical)
+                    if normalized_linked:
+                        members.add(normalized_linked)
+                    if normalized_canonical != normalized_linked and normalized_linked in canonicals:
+                        repair.add(min(normalized_canonical, normalized_linked))
+                    if (normalized_canonical and normalized_canonical != normalized_linked
+                            and (source or "").startswith("link_sheet_match_")
+                            and canonical not in official_canonicals):
+                        repair.add(normalized_canonical)
+            return canonicals, members - repair, repair
+        finally:
+            db.close()
+
+    def _load_incremental_release_refresh_members(self, circle_id: str) -> set[str]:
+        """找出仍处于预售或缺少发售日的已有作品，增量索引时重新核对日期。"""
+        db = SessionLocal()
+        try:
+            rows = db.query(CircleWork).filter(CircleWork.circle_id == circle_id).all()
+            codes = {
+                self.normalize_rjcode(code)
+                for row in rows
+                for code in (row.canonical_rjcode, row.display_rjcode, *(row.linked_rjcodes or []))
+                if self.normalize_rjcode(code)
+            }
+            if not codes:
+                return set()
+            metadata = {
+                self.normalize_rjcode(row.rjcode): str(row.release_date or '').strip()
+                for row in db.query(WorkMetadata).filter(WorkMetadata.rjcode.in_(codes)).all()
+            }
+            refresh = {
+                code for code in codes
+                if not metadata.get(code) or is_unreleased(metadata.get(code))
+            }
+            cache = get_circle_image_cache_service()
+            for row in rows:
+                canonical = self.normalize_rjcode(row.canonical_rjcode)
+                cover_url = str(row.image_url or "")
+                cover_code = cache.cache_rjcode_for_url(cover_url, row.display_rjcode or canonical)
+                if cover_code and (
+                    cache.dlsite_cover_stage(cover_url) == "preview"
+                    or cache.has_preview_cover(cover_code, "card")
+                    or cache.has_preview_cover(cover_code, "list")
+                    or any(self._legacy_preview_cover_variants(
+                        cache, row, cover_code, metadata.get(cover_code) or metadata.get(canonical),
+                    ))
+                ):
+                    refresh.update(filter(None, (canonical, self.normalize_rjcode(row.display_rjcode), cover_code)))
+            return refresh
+        finally:
+            db.close()
+
+    @staticmethod
+    def _legacy_preview_cover_variants(cache, row, cover_code, release_date):
+        # 旧版可能已写入正式 URL，却没换掉发售前写入的图片。
+        if not row.created_at or not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", release_date or ""):
+            return
+        released_on = release_date_end(release_date)
+        if released_on is None or not row.created_at.date() < released_on <= date.today():
+            return
+        for variant in ("card", "list"):
+            if cache.cached_before_release(cover_code, variant, released_on):
+                yield variant
 
     def _variant_group(self, link_type: Any, lang: Any) -> Dict[str, str]:
         normalized_type = str(link_type or "").strip().lower()
@@ -1444,6 +1585,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             return {"key": "traditional", "label": "繁体优先", "short_label": "繁中"}
         if normalized_type == "original" or normalized_lang in {"", "JPN"}:
             return {"key": "original", "label": "原作优先", "short_label": "原作"}
+        if normalized_type == "official_edition":
+            return {"key": "other", "label": "翻译作", "short_label": normalized_lang}
         return {"key": "other", "label": "其他语言", "short_label": "其他"}
 
     def get_inventory_translation_search_relation(self, rjcode: str) -> Dict[str, Any]:
@@ -1483,7 +1626,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 )
                 .all()
             )
-            version_types = {"original", "translation", "child_translation"}
+            version_types = {"original", "translation", "child_translation", "official_edition"}
 
             def search_language(row: Any) -> str:
                 if str(row.link_type or "").strip().lower() not in version_types:
@@ -1533,7 +1676,15 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     continue
                 languages_by_rj.setdefault(linked_rjcode, set()).add(search_language(row))
 
-            query_group = self._variant_group("translation", query_language)
+            query_link_type = next(
+                (
+                    str(row.link_type or "").strip().lower()
+                    for row in query_rows
+                    if str(row.link_type or "").strip().lower() in version_types
+                ),
+                "translation",
+            )
+            query_group = self._variant_group(query_link_type, query_language)
             owned_rows = (
                 db.query(LibraryOwnedWork)
                 .filter(LibraryOwnedWork.canonical_rjcode.in_(canonical_rjcodes))
@@ -1734,7 +1885,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         # 都是普通 genre（コスプレ / 制服 / 凌辱…），既不含音声 marker 也不含
         # 非音声 marker。如果仅凭 cvs 非空就 return True，这种游戏会直接被
         # 社团补全索引当成音声作品收进 ``circle_works``。
-        # 兜底交给上层 ``_classify_asmr_work_candidate`` 用 DLsite ``product.work_type``
+        # 社团索引最终用 DLsite ``product.work_type``
         # 做权威判定（白名单只接受 "SOU"）。
         return False
 
@@ -1775,6 +1926,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         """返回列表模式用的小方图 URL。"""
 
         value = self._normalize_dlsite_cover_url(url, rjcode, is_unreleased=is_unreleased)
+        if get_circle_image_cache_service().dlsite_cover_stage(value) == "preview":
+            return value  # 预告图没有稳定的 _sam 路径，本地小图由卡片图生成。
         if value.startswith("https://img.dlsite.jp/resize/images2/") and "_img_main_240x240.jpg" in value:
             return value.replace("https://img.dlsite.jp/resize/images2/", "https://img.dlsite.jp/modpub/images2/").replace("_img_main_240x240.jpg", "_img_sam.jpg")
         if value.startswith("https://img.dlsite.jp/modpub/images2/") and "_img_main.jpg" in value:
@@ -1867,49 +2020,124 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         }
         return True if self._metadata_looks_like_asmr_work(metadata_like) else None
 
+    @staticmethod
+    def _circle_product_audio_type(product: Dict[str, Any]) -> Optional[bool]:
+        return product_audio_work_type(product)
+
     async def _classify_asmr_work_candidate(self, rjcode: str, metadata: Optional[Dict[str, Any]] = None) -> Optional[bool]:
+        """历史调用方可以传元数据，但标题、标签和声优不能替代商品分类。"""
         normalized = self.normalize_rjcode(rjcode)
         if not normalized:
             return False
-        # metadata 只能做快速强信号；DLsite product.work_type 一旦能拿到，必须
-        # 覆盖 metadata 里的题材弱信号。否则 ADV/RPG 游戏常见的「催眠 / 治愈 /
-        # 调教」标签会被误当成音声分类，把游戏塞进社团补全。
-        if metadata:
-            meta_result = self._metadata_looks_like_asmr_work(metadata)
-            explicit_audio_type = self._is_audio_package_text(" ".join([
-                str(metadata.get("work_name") or metadata.get("title") or ""),
-                *self._extract_text_values(metadata.get("tags")),
-                *[
-                    value
-                    for key in ("work_type", "work_category", "category", "category_name", "genre", "genre_name", "file_type", "file_format")
-                    for value in self._extract_text_values(metadata.get(key))
-                ],
-            ]))
-            if meta_result is True and explicit_audio_type:
-                return True
-            # metadata 明确不是 ASMR 时也直接返回，省去 get_product_info
-            haystack = " ".join([
-                str(metadata.get("work_name") or metadata.get("title") or "").strip().lower(),
-                *self._extract_text_values(metadata.get("tags")),
-                *self._extract_text_values(metadata.get("work_category")),
-                *self._extract_text_values(metadata.get("category")),
-                *self._extract_text_values(metadata.get("file_format")),
-            ])
-            if self._is_non_audio_package_text(haystack):
-                return False
-        try:
-            product_info = await self.dlsite_service.get_product_info(normalized)
-        except Exception:
-            product_info = None
-        product_result = self._product_looks_like_asmr_work((product_info or {}).get("product") if isinstance(product_info, dict) else None)
-        if product_result is not None:
-            return product_result
-        if metadata and self._metadata_looks_like_asmr_work(metadata):
-            return True
-        return None
+        product = await self._get_circle_candidate_product(normalized)
+        return self._circle_product_audio_type(product)
 
-    async def _is_asmr_work_candidate(self, rjcode: str, metadata: Optional[Dict[str, Any]] = None) -> bool:
-        return (await self._classify_asmr_work_candidate(rjcode, metadata)) is True
+    async def _get_circle_candidate_product(self, rjcode: str, *, refresh: bool = False) -> Dict[str, Any]:
+        try:
+            info = await self.dlsite_service.get_product_info(rjcode, **({"refresh": True} if refresh else {}))
+        except Exception:
+            logger.debug("[社团补全] 商品类型核对失败 rj=%s", rjcode, exc_info=True)
+            return {}
+        product = (info or {}).get("product")
+        if not isinstance(product, dict):
+            return {}
+        if product.get("workno") and self.normalize_rjcode(product["workno"]) != rjcode:
+            return {}
+        if info.get("fallback_used") and info.get("metadata_verification_status") != "verified":
+            return {}
+        return product
+
+    def _circle_product_release_date(self, product: Dict[str, Any], rjcode: str) -> str:
+        if self.normalize_rjcode(product.get("workno")) != rjcode:
+            return ""
+        release_date = self._completion_full_release_date(product.get("regist_date"))
+        try:
+            return date.fromisoformat(release_date).isoformat()
+        except ValueError:
+            return normalize_expected_release_date(product.get("expected_release_date"))
+
+    async def _circle_edition_candidate(self, product):
+        fact = edition_fact(product)
+        if not fact.get("kind"):
+            return {}
+        if fact["work_type"] == "MOV":
+            if fact["kind"] != "animation":
+                return {}
+            for member in fact["members"]:
+                if member["kind"] not in {"asmr", "bundle"}:
+                    continue
+                sibling = await self._get_circle_candidate_product(member["rjcode"])
+                if self._circle_product_audio_type(sibling) is True and reciprocal(fact, edition_fact(sibling)):
+                    break
+            else:
+                return {}
+        from .circle_editions import same_circle_release
+        codes = language_edition_codes(product)
+        issuers = await self.dlsite_service.language_issuers(product) if codes else {}
+        official = {code for code, identity in issuers.items() if same_circle_release(fact["maker_id"], identity)}
+        if codes and fact["rjcode"] not in official:
+            fact["language_members"] = {}
+            fact["language_codes"] = []
+        else:
+            fact["language_codes"] = [code for code in codes if code in official]
+            fact["language_members"] = {lang: code for lang, code in fact["language_members"].items() if code in official}
+        return fact
+
+    async def _expand_circle_editions(self, candidates, excluded, *, refresh=False):
+        facts = {fact["rjcode"]: fact for item in candidates
+                 if (fact := item.get("_edition_fact")) and fact.get("group_id")}
+        if not facts:
+            return
+        semaphore = asyncio.Semaphore(10)
+        present = {item["rjcode"]: item for item in candidates}
+        async def verify(code, anchors):
+            async with semaphore:
+                product = await self._get_circle_candidate_product(code, **({"refresh": True} if refresh else {}))
+                fact = await self._circle_edition_candidate(product)
+            if not fact or not any(
+                reciprocal(anchor, fact) if same_language else (
+                    anchor["kind"] == fact["kind"] and anchor["maker_id"] == fact["maker_id"]
+                    and anchor["rjcode"] in fact["language_codes"]
+                )
+                for anchor, same_language in anchors
+            ):
+                return None
+            item = {
+                "rjcode": code, "title": product.get("work_name") or "", "maker_id": fact["maker_id"],
+                "maker_name": product.get("maker_name"), "source": "dlsite",
+                "_asmr_checked": True, "_edition_fact": fact,
+            }
+            if release_date := self._circle_product_release_date(product, code):
+                item["release_date"] = release_date
+            return item
+
+        attempted = set(facts)
+        frontier = list(facts.values())
+        # 同语言兄弟与同形态翻译交叉展开；每个商品最多核验一次。
+        for _ in range(3):
+            groups = defaultdict(list)
+            for fact in frontier:
+                for entry in fact["members"]:
+                    if entry["kind"] and entry["rjcode"] not in attempted:
+                        groups[entry["rjcode"]].append((fact, True))
+                for code in fact.get("language_codes", ()):
+                    if code not in attempted:
+                        groups[code].append((fact, False))
+            if not groups:
+                break
+            attempted.update(groups)
+            frontier = []
+            for item in await asyncio.gather(*(verify(code, anchors) for code, anchors in groups.items())):
+                if not item:
+                    continue
+                code = item["rjcode"]
+                frontier.append(item["_edition_fact"])
+                excluded.discard(code)
+                if code in present:
+                    present[code].update(item)
+                else:
+                    present[code] = item
+                    candidates.append(item)
 
     def _load_cached_metadata_map(self, db, rjcodes: List[str], *, use_cache=True) -> Dict[str, Dict[str, Any]]:
         normalized_codes = []
@@ -1973,6 +2201,23 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
     def _completion_full_release_date(self, value: Any) -> str:
         normalized = str(self.dlsite_service._normalize_date_text(value) or "").strip()
         return normalized if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", normalized) else ""
+
+    @staticmethod
+    def _write_circle_index_release_dates(db, release_dates_by_rjcode: Dict[str, str]) -> None:
+        from sqlalchemy.dialects.postgresql import insert
+
+        rows = [
+            {"rjcode": code, "release_date": release_date}
+            for code, release_date in sorted(release_dates_by_rjcode.items())
+        ]
+        table = WorkMetadata.__table__
+        for start in range(0, len(rows), 500):
+            statement = insert(table).values(rows[start:start + 500])
+            db.execute(statement.on_conflict_do_update(
+                index_elements=[table.c.rjcode],
+                set_={"release_date": statement.excluded.release_date},
+                where=table.c.release_date.is_distinct_from(statement.excluded.release_date),
+            ))
 
     def _completion_persist_precise_release_date(self, rjcode: Any, release_date: str) -> None:
         normalized_rj = self.normalize_rjcode(rjcode)
@@ -2205,13 +2450,13 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
     @classmethod
     def _completion_select_bonus_variants(cls, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """优先使用已缓存的真实封面；未验证的同名 RJ 保留供后台验证。"""
-        groups: Dict[str, List[Dict[str, Any]]] = {}
-        order: List[str] = []
+        groups: Dict[Tuple[Optional[str], str], List[Dict[str, Any]]] = {}
+        order: List[Tuple[Optional[str], str]] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
             title = str(item.get("title") or "").strip()
-            base_title = re.sub(r"[_＿]\s*[0-9０-９]+\s*$", "", title).strip() or title
+            base_title = (item.get("bonus_kind"), re.sub(r"[_＿]\s*[0-9０-９]+\s*$", "", title).strip() or title)
             if base_title not in groups:
                 groups[base_title] = []
                 order.append(base_title)
@@ -2222,8 +2467,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             candidates = groups[base_title]
             candidates_with_cover = [
                 item for item in candidates
-                if item.get("cover_available") is not False
-                and not bool(item.get("cover_confirmed_missing"))
+                if item.get("bonus_kind") == "dmm" or (
+                    item.get("cover_available") is not False
+                    and not bool(item.get("cover_confirmed_missing"))
+                )
             ]
             confirmed = [item for item in candidates_with_cover if item.get("cover_confirmed_available") is True]
             pool = confirmed or candidates_with_cover
@@ -2255,7 +2502,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
     @staticmethod
     def _completion_is_bonus_without_cover(item: Dict[str, Any]) -> bool:
         """过滤已确认不存在官方封面的特典记录。"""
-        if not bool(item.get("is_bonus_work")):
+        if not bool(item.get("is_bonus_work")) or item.get("bonus_kind") == "dmm":
             return False
         return bool(item.get("cover_confirmed_missing")) or item.get("dlsite_cover_available") is False
 
@@ -2372,8 +2619,6 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             if include_dl_only or item.get("owned") or item.get("has_downloadable_source", item.get("has_asmr_one"))
         ]
         if tab_key == "missing":
-            # 缺失页只展示真正缺失的作品卡。原作已入库、只有特典缺失时，
-            # 只保留缺失特典本身，不能把已入库原作再重复展示一张。
             grouped_rows = self._completion_group_bonus_items(source_visible_items)
             rows = []
             for group in grouped_rows:
@@ -2384,11 +2629,17 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 ]
                 if not missing_members:
                     continue
-                # 原作已收录时，缺失页只保留待补的特典；整组都未收录时，
-                # 保留原作卡并把特典挂在同一组，避免本作从缺失列表中消失。
-                if any(member.get("owned") for member in members):
-                    missing_bonuses = [member for member in missing_members if member.get("is_bonus_work")]
-                    rows.extend(missing_bonuses or [member for member in missing_members if not member.get("is_bonus_work")])
+                edition_parents = {member.get("bonus_parent_rjcode") for member in members[1:]} - {None, ""}
+                if not group.get("owned") and len(edition_parents) > 1:
+                    rows.append({**group, "bonus_works": [member for member in missing_members if member is not group]})
+                elif group.get("owned"):
+                    for member in missing_members:
+                        member.pop("bonus_works", None)
+                        rows.append(member)
+                elif any(member.get("owned") for member in members):
+                    for member in missing_members:
+                        member.pop("bonus_works", None)
+                        rows.append(member)
                 else:
                     rows.append(group)
         else:
@@ -2447,96 +2698,23 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             ]
         return self._completion_apply_card_dim_state(rows)
 
-    def _completion_rj_number(self, rjcode: Any) -> Optional[int]:
-        normalized = self.normalize_rjcode(rjcode)
-        if not normalized:
-            return None
-        match = re.search(r"RJ0*(\d+)", normalized)
-        if not match:
-            return None
-        try:
-            return int(match.group(1))
-        except (TypeError, ValueError):
-            return None
-
-    def _completion_normalized_release_date(self, value: Any) -> str:
-        try:
-            return str(self.dlsite_service._normalize_date_text(value) or "").strip()
-        except Exception:
-            return str(value or "").strip()
-
     def _completion_attach_bonus_parent_codes(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        parents_by_key: Dict[Tuple[str, str], List[Tuple[int, str, Dict[str, Any]]]] = defaultdict(list)
-        parents_by_linked_code: Dict[str, List[Tuple[int, str, Dict[str, Any]]]] = defaultdict(list)
+        """仅复用实际保存的关联；同日、编号距离不能证明特典的归属。"""
+        owners = defaultdict(set)
+        for parent in items:
+            if parent.get("is_bonus_work"):
+                continue
+            code = self.normalize_rjcode(parent.get("canonical_rjcode"))
+            if code:
+                for linked in parent.get("linked_rjcodes") or ():
+                    owners[self.normalize_rjcode(linked)].add(code)
         for item in items:
-            if bool(item.get("is_bonus_work")):
+            if not item.get("is_bonus_work") or item.get("bonus_parent_rjcode"):
                 continue
-            parent_code = self.normalize_rjcode(item.get("canonical_rjcode") or item.get("display_rjcode"))
-            if not parent_code:
-                continue
-            maker_id = str(item.get("maker_id") or "").strip().upper()
-            release_date = self._completion_normalized_release_date(
-                item.get("original_release_date") or item.get("release_date")
-            )
-            if not maker_id or not release_date:
-                continue
-            parents_by_key[(maker_id, release_date)].append((
-                self._completion_rj_number(parent_code) or 10**12,
-                parent_code,
-                item,
-            ))
-            parent_codes = {
-                self.normalize_rjcode(value)
-                for value in [
-                    item.get("canonical_rjcode"),
-                    item.get("display_rjcode"),
-                    *(item.get("linked_rjcodes") or []),
-                ]
-                if self.normalize_rjcode(value)
-            }
-            for linked_code in parent_codes:
-                if linked_code != parent_code:
-                    parents_by_linked_code[linked_code].append((
-                        self._completion_rj_number(parent_code) or 10**12,
-                        parent_code,
-                        item,
-                    ))
-
-        if not parents_by_key:
-            return items
-
-        for candidates in parents_by_key.values():
-            candidates.sort(key=lambda row: (row[0], row[1]))
-
-        for item in items:
-            if not bool(item.get("is_bonus_work")) or item.get("bonus_parent_rjcode"):
-                continue
-            own_codes = self._completion_bonus_own_codes(item)
-            own_codes.add(self.normalize_rjcode(item.get("canonical_rjcode")))
-            linked_parents = [
-                candidate
-                for own_code in own_codes
-                if own_code
-                for candidate in parents_by_linked_code.get(own_code, [])
-            ]
-            if linked_parents:
-                linked_parents.sort(key=lambda row: (row[0], row[1]))
-                item["bonus_parent_rjcode"] = linked_parents[0][1]
-                continue
-            maker_id = str(item.get("maker_id") or "").strip().upper()
-            release_date = self._completion_normalized_release_date(item.get("release_date"))
-            if not maker_id or not release_date:
-                continue
-            bonus_number = self._completion_rj_number(item.get("display_rjcode") or item.get("canonical_rjcode"))
-            candidates: List[Tuple[int, str, Dict[str, Any]]] = []
-            for parent_number, parent_code, parent_item in parents_by_key.get((maker_id, release_date), []):
-                if parent_code in own_codes:
-                    continue
-                distance = abs(parent_number - bonus_number) if bonus_number is not None and parent_number < 10**12 else 10**12
-                candidates.append((distance, parent_code, parent_item))
-            if candidates:
-                candidates.sort(key=lambda row: (row[0], row[1]))
-                item["bonus_parent_rjcode"] = candidates[0][1]
+            own = self._completion_bonus_own_codes(item)
+            parents = {parent for code in own for parent in owners.get(code, ())} - own
+            if len(parents) == 1:
+                item["bonus_parent_rjcode"] = parents.pop()
         return items
 
     def _completion_apply_explicit_bonus_parent_codes(
@@ -2544,7 +2722,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         items: List[Dict[str, Any]],
         link_rows: Iterable[WorkCanonicalLink],
     ) -> List[Dict[str, Any]]:
-        explicit_candidates: Dict[str, List[Tuple[datetime, str]]] = defaultdict(list)
+        explicit_candidates: Dict[str, List[Tuple[int, datetime, str]]] = defaultdict(list)
         fallback_time = datetime.max
         for row in link_rows or []:
             if str(getattr(row, "link_type", "") or "").strip().lower() != "bonus":
@@ -2554,16 +2732,22 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             if not parent or not bonus or parent == bonus:
                 continue
             created_at = getattr(row, "created_at", None)
-            explicit_candidates[bonus].append((created_at if isinstance(created_at, datetime) else fallback_time, parent))
+            source = str(getattr(row, "evidence_source", "") or "")
+            verified = getattr(row, "evidence_status", "") == "verified"
+            curated = source.startswith("link_sheet_match_") or source in {
+                "whisp_official_title", "dlsite_edition_bonus_order",
+            }
+            priority = 0 if verified and curated else 1 if verified else 2
+            explicit_candidates[bonus].append((priority, created_at if isinstance(created_at, datetime) else fallback_time, parent))
 
         explicit_parents: Dict[str, str] = {}
         for bonus, candidates in explicit_candidates.items():
-            candidates.sort(key=lambda value: (value[0], value[1]))
-            explicit_parents[bonus] = candidates[0][1]
-            distinct_parents = {parent for _, parent in candidates}
+            candidates.sort()
+            explicit_parents[bonus] = candidates[0][2]
+            distinct_parents = {parent for _, _, parent in candidates}
             if len(distinct_parents) > 1:
                 logger.warning(
-                    "[社团补全] 特典存在多个显式父作品，按最早关系展示 bonus=%s parents=%s selected=%s",
+                    "[社团补全] 特典存在多个显式父作品，按证据优先级展示 bonus=%s parents=%s selected=%s",
                     bonus,
                     sorted(distinct_parents),
                     explicit_parents[bonus],
@@ -2587,7 +2771,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
     ) -> None:
         bonus_parent_codes: Set[str] = set()
         for item in items:
-            if not bool(item.get("is_bonus_work")):
+            if not bool(item.get("is_bonus_work")) or item.get("bonus_kind") == "dmm":
                 continue
             own_codes = self._completion_bonus_own_codes(item)
             explicit_parent = self.normalize_rjcode(item.get("bonus_parent_rjcode"))
@@ -2623,13 +2807,38 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         include_source_compare: bool = False,
         include_heavy_fields: bool = False,
         now_local_for_view: Optional[datetime] = None,
+        inventory_languages: Optional[Dict[str, str]] = None,
+        matched_owned_codes: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         stored_display_rjcode = self.normalize_rjcode(row.display_rjcode) or self.normalize_rjcode(row.canonical_rjcode)
         linked_rjcodes = list(row.linked_rjcodes or [stored_display_rjcode or row.canonical_rjcode])
+        facts = [normalize_edition_fact(fact) for fact in (getattr(row, "edition_facts", None) or [])
+                 if not fact.get("bonus")]
+        link_map = link_map_by_canonical.get(row.canonical_rjcode) or {}
+        display_link = link_map.get(stored_display_rjcode) or {}
+        use_original_display = (
+            not row.is_bonus_work and stored_display_rjcode != row.canonical_rjcode
+            and self._is_third_party_translation_link(display_link)
+        )
+        if use_original_display:
+            stored_display_rjcode = row.canonical_rjcode
+        official_fact = next((fact for fact in facts if fact.get("rjcode") == row.canonical_rjcode), {})
+        languages = official_fact.get("language_members") or {}
+        if inventory_languages is None and languages.get("JPN") == row.canonical_rjcode:
+            inventory_languages = {code: lang for lang, code in languages.items()}
+        if not row.is_bonus_work and inventory_languages:
+            linked_rjcodes = list(dict.fromkeys([*linked_rjcodes, *inventory_languages]))
+            link_map = {**link_map, **{
+                code: {**(link_map.get(code) or {
+                    "link_type": "original" if lang == "JPN" else "translation",
+                    "evidence_source": "language_editions", "evidence_status": "verified",
+                }), "lang": lang}
+                for code, lang in inventory_languages.items() if lang
+            }}
         canonical_info = {
             "canonical_rjcode": row.canonical_rjcode,
             "linked_rjcodes": linked_rjcodes,
-            "link_map": link_map_by_canonical.get(row.canonical_rjcode) or {},
+            "link_map": link_map,
         }
         metadata_map = {
             code: metadata_map_all[code]
@@ -2661,7 +2870,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             )
             if stored_display_rjcode and stored_display_rjcode not in linked_rjcodes:
                 linked_rjcodes.append(stored_display_rjcode)
-        title = str(row.title or "").strip()
+        title = "" if use_original_display else str(row.title or "").strip()
         if not title:
             title = str((metadata_map.get(stored_display_rjcode) or {}).get("work_name") or "").strip()
         release_date = str((metadata_map.get(stored_display_rjcode) or {}).get("release_date") or "").strip()
@@ -2688,7 +2897,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 metadata_map,
             )
         preferred_group = self._variant_group(preferred_variant.get("link_type"), preferred_variant.get("lang"))
-        local_owned_rjcodes = self._actual_owned_rjcodes(owned_row)
+        local_owned_rjcodes = matched_owned_codes if matched_owned_codes is not None else self._actual_owned_rjcodes(owned_row)
         normalized_local_owned_rjcodes: List[str] = []
         for candidate in local_owned_rjcodes:
             normalized_candidate = self.normalize_rjcode(candidate)
@@ -2766,7 +2975,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             # 字段为空不能证明官方 CDN 无图，必须交给封面缓存实际验证。
             if verification_status == "verified":
                 dlsite_cover_available = True if metadata_cover_url else None
-        if is_bonus_work:
+        if is_bonus_work or use_original_display:
             # 历史索引会把原作封面残留在特典行；没有特典 cover_url 时由自身 RJ
             # 推导 CDN 地址，不能继续沿用原作图。
             cover_source_url = metadata_cover_url
@@ -2844,7 +3053,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 *[
                     variant["rjcode"]
                     for variant in self._sort_linked_variants(view_canonical_info, stored_display_rjcode)
-                    if self._is_displayable_variant(variant.get("link_type"), variant.get("lang"))
+                    if (variant["official_language"] or self._is_displayable_variant(
+                        variant.get("link_type"), variant.get("lang")
+                    ))
                     and self._variant_group(variant.get("link_type"), variant.get("lang"))["key"] != "original"
                     and str((metadata_map.get(variant["rjcode"]) or {}).get("work_name") or "").strip()
                 ],
@@ -2912,6 +3123,37 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         }
         if is_bonus_work:
             item["resource_probe_rjcodes"] = [stored_display_rjcode]
+        fact = next((value for value in facts if value.get("rjcode") == stored_display_rjcode), None) or next(iter(facts), {})
+        if fact:
+            item.update(edition_facts=facts, edition_kind=fact["kind"], edition_label=fact.get("label"),
+                        edition_members=fact.get("members", []), work_type=fact["work_type"])
+            if fact["work_type"] == "MOV":
+                item.update(has_asmr_one=False, asmr_available_rjcode="", download_plan=None,
+                            subtitle_translation_rjcodes=[], resource_probe_rjcodes=[])
+        if not is_bonus_work:
+            if fact:
+                item["edition_variants"] = [
+                    variant for variant in self._sort_linked_variants(view_canonical_info, stored_display_rjcode)
+                    if variant["rjcode"] == row.canonical_rjcode or variant["official_language"]
+                ]
+            else:
+                # 菜单只展示同社团发行的语言商品；一般翻译关系仅用于库存和资源匹配。
+                translations = {
+                    code: link for code, link in link_map.items()
+                    if code != row.canonical_rjcode
+                    and self._is_official_language_link(link)
+                    and link.get("lang")
+                }
+                if translations:
+                    canonical = row.canonical_rjcode
+                    item["language_variants"] = self._sort_linked_variants({
+                        "canonical_rjcode": canonical,
+                        "linked_rjcodes": list(translations),
+                        "link_map": {
+                            canonical: {**link_map.get(canonical, {}), "link_type": "original"},
+                            **translations,
+                        },
+                    }, stored_display_rjcode)
         item["__release_timestamp"] = self._completion_release_timestamp(item)
         if include_source_compare:
             item["source_compare"] = source_compare
@@ -2984,8 +3226,55 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         self._completion_store_state_cache(state_key, state)
         return deepcopy(state)
 
+    def _completion_inventory_languages(self, row, links, *, is_bonus):
+        canonical = row.canonical_rjcode
+        if is_bonus:
+            return {canonical: ""}
+        facts = {
+            fact["rjcode"]: normalize_edition_fact(fact)
+            for fact in (row.edition_facts or ()) if fact.get("rjcode") and not fact.get("bonus")
+        }
+        anchor = facts.get(canonical)
+        siblings = {member["rjcode"] for member in (anchor or {}).get("members", ())
+                    if member["rjcode"] != canonical}
+        languages = {canonical: (anchor or {}).get("lang", "") if anchor else ""}
+        for code, link in links.items():
+            if (code not in siblings and link["link_type"] in {"translation", "child_translation"}
+                    and (not anchor or code not in facts or facts[code].get("kind") == anchor.get("kind"))):
+                languages[code] = link["lang"]
+        if anchor:
+            official = anchor.get("language_members") or {}
+            if canonical in official.values():
+                languages.update({code: lang for lang, code in official.items() if code not in siblings})
+            # 旧快照只有 language_codes 时，用双方发行事实核对同一形态。
+            for code in anchor.get("language_codes") or ():
+                other = facts.get(code)
+                if (other and code not in siblings and anchor.get("kind")
+                        and other.get("kind") == anchor.get("kind")
+                        and other.get("maker_id") == anchor.get("maker_id")
+                        and canonical in (other.get("language_codes") or ())):
+                    languages[code] = other.get("lang", "")
+        return languages
+
+    @staticmethod
+    def _is_third_party_translation_link(link):
+        return (link.get("link_type") in {"translation", "child_translation"}
+                and link.get("evidence_status") == "verified"
+                and link.get("evidence_source") == "translation_info")
+
+    def _completion_duplicate_translation_codes(self, works, links, is_bonus):
+        # 只折叠同一社团内有唯一已验证原作的译作行；不按标题、语言或库存目录猜关系。
+        originals = {row.canonical_rjcode for row in works if not is_bonus[row.canonical_rjcode]}
+        parents = defaultdict(set)
+        for parent, variants in links.items():
+            for code, link in variants.items():
+                if code != parent and code in originals and self._is_third_party_translation_link(link):
+                    parents[code].add(parent)
+        return {code for code, candidates in parents.items()
+                if len(candidates) == 1 and (parent := next(iter(candidates))) in originals and parent not in parents}
+
     def _build_completion_view_state_uncached(self, circle_id_or_query: str, *, db=None, as_of=None,
-                                             source_codes=None, cover_facts=None) -> Dict[str, Any]:
+                                             source_codes=None, cover_facts=None, paid_bonus_parents=None) -> Dict[str, Any]:
         state_key = str(circle_id_or_query or "").strip()
         owns_session = db is None
         db = db if db is not None else SessionLocal()
@@ -3003,20 +3292,15 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 works = [SimpleNamespace(**{column.key: getattr(row, column.key)
                                             for column in CircleWork.__table__.columns}) for row in works]
             work_canonical_rjcodes = [row.canonical_rjcode for row in works if str(row.canonical_rjcode or "").strip()]
-            owned_rows = (
-                {
-                    row.canonical_rjcode: row
-                    for row in db.query(LibraryOwnedWork)
-                    .filter(LibraryOwnedWork.canonical_rjcode.in_(work_canonical_rjcodes))
-                    .all()
-                }
-                if work_canonical_rjcodes else {}
-            )
             link_rows = (
                 db.query(WorkCanonicalLink)
                 .filter(
                     WorkCanonicalLink.evidence_status == "verified",
-                    WorkCanonicalLink.canonical_rjcode.in_(work_canonical_rjcodes),
+                    or_(
+                        WorkCanonicalLink.canonical_rjcode.in_(work_canonical_rjcodes),
+                        WorkCanonicalLink.link_type.in_(("bonus", "translation", "child_translation"))
+                        & WorkCanonicalLink.linked_rjcode.in_(work_canonical_rjcodes),
+                    ),
                 )
                 .all()
                 if works else []
@@ -3044,10 +3328,70 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 }
             link_map_by_canonical: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
             for link_row in link_rows:
+                if link_row.link_type == "bonus":
+                    continue
                 link_map_by_canonical[str(link_row.canonical_rjcode or "")][str(link_row.linked_rjcode or "")] = {
                     "link_type": str(link_row.link_type or ""),
                     "lang": str(link_row.lang or ""),
+                    "evidence_source": link_row.evidence_source,
+                    "evidence_status": link_row.evidence_status,
                 }
+            inventory_languages = {}
+            is_bonus_by_work = {}
+            paid_bonus_codes = {row.canonical_rjcode for row in works if is_dmm_bonus_title(row.title)}
+            for row in works:
+                is_bonus = (row.is_bonus_work or row.canonical_rjcode in paid_bonus_codes
+                            or self.normalize_rjcode(row.canonical_rjcode) in confirmed_bonus_rjcodes)
+                is_bonus_by_work[row.canonical_rjcode] = is_bonus
+                inventory_languages[row.canonical_rjcode] = self._completion_inventory_languages(
+                    row, link_map_by_canonical.get(row.canonical_rjcode, {}), is_bonus=is_bonus,
+                )
+            duplicate_translations = self._completion_duplicate_translation_codes(works, link_map_by_canonical, is_bonus_by_work)
+
+            # 库存快照是实际拥有版本的事实来源。旧数据可能没有把翻译 RJ
+            # 写入 work_canonical_links / linked_rjcodes，但仍归属于同一个
+            # canonical_rjcode；物化时必须把这些真实 RJ 纳入命中候选。
+            owned_inventory_rows = (
+                db.query(LibraryOwnedWork)
+                .filter(LibraryOwnedWork.canonical_rjcode.in_(
+                    [row.canonical_rjcode for row in works
+                     if not is_bonus_by_work[row.canonical_rjcode]]
+                ))
+                .all()
+                if works else []
+            )
+            for owned_row in owned_inventory_rows:
+                canonical = self.normalize_rjcode(owned_row.canonical_rjcode)
+                if not canonical or canonical not in inventory_languages:
+                    continue
+                for owned_code in self._actual_owned_rjcodes(owned_row):
+                    normalized_owned = self.normalize_rjcode(owned_code)
+                    if normalized_owned and normalized_owned != canonical:
+                        inventory_languages[canonical].setdefault(normalized_owned, "")
+
+            inventory_keys = {code for languages in inventory_languages.values() for code in languages}
+            owned_rows = {
+                owned.canonical_rjcode: (owned, self._actual_owned_rjcodes(owned))
+                for owned in db.query(LibraryOwnedWork)
+                .filter(LibraryOwnedWork.canonical_rjcode.in_(inventory_keys))
+            } if inventory_keys else {}
+            owned_by_work = {}
+            for row in works:
+                canonical = row.canonical_rjcode
+                languages = inventory_languages[canonical]
+                primary, matched = None, []
+                for code in languages:
+                    if code not in owned_rows:
+                        continue
+                    owned, actual = owned_rows[code]
+                    matches = [actual_code for actual_code in actual if actual_code in languages]
+                    if code == canonical and not matches and (is_bonus_by_work[canonical] or not actual):
+                        # 特典沿用独立的精确校验；旧库存可能没有任何可解析的 RJ。
+                        primary = owned
+                    if matches:
+                        primary = primary or owned
+                        matched.extend(matches)
+                owned_by_work[canonical] = (primary, list(dict.fromkeys(matched)))
             metadata_lookup_rjcodes: List[str] = []
             metadata_lookup_seen: Set[str] = set()
             for row in works:
@@ -3056,6 +3400,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     row.display_rjcode,
                     *(row.linked_rjcodes or []),
                     *(link_map_by_canonical.get(str(row.canonical_rjcode or ""), {}).keys()),
+                    *inventory_languages[row.canonical_rjcode],
                 ]:
                     normalized_candidate = self.normalize_rjcode(candidate)
                     if normalized_candidate and normalized_candidate not in metadata_lookup_seen:
@@ -3070,13 +3415,15 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         image_cache_service = get_circle_image_cache_service()
         now_local_for_view = as_of or get_local_now()
         for row in works:
-            if self.normalize_rjcode(row.canonical_rjcode) in confirmed_bonus_rjcodes:
+            if is_bonus_by_work[row.canonical_rjcode]:
                 row.is_bonus_work = True
         items = [
             self._build_completion_item(
                 catalog=catalog,
                 row=row,
-                owned_row=owned_rows.get(row.canonical_rjcode),
+                owned_row=owned_by_work[row.canonical_rjcode][0],
+                matched_owned_codes=None if row.is_bonus_work else owned_by_work[row.canonical_rjcode][1],
+                inventory_languages=inventory_languages[row.canonical_rjcode],
                 link_map_by_canonical=link_map_by_canonical,
                 metadata_map_all=metadata_map_all,
                 local_download_session_map=local_download_session_map,
@@ -3087,8 +3434,21 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 now_local_for_view=now_local_for_view,
             )
             for row in works
+            if row.canonical_rjcode not in duplicate_translations
+            and "dlsite_edition_bonus_review" not in (row.source_mask or "").split(",")
         ]
         items = self._completion_apply_explicit_bonus_parent_codes(items, link_rows)
+        if paid_bonus_codes:
+            if paid_bonus_parents is None:
+                paid_bonus_parents = dmm_bonus_parents(works)
+            for item in items:
+                code = item["canonical_rjcode"]
+                if code not in paid_bonus_codes:
+                    continue
+                item["bonus_kind"] = "dmm"
+                if not item.get("bonus_parent_rjcode") and (parent := paid_bonus_parents.get(code)):
+                    item["bonus_parent_rjcode"] = parent
+                    item["bonus_parent_from_dmm_title"] = True
         items = self._completion_attach_bonus_parent_codes(items)
         bonus_codes = [item["display_rjcode"] for item in items if item.get("is_bonus_work")]
         if cover_facts is None:
@@ -3118,8 +3478,13 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         return state
 
     def _completion_summary_from_items(self, catalog: Any, items: List[Dict[str, Any]], *, visible_items: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        from .circle_completion_presentation import completion_bonus_inventory_scope
+
         visible = items if visible_items is None else visible_items
-        owned_items = [item for item in items if item.get("owned")]
+        hidden_bonuses, _ = completion_bonus_inventory_scope(items)
+        scoped = [item for item in items if item.get("canonical_rjcode") not in hidden_bonuses]
+        visible = [item for item in visible if item.get("canonical_rjcode") not in hidden_bonuses]
+        owned_items = [item for item in scoped if item.get("owned")]
         compare_missing = [
             item for item in items
             if not item.get("server_owned") and not item.get("has_dlsite") and not item.get("has_downloadable_source", item.get("has_asmr_one"))
@@ -3140,9 +3505,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             "local_owned_count": sum(1 for item in items if item.get("local_owned")),
             "server_owned_count": sum(1 for item in items if item.get("server_owned")),
             "owned_count": sum(1 for item in items if item.get("owned")),
-            "missing_count": sum(1 for item in items if not item.get("owned")),
-            "downloadable_count": sum(1 for item in items if not item.get("owned") and item.get("has_downloadable_source", item.get("has_asmr_one"))),
-            "dl_only_count": sum(1 for item in items if not item.get("owned") and not item.get("has_downloadable_source", item.get("has_asmr_one"))),
+            "missing_count": sum(1 for item in scoped if not item.get("owned")),
+            "downloadable_count": sum(1 for item in scoped if not item.get("owned") and item.get("has_downloadable_source", item.get("has_asmr_one"))),
+            "dl_only_count": sum(1 for item in scoped if not item.get("owned") and not item.get("has_downloadable_source", item.get("has_asmr_one"))),
             "dl_count": sum(1 for item in items if item.get("has_dlsite")),
             "filtered_count": len(visible),
             "total_works": len(items),
@@ -3168,11 +3533,11 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             },
             "status_filter_counts": {
                 "missing": {
-                    key: sum(1 for item in items if self._is_preferred_missing_completion_item(item) and self._completion_item_matches_status_filter(item, key))
+                    key: sum(1 for item in scoped if self._is_preferred_missing_completion_item(item) and self._completion_item_matches_status_filter(item, key))
                     for key in ["repairable", "downloadable", "missing", "no_source", "has_early_bonus", "no_early_bonus"]
                 },
                 "owned": {
-                    key: sum(1 for item in items if item.get("owned") and self._completion_item_matches_status_filter(item, key))
+                    key: sum(1 for item in owned_items if self._completion_item_matches_status_filter(item, key))
                     for key in ["repairable", "downloadable", "missing", "no_source", "has_early_bonus", "no_early_bonus"]
                 },
             },
@@ -3191,7 +3556,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             # 否则 missing_count 会大于列表实际可见数量。
             return True
         group_key = str(preferred_variant.get("group_key") or "original").strip()
-        return group_key in {"original", "simplified", "traditional", ""}
+        return bool(item.get("edition_members") or preferred_variant.get("official_language")) or group_key in {
+            "original", "simplified", "traditional", "",
+        }
 
     def _filter_completion_items_for_tab(
         self,
@@ -3490,10 +3857,18 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     return None
                 catalog = state["catalog"]
                 items = self._completion_items_with_resources(circle_id_or_query, state)
+                from .circle_completion_presentation import completion_bonus_inventory_scope
+                hidden_bonuses, bonus_options = completion_bonus_inventory_scope(items)
+                candidates = [
+                    {**item, "bonus_download_options": bonus_options[item["canonical_rjcode"]]}
+                    if item["canonical_rjcode"] in bonus_options else item
+                    for item in items
+                    if tab_key == "compare" or item["canonical_rjcode"] not in hidden_bonuses
+                ]
                 if card_mode and tab_key in {"missing", "owned"}:
                     with measure_stage("filter_ms"):
                         grouped_filtered = self._filter_completion_items_for_card_tab(
-                            items,
+                            candidates,
                             tab=tab_key,
                             include_dl_only=include_dl_only,
                             status_filters=normalized_filters,
@@ -3510,7 +3885,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 else:
                     with measure_stage("filter_ms"):
                         filtered = self._filter_completion_items_for_tab(
-                            items,
+                            candidates,
                             tab=tab,
                             include_dl_only=include_dl_only,
                             status_filters=normalized_filters,
@@ -3883,29 +4258,33 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         compare_filter: str = "all",
         search: str = "",
         sort: str = "updated_desc",
+        view_mode: str = "list",
     ) -> Dict[str, Any]:
         if not self._completion_state_builder_overridden():
             scope = await self._resolve_completion_scope(circle_id_or_query)
             return await asyncio.to_thread(self._read_published_completion, scope, "locate", rjcode=rjcode,
                 tab=tab, page_size=page_size, include_dl_only=include_dl_only, status_filters=status_filters,
-                owned_filter=owned_filter, compare_filter=compare_filter, search=search, sort=sort)
+                owned_filter=owned_filter, compare_filter=compare_filter, search=search, sort=sort, view_mode=view_mode)
         state = await self._get_completion_view_state(circle_id_or_query)
         catalog = state["catalog"]
         items = state["items"]
         tab_key = str(tab or "missing").strip().lower()
         normalized_filters = self._completion_status_filters(status_filters)
-        filtered = self._filter_completion_items_for_tab(
-            items,
-            tab=tab_key,
-            include_dl_only=include_dl_only,
-            status_filters=normalized_filters,
-            owned_filter=owned_filter,
-            compare_filter=compare_filter,
-            search=search,
-        )
-        filtered = self._sort_completion_items(filtered, sort)
-        if tab_key in {"missing", "owned"}:
-            filtered = self._completion_group_bonus_items([dict(item) for item in filtered])
+        if str(view_mode or "").strip().lower() == "card" and tab_key in {"missing", "owned"}:
+            filtered = self._filter_completion_items_for_card_tab(
+                items, tab=tab_key, include_dl_only=include_dl_only,
+                status_filters=normalized_filters, owned_filter=owned_filter, search=search,
+            )
+            filtered = self._sort_completion_items(filtered, sort)
+        else:
+            filtered = self._filter_completion_items_for_tab(
+                items, tab=tab_key, include_dl_only=include_dl_only,
+                status_filters=normalized_filters, owned_filter=owned_filter,
+                compare_filter=compare_filter, search=search,
+            )
+            filtered = self._sort_completion_items(filtered, sort)
+            if tab_key in {"missing", "owned"}:
+                filtered = self._completion_group_bonus_items([dict(item) for item in filtered])
         safe_page_size = max(1, min(200, int(page_size or 10)))
         matched_index = -1
         matched_item: Optional[Dict[str, Any]] = None
@@ -4076,6 +4455,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     "circle_name": catalog.circle_name or circle_id,
                     "canonical_rjcode": canonical,
                     "display_rjcode": display_rjcode,
+                    "requested_rjcode": normalized_rj,
                     "title": title or display_rjcode or canonical,
                     "linked_rjcodes": list(work.linked_rjcodes or []),
                     "image_url": local_cover_url or normalized_cover,
@@ -4316,6 +4696,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             link_map_by_canonical: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
             lookup_codes = set()
             for link in links:
+                if link.link_type == "bonus":
+                    continue
                 canonical = self.normalize_rjcode(link.canonical_rjcode)
                 linked = self.normalize_rjcode(link.linked_rjcode)
                 if not canonical or not linked:
@@ -4323,6 +4705,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 link_map_by_canonical[canonical][linked] = {
                     "link_type": str(link.link_type or ""),
                     "lang": str(link.lang or ""),
+                    "evidence_source": link.evidence_source,
+                    "evidence_status": link.evidence_status,
                 }
                 lookup_codes.add(linked)
             for row in rows:
@@ -4395,7 +4779,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 group = {"key": "traditional", "label": "繁体优先", "short_label": "繁中"}
         return {
             "rjcode": normalized,
-            "lang": self._normalize_lang_code(meta.get("lang")),
+            "lang": (str(meta.get("lang") or "").strip() if self._is_official_language_link(meta)
+                     else self._normalize_lang_code(meta.get("lang"))),
             "link_type": str(meta.get("link_type") or ("original" if normalized == canonical else "")).strip().lower(),
             "group_key": group["key"],
             "group_label": group["label"],
@@ -4430,7 +4815,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             return server_primary
         if owned_rjcodes:
             return owned_rjcodes[0]
-        return canonical or ""
+        return ""
 
     def _actual_owned_rjcodes(self, owned_row: Optional[LibraryOwnedWork]) -> List[str]:
         """优先从真实库存路径恢复 RJ，兼容旧快照曾把整条关联链写进 owned_rjcodes。"""
@@ -4835,8 +5220,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
 
         return normalized_circle_id
 
-    @contextlib.contextmanager
-    def _canonical_buffered_writes(self):
+    @contextlib.asynccontextmanager
+    async def _canonical_buffered_writes(self, perf=None):
         """wave1 等批量 ``resolve_canonical_rj`` 场景里把"逐 RJ commit"合并为一次 bulk commit。
 
         ⚠ 性能优化（wave1 16-19 分 → 预期 < 5 分）：
@@ -4862,13 +5247,14 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             buffer = self._canonical_write_buffer or []
             self._canonical_write_buffer = None
             if succeeded and buffer:
-                try:
-                    self._flush_canonical_write_buffer(buffer)
-                except Exception:
-                    logger.warning(
-                        "[社团补全·snapshot] wave1 批量 flush canonical writes 失败 size=%d",
-                        len(buffer), exc_info=True,
-                    )
+                with perf.timed("stage_canonical_commit") if perf else contextlib.nullcontext():
+                    result = await asyncio.to_thread(self._flush_canonical_write_buffer, buffer)
+                if perf and isinstance(result, dict):
+                    perf.inc("canonical_groups_committed", int(result.get("groups_committed") or 0))
+                    perf.inc("canonical_rows_committed", int(result.get("rows_committed") or 0))
+                    perf.inc("canonical_groups_rejected", int(result.get("groups_rejected") or 0))
+                    perf.inc("canonical_rows_rejected", int(result.get("rows_rejected") or 0))
+                    perf.add_diagnostics(result.get("rejected") or [])
 
     def _flush_canonical_write_buffer(
         self, buffer: List[Tuple[str, List[Dict[str, Any]]]]
@@ -4881,14 +5267,80 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         """
         if not buffer:
             return
+        def _sample(value: Any) -> str:
+            text = repr(value)
+            return text if len(text) <= 120 else text[:117] + "..."
+
+        def _valid_rj(value: Any) -> bool:
+            normalized = self.normalize_rjcode(value)
+            return bool(re.fullmatch(r"[RVB]J(?:\d{6}|\d{8})", normalized))
+
+        def _validate_group(canonical: Any, link_rows: Any) -> tuple[str, List[Dict[str, Any]], Optional[str]]:
+            normalized_canonical = self.normalize_rjcode(canonical)
+            if not _valid_rj(normalized_canonical):
+                return "", [], f"canonical_rjcode 无效: {_sample(canonical)}"
+            if not isinstance(link_rows, list) or not link_rows:
+                return "", [], "关联组为空"
+            validated: List[Dict[str, Any]] = []
+            for index, raw in enumerate(link_rows):
+                if not isinstance(raw, dict):
+                    return "", [], f"第 {index} 行不是对象: {_sample(raw)}"
+                linked = self.normalize_rjcode(raw.get("linked_rjcode"))
+                if not _valid_rj(linked):
+                    return "", [], f"linked_rjcode 无效: {_sample(raw.get('linked_rjcode'))}"
+                fields = {
+                    "link_type": (raw.get("link_type") or "linked", 20),
+                    "lang": (raw.get("lang") or "", 20),
+                    "evidence_source": (raw.get("evidence_source") or "unknown", 80),
+                    "evidence_status": (raw.get("evidence_status") or "unverified", 30),
+                }
+                normalized_row = {
+                    "linked_rjcode": linked,
+                    "link_type": str(fields["link_type"][0]).strip(),
+                    "lang": str(fields["lang"][0]).strip(),
+                    "evidence_source": str(fields["evidence_source"][0]).strip(),
+                    "evidence_status": str(fields["evidence_status"][0]).strip().lower(),
+                }
+                for field_name, (value, limit) in fields.items():
+                    if len(str(value).strip()) > limit:
+                        return "", [], (
+                            f"{field_name} 超过 varchar({limit}): "
+                            f"{_sample(value)}"
+                        )
+                validated.append(normalized_row)
+            return normalized_canonical, validated, None
+
         # 去重：同一个 canonical_rjcode 可能被多个 RJ 解析出来，留最后一份覆盖
         latest_by_canonical: Dict[str, List[Dict[str, Any]]] = {}
+        rejected_groups: List[Dict[str, Any]] = []
+        rejected_rows = 0
         for canonical, link_rows in buffer:
-            if not canonical:
+            normalized_canonical, validated_rows, reason = _validate_group(canonical, link_rows)
+            if reason:
+                rejected_rows += len(link_rows) if isinstance(link_rows, list) else 1
+                rejected_groups.append({
+                    "canonical_rjcode": _sample(canonical),
+                    "reason": reason,
+                })
                 continue
-            latest_by_canonical[canonical] = link_rows
+            latest_by_canonical[normalized_canonical] = validated_rows
         if not latest_by_canonical:
-            return
+            # 所有组都坏时也不抛出“成功”，而是返回可观测的部分完成结果。
+            # 这样已有可信关系不会被删除，任务详情能列出每个坏组的字段和值样本；
+            # 数据库连接/事务错误仍在下方原样抛出，不能伪报成功。
+            return {
+                "groups_committed": 0,
+                "rows_committed": 0,
+                "groups_rejected": len(rejected_groups),
+                "rows_rejected": rejected_rows,
+                "rejected": rejected_groups[:20],
+            }
+        for rejected in rejected_groups:
+            logger.error(
+                "[社团补全·canonical_commit] 跳过坏作品组 canonical=%s reason=%s",
+                rejected["canonical_rjcode"],
+                rejected["reason"],
+            )
         all_canonical_codes: Set[str] = set(latest_by_canonical.keys())
         all_linked_codes: Set[str] = set()
         for link_rows in latest_by_canonical.values():
@@ -4916,13 +5368,20 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                         id=str(uuid.uuid4()),
                         canonical_rjcode=canonical,
                         linked_rjcode=linked,
-                        link_type=row.get("link_type") or "linked",
-                        lang=row.get("lang") or "",
-                        evidence_source=row.get("evidence_source") or "unknown",
-                        evidence_status=row.get("evidence_status") or "unverified",
+                        link_type=row["link_type"],
+                        lang=row["lang"],
+                        evidence_source=row["evidence_source"],
+                        evidence_status=row["evidence_status"],
                         cached_at=now,
                     ))
             db.commit()
+            return {
+                "groups_committed": len(latest_by_canonical),
+                "rows_committed": sum(len(rows) for rows in latest_by_canonical.values()),
+                "groups_rejected": len(rejected_groups),
+                "rows_rejected": rejected_rows,
+                "rejected": rejected_groups[:20],
+            }
         except Exception:
             db.rollback()
             raise
@@ -4968,9 +5427,6 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             jpn = [c["rjcode"] for c in candidates if c["lang"] in {"JPN", "JA", "JP"}]
             if jpn:
                 return sorted(jpn, key=_rj_sort_key)[0]
-            all_codes = [c["rjcode"] for c in candidates]
-            if all_codes:
-                return sorted(all_codes, key=_rj_sort_key)[0]
             return self.normalize_rjcode(fallback_rj)
 
         db = SessionLocal()
@@ -5021,6 +5477,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                         "lang": row.lang,
                         "evidence_source": row.evidence_source or "",
                         "evidence_status": row.evidence_status or "unverified",
+                        "display_order": getattr(row, "display_order", None),
                     }
                     for row in rows
                     if self.normalize_rjcode(row.linked_rjcode)
@@ -5052,6 +5509,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             match = re.search(r"RJ(\d+)", normalized)
             return (int(match.group(1)) if match else 10**12, normalized)
 
+        def _strict_link_rjcode(value: Any) -> str:
+            normalized = self.normalize_rjcode(value)
+            return normalized if re.fullmatch(r"[RVB]J(?:\d{6}|\d{8})", normalized) else ""
+
         def _select_canonical_from_link_rows(rows: List[Any], fallback_rj: str) -> str:
             """从一组关联链里选稳定 canonical。
 
@@ -5060,7 +5521,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             选择顺序固定为：original > JPN > 最小 RJ，保证缺 original 标记时仍能
             全链路折到同一个 canonical。
             """
-            normalized_fallback = self.normalize_rjcode(fallback_rj)
+            normalized_fallback = _strict_link_rjcode(fallback_rj) or normalized_rj
             candidates = []
             for row in rows:
                 if isinstance(row, dict):
@@ -5072,13 +5533,23 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     link_type = getattr(row, "link_type", "")
                     lang = getattr(row, "lang", "")
                 candidates.append({
-                    "rjcode": self.normalize_rjcode(linked_rjcode),
+                    "rjcode": _strict_link_rjcode(linked_rjcode),
                     "link_type": str(link_type or "").strip().lower(),
                     "lang": self._normalize_lang_code(lang),
                 })
             candidates = [item for item in candidates if item["rjcode"]]
-            original = [item["rjcode"] for item in candidates if item["link_type"] == "original"]
+            original = [
+                item["rjcode"] for item in candidates
+                if item["link_type"] == "original"
+                or (item["link_type"] == "official_edition" and item["lang"] == "JPN")
+            ]
             if original:
+                original_jpn = [
+                    item["rjcode"] for item in candidates
+                    if item["link_type"] == "original" and item["lang"] in {"JPN", "JA", "JP"}
+                ]
+                if original_jpn:
+                    return sorted(original_jpn, key=_rj_sort_key)[0]
                 return sorted(original, key=_rj_sort_key)[0]
             jpn = [item["rjcode"] for item in candidates if item["lang"] in {"JPN", "JA", "JP"}]
             if jpn:
@@ -5090,6 +5561,13 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
 
         def build_canonical_payload(rows: List[Any], fallback_rj: str) -> Dict[str, Any]:
             canonical = _select_canonical_from_link_rows(rows, fallback_rj)
+            # 旧缓存可能只有翻译边，没有 canonical 自身那一行。
+            anchors = {_strict_link_rjcode(row.canonical_rjcode) for row in rows}
+            if len(anchors) == 1 and "" not in anchors and not any(
+                row.link_type == "original" or self._normalize_lang_code(row.lang) == "JPN"
+                for row in rows
+            ):
+                canonical = next(iter(anchors))
             linked = sorted({self.normalize_rjcode(row.linked_rjcode) for row in rows if self.normalize_rjcode(row.linked_rjcode)}, key=_rj_sort_key)
             return {
                 "canonical_rjcode": canonical,
@@ -5111,8 +5589,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         # 进入 buffered 模式的调用方典型语义是"强刷场景，cached_rows 反正不用"或
         # "wave1 预热已经填好 memory cache"，多查一次 DB 只是同步阻塞 event loop。
         # 非 buffered 路径保持原行为：先看 DB cache，命中且非强刷时短路 return。
-        cached_rows: List[Any] = []
-        if self._canonical_write_buffer is None:
+        def read_cached_payload():
             db = SessionLocal()
             try:
                 cached_rows = (
@@ -5148,15 +5625,20 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                             )
                             .all()
                         )
-                    payload = build_canonical_payload(cached_rows, normalized_rj)
-                    for linked_rjcode in payload.get("linked_rjcodes") or [normalized_rj]:
-                        normalized_linked = self.normalize_rjcode(linked_rjcode)
-                        if normalized_linked:
-                            self._canonical_cache[normalized_linked] = payload
-                    self._canonical_cache[normalized_rj] = payload
-                    return payload
+                    return build_canonical_payload(cached_rows, normalized_rj)
+                return None
             finally:
                 db.close()
+
+        if self._canonical_write_buffer is None and not refresh:
+            payload = await asyncio.to_thread(read_cached_payload)
+            if payload is not None:
+                for linked_rjcode in payload.get("linked_rjcodes") or [normalized_rj]:
+                    normalized_linked = self.normalize_rjcode(linked_rjcode)
+                    if normalized_linked:
+                        self._canonical_cache[normalized_linked] = payload
+                self._canonical_cache[normalized_rj] = payload
+                return payload
 
         linked_map: Dict[str, Any] = {}
         try:
@@ -5173,8 +5655,12 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         link_rows: List[Dict[str, str]] = []
         if linked_map:
             for linked_rj, linked_work in linked_map.items():
-                linked_rj_norm = self.normalize_rjcode(linked_rj)
+                linked_rj_norm = _strict_link_rjcode(linked_rj)
                 if not linked_rj_norm:
+                    logger.warning(
+                        "[社团补全] 跳过关联链中的无效 RJ: source=%s value=%r",
+                        normalized_rj, linked_rj,
+                    )
                     continue
                 work_type = str(getattr(linked_work, "work_type", "") or "linked").strip() or "linked"
                 lang = str(getattr(linked_work, "lang", "") or "").strip()
@@ -5186,12 +5672,13 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 ).strip().lower()
                 if evidence_status != "verified" or work_type.lower() == "bonus":
                     continue
-                if work_type == "original":
+                if work_type in {"original", "official_edition"} and self._normalize_lang_code(lang) == "JPN":
                     canonical_rjcode = linked_rj_norm
                 link_rows.append({
                     "linked_rjcode": linked_rj_norm,
                     "link_type": work_type,
                     "lang": lang,
+                    "display_order": int(getattr(linked_work, "display_order", 10**9)),
                     "evidence_source": evidence_source,
                     "evidence_status": evidence_status,
                 })
@@ -5212,8 +5699,12 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     recovered_rows: List[Dict[str, str]] = []
                     recovered_canonical = cached_canonical
                     for linked_rj, linked_work in recovered_linked_map.items():
-                        linked_rj_norm = self.normalize_rjcode(linked_rj)
+                        linked_rj_norm = _strict_link_rjcode(linked_rj)
                         if not linked_rj_norm:
+                            logger.warning(
+                                "[社团补全] 跳过恢复关联链中的无效 RJ: source=%s value=%r",
+                                normalized_rj, linked_rj,
+                            )
                             continue
                         work_type = str(getattr(linked_work, "work_type", "") or "linked").strip() or "linked"
                         lang = str(getattr(linked_work, "lang", "") or "").strip()
@@ -5225,12 +5716,13 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                         ).strip().lower()
                         if evidence_status != "verified" or work_type.lower() == "bonus":
                             continue
-                        if work_type == "original":
+                        if work_type in {"original", "official_edition"} and self._normalize_lang_code(lang) == "JPN":
                             recovered_canonical = linked_rj_norm
                         recovered_rows.append({
                             "linked_rjcode": linked_rj_norm,
                             "link_type": work_type,
                             "lang": lang,
+                            "display_order": int(getattr(linked_work, "display_order", 10**9) or 10**9),
                             "evidence_source": evidence_source,
                             "evidence_status": evidence_status,
                         })
@@ -5260,7 +5752,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         # 但 buffered 模式下 ``_flush_canonical_write_buffer`` 一次性 DELETE 所有
         # 相关 canonical / linked，再统一 INSERT，逻辑上等价。同时 wave1 批量场景里
         # 多个 RJ 解析同一 chain 时本来就会算出一致的 link_rows，overlap 合并的收益微乎其微。
-        if self._canonical_write_buffer is None:
+        def merge_overlapping_links(canonical_rjcode, link_rows):
             db = SessionLocal()
             try:
                 overlap_codes = [row["linked_rjcode"] for row in link_rows if row.get("linked_rjcode")]
@@ -5291,6 +5783,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                                     "linked_rjcode": linked,
                                     "link_type": str(existing.link_type or ""),
                                     "lang": str(existing.lang or ""),
+                                    "display_order": 10**9,
                                     "evidence_source": str(existing.evidence_source or ""),
                                     "evidence_status": str(existing.evidence_status or ""),
                                 }
@@ -5298,6 +5791,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                         canonical_rjcode = _select_canonical_from_link_rows(link_rows, canonical_rjcode)
             finally:
                 db.close()
+            return canonical_rjcode, link_rows
 
         # ⚠ 性能优化：buffered 模式下把 Block 3 的 DELETE + INSERT + COMMIT
         # append 到 ``_canonical_write_buffer``，由 ``_flush_canonical_write_buffer``
@@ -5306,30 +5800,39 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         if self._canonical_write_buffer is not None:
             self._canonical_write_buffer.append((canonical_rjcode, list(link_rows)))
         else:
-            db = SessionLocal()
-            try:
-                db.query(WorkCanonicalLink).filter(
-                    WorkCanonicalLink.link_type != "bonus",
-                    (WorkCanonicalLink.canonical_rjcode == canonical_rjcode)
-                    | (WorkCanonicalLink.linked_rjcode.in_([row["linked_rjcode"] for row in link_rows]))
-                ).delete(synchronize_session=False)
-                for row in link_rows:
-                    db.add(WorkCanonicalLink(
-                        id=str(uuid.uuid4()),
-                        canonical_rjcode=canonical_rjcode,
-                        linked_rjcode=row["linked_rjcode"],
-                        link_type=row["link_type"],
-                        lang=row["lang"],
-                        evidence_source=row.get("evidence_source") or "unknown",
-                        evidence_status=row.get("evidence_status") or "unverified",
-                        cached_at=datetime.now(),
-                    ))
-                db.commit()
-            except Exception:
-                db.rollback()
-                logger.warning("[社团补全] 写入 canonical 链失败 %s", normalized_rj, exc_info=True)
-            finally:
-                db.close()
+            def persist_links():
+                with self._canonical_write_lock:
+                    merged_canonical, merged_rows = merge_overlapping_links(canonical_rjcode, link_rows)
+                    write_links(merged_canonical, merged_rows)
+                    return merged_canonical, merged_rows
+
+            def write_links(canonical_rjcode, link_rows):
+                db = SessionLocal()
+                try:
+                    db.query(WorkCanonicalLink).filter(
+                        WorkCanonicalLink.link_type != "bonus",
+                        (WorkCanonicalLink.canonical_rjcode == canonical_rjcode)
+                        | (WorkCanonicalLink.linked_rjcode.in_([row["linked_rjcode"] for row in link_rows]))
+                    ).delete(synchronize_session=False)
+                    for row in link_rows:
+                        db.add(WorkCanonicalLink(
+                            id=str(uuid.uuid4()),
+                            canonical_rjcode=canonical_rjcode,
+                            linked_rjcode=row["linked_rjcode"],
+                            link_type=row["link_type"],
+                            lang=row["lang"],
+                            evidence_source=row.get("evidence_source") or "unknown",
+                            evidence_status=row.get("evidence_status") or "unverified",
+                            cached_at=datetime.now(),
+                        ))
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    logger.warning("[社团补全] 写入 canonical 链失败 %s", normalized_rj, exc_info=True)
+                finally:
+                    db.close()
+
+            canonical_rjcode, link_rows = await asyncio.to_thread(persist_links)
 
         payload = {
             "canonical_rjcode": canonical_rjcode,
@@ -5340,6 +5843,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     "lang": row["lang"],
                     "evidence_source": row.get("evidence_source") or "",
                     "evidence_status": row.get("evidence_status") or "unverified",
+                    "display_order": row.get("display_order", 10**9),
                 }
                 for row in link_rows
             },
@@ -5360,6 +5864,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             if not isinstance(payload, dict) or not payload:
                 return True
             title = str(payload.get("work_name") or payload.get("title") or "").strip()
+            if not title:
+                return True
             tags = self._extract_text_values(payload.get("tags"))
             categories: List[str] = []
             for key in ("work_type", "work_category", "category", "category_name", "genre", "genre_name", "file_type", "file_format"):
@@ -5407,18 +5913,17 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
 
         try:
             if not refresh:
-                db = SessionLocal()
-                try:
-                    cached = db.query(WorkMetadata).filter(WorkMetadata.rjcode == normalized_rj).first()
-                    if cached:
-                        payload = cached.to_dict()
-                        if not _is_placeholder_metadata(payload):
-                            self._metadata_cache[normalized_rj] = payload
-                            if future is not None and not future.done():
-                                future.set_result(payload)
-                            return payload
-                finally:
-                    db.close()
+                def read_cached_metadata():
+                    with SessionLocal() as db:
+                        cached = db.query(WorkMetadata).filter(WorkMetadata.rjcode == normalized_rj).first()
+                        return cached.to_dict() if cached else None
+
+                payload = await asyncio.to_thread(read_cached_metadata)
+                if not _is_placeholder_metadata(payload):
+                    self._metadata_cache[normalized_rj] = payload
+                    if future is not None and not future.done():
+                        future.set_result(payload)
+                    return payload
             fake_task = type("FakeTask", (), {"task_metadata": {"rjcode": normalized_rj}, "rjcode": normalized_rj, "update_progress": lambda *args, **kwargs: None})()
             payload = await self.metadata_service.fetch(normalized_rj, fake_task, force_refresh=refresh)
             self._metadata_cache[normalized_rj] = dict(payload or {})
@@ -5440,10 +5945,13 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         *,
         maker_id: str = "",
         force_refresh: bool = False,
+        enqueue_probes: bool = True,
         progress_callback: Optional[Callable[[int, str], None]] = None,
         cancel_callback: Optional[Callable[[], bool]] = None,
         perf: Optional[CircleIndexPerfTracker] = None,
         discovery_catalogs: Optional[Dict[str, Dict[str, Dict]]] = None,
+        repair_members: Optional[Set[str]] = None,
+        non_audio_codes: Optional[Set[str]] = None,
     ) -> CircleCompletionSnapshot:
         """Phase 1：一次性批量预取所有外部数据，Phase 2 纯本地聚合不再触网。
 
@@ -5472,6 +5980,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
           ``CancelledError``，避免 prefetch 跑完才退出。
         """
         snapshot = CircleCompletionSnapshot()
+        non_audio_codes = non_audio_codes or set()
 
         def ensure_not_cancelled() -> None:
             if cancel_callback and cancel_callback():
@@ -5489,7 +5998,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         seen: Set[str] = set()
         for rj in candidate_rjcodes or []:
             normalized = self.normalize_rjcode(rj)
-            if normalized and normalized not in seen:
+            if normalized and normalized not in seen and normalized not in non_audio_codes:
                 seen.add(normalized)
                 snapshot.candidate_rjcodes.append(normalized)
 
@@ -5536,13 +6045,15 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             "[社团补全·snapshot] wave1 批量预热 _canonical_cache: rj=%d cache_warmed=%d force_refresh=%s",
             len(snapshot.candidate_rjcodes), warmed, force_refresh,
         )
-        initial_payloads = [payload for code in snapshot.candidate_rjcodes
-                            if (payload := self._canonical_cache.get(code)) is not None] if force_refresh else []
-        stale_payload_ids = {id(payload) for payload in initial_payloads}
+        repair_members = set(repair_members or ()) & set(snapshot.candidate_rjcodes)
+        initial_payloads = {
+            code: self._canonical_cache.get(code)
+            for code in (snapshot.candidate_rjcodes if force_refresh else repair_members)
+        }
 
         def reusable_chain(code):
             payload = self._canonical_cache.get(code)
-            return payload if payload is not None and id(payload) not in stale_payload_ids else None
+            return payload if payload is not None and payload is not initial_payloads.get(code) else None
 
         async def prefetch_dlsite(rj: str) -> Tuple[str, str, Set[str], Dict[str, Any]]:
             """返回 ``(原始 rj, canonical rj, 链上所有 rj 的集合, canonical_info)``。
@@ -5586,7 +6097,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     return rj, canonical, related, cached_payload
                 chain_t0 = time.monotonic()
                 try:
-                    canonical_info = await self.resolve_canonical_rj(rj, refresh=force_refresh) or {}
+                    canonical_info = await self.resolve_canonical_rj(
+                        rj, refresh=force_refresh or rj in repair_members,
+                    ) or {}
                 except Exception:
                     logger.debug("[社团补全·snapshot] resolve_canonical_rj 失败 rj=%s", rj, exc_info=True)
                 chain_ms = int((time.monotonic() - chain_t0) * 1000)
@@ -5630,7 +6143,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         # with 退出时一次批量落库。587 次数据库写入串行 → 1 次，
         # 同步 DB IO 不再独占 event loop，wave1_sem=20 才能真正发挥 20 并发。
         wave1_ctx = perf.timed("stage_snapshot_wave1_dlsite_chains") if perf else contextlib.nullcontext()
-        with self._canonical_buffered_writes():
+        async with self._canonical_buffered_writes(perf):
             with wave1_ctx:
                 try:
                     for future in asyncio.as_completed(wave1_tasks):
@@ -5653,7 +6166,25 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                             task.cancel()
                     raise
 
-            # 记录批量 flush 大小（with 块退出时 _canonical_buffered_writes 才真正 flush）
+            # 重验未确认完整官方组时保留旧关系，并让下轮增量仍能补验。
+            rejected_repairs = {
+                result[0] for result in wave1_raw if not isinstance(result, BaseException)
+                and result[0] in repair_members
+                and sum(meta.get("evidence_status") == "verified"
+                        for meta in (result[3].get("link_map") or {}).values()) < 2
+            }
+            if rejected_repairs and self._canonical_write_buffer is not None:
+                self._canonical_write_buffer[:] = [
+                    (canonical, rows) for canonical, rows in self._canonical_write_buffer
+                    if canonical not in rejected_repairs
+                    and not any(row.get("linked_rjcode") in rejected_repairs for row in rows)
+                ]
+            for code in rejected_repairs:
+                self._canonical_cache.pop(code, None)
+            if perf and rejected_repairs:
+                perf.inc("incremental_repair_pending", len(rejected_repairs))
+                perf.add_diagnostics({"rjcode": code, "reason": "未确认官方语言版关系"}
+                                     for code in sorted(rejected_repairs))
             if perf and self._canonical_write_buffer is not None:
                 perf.inc("wave1_canonical_writes_buffered", len(self._canonical_write_buffer))
 
@@ -5663,11 +6194,26 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         canonical_to_chain: Dict[str, Set[str]] = {}
         rj_to_canonical: Dict[str, str] = {}
         canonical_info_by_canonical: Dict[str, Dict[str, Any]] = {}
+        rejected_non_audio_chains = set()
         for result in wave1_raw:
             if isinstance(result, BaseException):
                 logger.debug("[社团补全·snapshot] Wave 1 任务抛异常: %s", result)
                 continue
             rj, canonical, related, canonical_info = result
+            if rj in rejected_repairs:
+                continue
+            if canonical in non_audio_codes:
+                rejected_non_audio_chains.add(rj)
+                continue
+            if related & non_audio_codes:
+                related = related - non_audio_codes
+                canonical_info = {
+                    **canonical_info,
+                    "linked_rjcodes": [code for code in canonical_info.get("linked_rjcodes") or []
+                                       if self.normalize_rjcode(code) not in non_audio_codes],
+                    "link_map": {code: meta for code, meta in (canonical_info.get("link_map") or {}).items()
+                                 if self.normalize_rjcode(code) not in non_audio_codes},
+                }
             canonical_to_chain.setdefault(canonical, set()).update(related)
             canonical_to_chain[canonical].add(canonical)
             rj_to_canonical[rj] = canonical
@@ -5682,8 +6228,13 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             if not existing_info or len(new_links or {}) > len(existing_links or {}):
                 canonical_info_by_canonical[canonical] = canonical_info or {}
 
+        rejected_candidates = rejected_repairs | rejected_non_audio_chains
+        if perf:
+            perf.inc("snapshot_non_audio_canonical_excluded", len(rejected_non_audio_chains))
         # 把 candidate 自身也兜底填进映射，避免 Wave 1 全军覆没时下游 KeyError
         for rj in snapshot.candidate_rjcodes:
+            if rj in rejected_candidates:
+                continue
             if rj not in rj_to_canonical:
                 rj_to_canonical[rj] = rj
                 canonical_to_chain.setdefault(rj, set()).add(rj)
@@ -5693,6 +6244,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             canonical: sorted(chain) for canonical, chain in canonical_to_chain.items()
         }
         snapshot.canonical_info_by_canonical = canonical_info_by_canonical
+        snapshot.candidate_rjcodes = [rj for rj in snapshot.candidate_rjcodes if rj not in rejected_candidates]
 
         # 全 RJ 集合 = 所有链路的并集
         all_rjcodes_set: Set[str] = set()
@@ -5700,6 +6252,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             all_rjcodes_set.update(chain)
         all_rjcodes_set.update(snapshot.candidate_rjcodes)
         snapshot.all_rjcodes = sorted(all_rjcodes_set)
+        if not snapshot.all_rjcodes:
+            return snapshot
 
         unique_canonicals = sorted(canonical_to_chain.keys())
         def load_unreleased_codes():
@@ -5710,9 +6264,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     ).all() if is_unreleased(row.release_date)
                 }
         unreleased_codes = await asyncio.to_thread(load_unreleased_codes)
-        from .resource_source_service import get_resource_source_service
-        await asyncio.to_thread(get_resource_source_service().enqueue_codes,
-                                set(snapshot.all_rjcodes) - unreleased_codes, refresh=force_refresh)
+        if enqueue_probes:
+            from .resource_source_service import get_resource_source_service
+            await asyncio.to_thread(get_resource_source_service().enqueue_codes,
+                                    set(snapshot.all_rjcodes) - unreleased_codes, refresh=force_refresh)
 
         # 用本次官方 product 响应确认作品归属；只有归属明确且目录完整，才允许目录缺失短路。
         maker_reader = getattr(self.dlsite_service, "index_product_makers", None)
@@ -6400,7 +6955,15 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         *,
         progress_callback: Optional[Callable[..., None]] = None,
         perf: Optional[CircleIndexPerfTracker] = None,
+        load_reusable_members: Optional[Callable[[str], Awaitable[set[str]]]] = None,
+        refresh_codes: Optional[Set[str]] = None,
+        non_audio_codes: Optional[Set[str]] = None,
+        unchecked_codes: Optional[Set[str]] = None,
+        force_refresh: bool = False,
     ) -> List[Dict[str, Any]]:
+        non_audio_codes = non_audio_codes if non_audio_codes is not None else set()
+        unchecked_codes = unchecked_codes if unchecked_codes is not None else set()
+        refresh_codes = refresh_codes or set()
         normalized_maker_id = str(maker_id or "").strip().upper()
         if not normalized_maker_id:
             normalized_query = self.normalize_circle_name(circle_query)
@@ -6624,135 +7187,70 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 )
 
         candidates: List[Dict[str, Any]] = []
-        # ⚠ P2 回归修复：列表 chip 判 False 时**不再硬过滤**。
-        # 之前的版本会把 ``is_probably_audio is False`` 直接 ``continue`` 跳过，
-        # 但 ``_classify_listing_summary_audio`` 的"非音声判定常量集合"对 ETC / GAM /
-        # 标题里出现"漫画/动画/CG"等关键词的纯音声特典会误杀，导致 RaRo 这种 322
-        # 件作品社团索引出来只剩 ~200 件。
-        #
-        # 新策略：
-        # - chip = True  → 加速路径：``get_product_info`` 轻量校验，跳过完整 metadata
-        # - chip = False → **降级为弱信号 hint**，仍走完整 fallback；不丢作品
-        # - chip = None  → 完整 fallback（旧行为）
-        #
-        # 性能上仍能享受 chip = True 的加速比，最差情况只是退回旧行为，绝不会丢作品。
-        pre_filtered_summaries: List[DLsiteWorkSummary] = list(dlsite_summaries)
-        listing_non_audio_hint = 0
-        for summary in dlsite_summaries:
-            if summary.is_probably_audio is False:
-                listing_non_audio_hint += 1
-                if perf:
-                    perf.inc("dlsite_listing_non_audio_hint")
-                logger.debug(
-                    "[社团补全·summary] 列表层提示非音声（仅作 hint，仍走 metadata 校验）rj=%s reason=%s",
-                    summary.workno, summary.classification_reason,
-                )
+        listing_types = {summary.workno: listing_audio_work_type(summary) for summary in dlsite_summaries}
+        listing_excluded = {code for code, is_audio in listing_types.items() if is_audio is False}
+        non_audio_codes.update(listing_excluded)
+        pre_filtered_summaries = [summary for summary in dlsite_summaries if summary.workno not in listing_excluded]
         if perf:
             perf.inc("dlsite_summary_total_raw", len(dlsite_summaries))
-            perf.inc(
-                "dlsite_summary_audio_candidates",
-                sum(1 for s in pre_filtered_summaries if s.is_probably_audio is True),
-            )
-            perf.inc(
-                "dlsite_summary_unknown",
-                sum(1 for s in pre_filtered_summaries if s.is_probably_audio is None),
-            )
-            perf.inc(
-                "dlsite_summary_listing_non_audio_hint",
-                listing_non_audio_hint,
-            )
-
-        if listing_non_audio_hint and progress_callback:
-            progress_callback(
-                45,
-                f"列表层提示 {listing_non_audio_hint} 件可能非音声（仍走 metadata 校验）",
-                dlsite_profile_total=len(dlsite_summaries),
-                dlsite_listing_non_audio_hint=listing_non_audio_hint,
-                dlsite_source_mode=source_mode,
-                dlsite_failure_reason=" / ".join(failure_messages),
-            )
+            perf.inc("dlsite_listing_non_audio_excluded", len(listing_excluded))
 
         total_summaries = max(1, len(pre_filtered_summaries))
         semaphore = asyncio.Semaphore(10)
+        reusable_members = (
+            await load_reusable_members(normalized_maker_id)
+            if load_reusable_members and normalized_maker_id and profile_rjcodes else set()
+        )
 
         async def fetch_candidate(summary: DLsiteWorkSummary) -> Optional[Dict[str, Any]]:
             rjcode = summary.workno
             is_from_profile = rjcode in profile_rjcodes
             listing_label = summary.is_probably_audio  # True / False / None
+            mixed_media = listing_may_have_mixed_media(summary)
+            cached_audio = self._mixed_media_audio_cache.get(rjcode) if mixed_media and not force_refresh else None
+            if cached_audio is False and listing_types[rjcode] is not True:
+                non_audio_codes.add(rjcode)
+                return None
+            if (
+                is_from_profile and rjcode in reusable_members
+                and rjcode not in refresh_codes
+                and (not mixed_media or cached_audio is True or listing_types[rjcode] is True)
+                and self._normalize_maker_id(summary.maker_id) in {"", normalized_maker_id}
+            ):
+                if perf:
+                    perf.inc("dlsite_listing_members_reused")
+                return {
+                    "rjcode": rjcode, "title": summary.title,
+                    "maker_id": normalized_maker_id, "maker_name": summary.maker_name or circle_query,
+                    "source": "dlsite", "_asmr_checked": True,
+                }
             async with semaphore:
-                meta: Dict[str, Any]
-                product_payload: Optional[Dict[str, Any]] = None
-
-                if listing_label is True:
-                    # 列表 chip 已经判定为音声。只做轻量 product.json 校验，
-                    # 拿到 maker_id / maker_name 等关键字段；不走 _fetch_metadata_dict
-                    # 的完整链路（含 product/info/ajax 特典字段）。
-                    try:
-                        product_info = await self.dlsite_service.get_product_info(rjcode)
-                    except Exception:
-                        product_info = None
-                    product_payload = dict((product_info or {}).get("product") or {})
-                    if perf:
-                        perf.inc("dlsite_summary_light_verifications")
-                    if product_payload:
-                        # 列表 chip 只是候选提示；product.json 的 work_type 才是作品形态权威值。
-                        # 游戏 / CG 等内容可能因作品卡片标签带有音声词而被 chip 误标为音声。
-                        if self._product_looks_like_asmr_work(product_payload) is False:
-                            if perf:
-                                perf.inc("dlsite_non_audio_filtered_after_metadata")
-                            return None
-                        image_main = product_payload.get("image_main") if isinstance(product_payload.get("image_main"), dict) else {}
-                        cover_url = ""
-                        if isinstance(image_main, dict):
-                            cover_url = str(image_main.get("url") or "")
-                        meta = {
-                            "rjcode": rjcode,
-                            "work_name": product_payload.get("work_name") or summary.title or "",
-                            "maker_id": product_payload.get("maker_id") or summary.maker_id or "",
-                            "maker_name": product_payload.get("maker_name") or summary.maker_name or "",
-                            "cover_url": cover_url or summary.cover_url,
-                            "price_text": product_payload.get("price") or "",
-                            "release_date": product_payload.get("regist_date") or "",
-                        }
-                    else:
-                        # product.json 失败：退化到旧的 metadata 链路，保留旧鲁棒性。
-                        if perf:
-                            perf.inc("dlsite_summary_light_verification_misses")
-                        try:
-                            meta = await self._fetch_metadata_dict(rjcode)
-                        except Exception:
-                            meta = {"rjcode": rjcode}
-                else:
-                    # listing_label is None（不确定）或 False（提示非音声但 hint 不可靠）：
-                    # 都走旧完整链路，由 ``_is_non_audio_package_text`` + 下方
-                    # ``_classify_asmr_work_candidate`` 兜底判定，避免漏作品。
-                    if perf:
-                        if listing_label is False:
-                            perf.inc("dlsite_summary_fallback_after_non_audio_hint")
-                        else:
-                            perf.inc("dlsite_summary_fallback_full_metadata")
-                    try:
-                        meta = await self._fetch_metadata_dict(rjcode)
-                    except Exception:
-                        meta = {"rjcode": rjcode}
-                    if self._is_non_audio_package_text(" ".join([
-                        str(meta.get("work_name") or meta.get("title") or ""),
-                        *self._extract_text_values(meta.get("tags")),
-                        *self._extract_text_values(meta.get("work_category")),
-                        *self._extract_text_values(meta.get("category")),
-                        *self._extract_text_values(meta.get("file_format")),
-                    ])):
-                        if perf:
-                            perf.inc("dlsite_non_audio_filtered_after_metadata")
-                        return None
-                    asmr_classification = await self._classify_asmr_work_candidate(rjcode, meta)
-                    # maker 主页会列出同社团全部作品，游戏/漫画也在里面。不能因为
-                    # 来源可信就放行；必须被 DLsite product 判成 SOU，或 metadata
-                    # 自身有明确音声/ASMR 信号。
-                    if asmr_classification is not True:
-                        if perf:
-                            perf.inc("dlsite_non_audio_filtered_after_metadata")
-                        return None
+                product = await self._get_circle_candidate_product(
+                    rjcode, refresh=force_refresh or rjcode in refresh_codes
+                )
+            if perf:
+                perf.inc("dlsite_summary_light_verifications")
+            official_type = self._circle_product_audio_type(product)
+            fact = await self._circle_edition_candidate(product)
+            if fact.get("work_type") == "MOV":
+                official_type = True
+            if product_may_have_mixed_media(product) and official_type is not None:
+                self._mixed_media_audio_cache[rjcode] = official_type
+            if official_type is False:
+                non_audio_codes.add(rjcode)
+                return None
+            if listing_types[rjcode] is not True and official_type is not True:
+                unchecked_codes.add(rjcode)
+                return None
+            image_main = product.get("image_main") if isinstance(product.get("image_main"), dict) else {}
+            meta = {
+                "work_name": product.get("work_name") or summary.title,
+                "maker_id": product.get("maker_id") or summary.maker_id,
+                "maker_name": product.get("maker_name") or summary.maker_name,
+                "cover_url": image_main.get("url") or summary.cover_url,
+                "price_text": product.get("price") or "",
+                "release_date": product.get("regist_date") or summary.release_date,
+            }
 
             candidate_maker_id = self._normalize_maker_id(meta.get("maker_id") or summary.maker_id)
             if normalized_maker_id:
@@ -6775,22 +7273,24 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     return None
                 if not self._circle_name_loose_match(circle_query, maker_name):
                     return None
-            release_date = str(meta.get("release_date") or "")
+            release_date = self._circle_product_release_date(product, rjcode)
             return {
                 "rjcode": rjcode,
                 "title": meta.get("work_name") or summary.title or "",
                 "maker_id": meta.get("maker_id") or summary.maker_id or normalized_maker_id or "",
                 "maker_name": maker_name or circle_query,
                 "price_text": meta.get("price_text") or "",
+                "release_date": release_date,
                 "image_url": self._normalize_dlsite_cover_url(
                     meta.get("cover_url") or summary.cover_url,
                     rjcode,
-                    is_unreleased=self._is_future_release_date(release_date),
+                    is_unreleased=self._is_future_release_date(release_date or meta.get("release_date")),
                 ),
                 "source": "dlsite",
                 "_asmr_checked": True,
                 "_listing_label": listing_label,
                 "_listing_reason": summary.classification_reason,
+                "_edition_fact": fact,
             }
 
         completed = 0
@@ -6812,6 +7312,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         return candidates
 
     async def _collect_local_circle_candidates(self, circle_query: str) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(self._collect_local_circle_candidates_sync, circle_query)
+
+    def _collect_local_circle_candidates_sync(self, circle_query: str) -> List[Dict[str, Any]]:
         normalized = self.normalize_circle_name(circle_query)
         db = SessionLocal()
         try:
@@ -6891,43 +7394,47 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
     async def sync_local_owned_index(self) -> Dict[str, Any]:
         from .library_manager import get_library_manager
 
-        db = SessionLocal()
-        try:
-            circle_rows = db.query(
-                CircleWork.canonical_rjcode,
-                CircleWork.display_rjcode,
-                CircleWork.linked_rjcodes,
-                CircleWork.is_bonus_work,
-            ).all()
-        finally:
-            db.close()
+        def load_index_hits():
+            db = SessionLocal()
+            try:
+                circle_rows = db.query(
+                    CircleWork.canonical_rjcode,
+                    CircleWork.display_rjcode,
+                    CircleWork.linked_rjcodes,
+                    CircleWork.is_bonus_work,
+                ).all()
+            finally:
+                db.close()
 
-        raw_candidate_rjcodes: set[str] = set()
-        for row in circle_rows:
-            raw_candidate_rjcodes.update({
-                self.normalize_rjcode(row.canonical_rjcode),
-                self.normalize_rjcode(row.display_rjcode),
-                *[self.normalize_rjcode(code) for code in list(row.linked_rjcodes or [])],
-            })
-        raw_candidate_rjcodes.discard("")
-        bonus_rjcodes = self._load_bonus_rjcodes_for_owned_state(raw_candidate_rjcodes)
+            raw_candidate_rjcodes: set[str] = set()
+            for row in circle_rows:
+                raw_candidate_rjcodes.update({
+                    self.normalize_rjcode(row.canonical_rjcode),
+                    self.normalize_rjcode(row.display_rjcode),
+                    *[self.normalize_rjcode(code) for code in list(row.linked_rjcodes or [])],
+                })
+            raw_candidate_rjcodes.discard("")
+            bonus_rjcodes = self._load_bonus_rjcodes_for_owned_state(raw_candidate_rjcodes)
 
-        candidate_rjcodes: set[str] = set()
-        related_canonicals_by_rj: Dict[str, Set[str]] = defaultdict(set)
-        for row in circle_rows:
-            row_canonical = self.normalize_rjcode(row.canonical_rjcode)
-            row_codes = self._owned_state_candidate_codes(row_canonical, {
-                "canonical_rjcode": row_canonical,
-                "display_rjcode": row.display_rjcode,
-                "linked_rjcodes": list(row.linked_rjcodes or []),
-                "is_bonus_work": bool(getattr(row, "is_bonus_work", False)),
-            }, bonus_rjcodes)
-            candidate_rjcodes.update(row_codes)
-            if row_canonical:
-                for code in row_codes:
-                    related_canonicals_by_rj[code].add(row_canonical)
+            candidate_rjcodes: set[str] = set()
+            related_canonicals_by_rj: Dict[str, Set[str]] = defaultdict(set)
+            for row in circle_rows:
+                row_canonical = self.normalize_rjcode(row.canonical_rjcode)
+                row_codes = self._owned_state_candidate_codes(row_canonical, {
+                    "canonical_rjcode": row_canonical,
+                    "display_rjcode": row.display_rjcode,
+                    "linked_rjcodes": list(row.linked_rjcodes or []),
+                    "is_bonus_work": bool(getattr(row, "is_bonus_work", False)),
+                }, bonus_rjcodes)
+                candidate_rjcodes.update(row_codes)
+                if row_canonical:
+                    for code in row_codes:
+                        related_canonicals_by_rj[code].add(row_canonical)
 
-        index_hits = get_library_manager().find_rj_in_ready_index(candidate_rjcodes)
+            index_hits = get_library_manager().find_rj_in_ready_index(candidate_rjcodes)
+            return index_hits, related_canonicals_by_rj
+
+        index_hits, related_canonicals_by_rj = await asyncio.to_thread(load_index_hits)
         merged: Dict[str, Dict[str, Any]] = {}
         lock = asyncio.Lock()
         sem = asyncio.Semaphore(16)
@@ -6990,19 +7497,22 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         if not merged:
             logger.info("[社团补全] ready 库存索引无命中，清空本地拥有态快照")
 
-        db = SessionLocal()
-        try:
-            self._replace_local_owned_snapshot(db, merged)
-            db.commit()
-        except Exception:
-            db.rollback()
-            logger.warning("[社团补全] 重建本地拥有态失败", exc_info=True)
-            raise
-        finally:
-            db.close()
+        def write_owned_snapshot():
+            db = SessionLocal()
+            try:
+                self._replace_local_owned_snapshot(db, merged)
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.warning("[社团补全] 重建本地拥有态失败", exc_info=True)
+                raise
+            finally:
+                db.close()
+
+        await asyncio.to_thread(write_owned_snapshot)
         # P8：记录完成时间戳，用于 TTL 判断"下一次索引是否还需要 await 全量同步"。
         self._local_owned_sync_state["last_completed_at"] = time.monotonic()
-        self.invalidate_completion_view_cache()
+        await asyncio.to_thread(self.invalidate_completion_view_cache)
         return {"owned_count": len(merged)}
 
     @staticmethod
@@ -7349,23 +7859,27 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         }
         if not normalized_codes:
             return set()
-        linked_rows = (
+        linked_query = (
             db.query(WorkCanonicalLink.linked_rjcode)
             .filter(
                 WorkCanonicalLink.evidence_status == "verified",
                 WorkCanonicalLink.link_type == "bonus",
                 WorkCanonicalLink.linked_rjcode.in_(normalized_codes),
             )
-            .all()
         )
         hit_query = db.query(DLsiteBonusProbeHitIndex.bonus_rjcode).filter(
             DLsiteBonusProbeHitIndex.bonus_rjcode.in_(normalized_codes),
         )
         if circle_id:
             hit_query = hit_query.filter(DLsiteBonusProbeHitIndex.circle_id.in_(("", circle_id)))
+        metadata_query = db.query(WorkMetadata.rjcode).filter(
+            WorkMetadata.rjcode.in_(normalized_codes),
+            WorkMetadata.is_bonus_work.is_(True),
+        )
+        # 作品身份独立于挂载关系；已有的正向证据不应被本轮来源缺漏覆盖。
         confirmed = {
             normalized
-            for value in [*(row[0] for row in linked_rows), *(row[0] for row in hit_query.all())]
+            for (value,) in linked_query.union(hit_query, metadata_query).all()
             for normalized in [self.normalize_rjcode(value)]
             if normalized
         }
@@ -7476,6 +7990,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
 
     async def _collect_archived_circle_candidates(
         self, maker_id: str, known_rjcodes: set[str],
+        *, non_audio_codes: Optional[Set[str]] = None,
     ) -> tuple[List[Dict[str, Any]], Optional[Dict[str, Dict]]]:
         """从资源目录发现停售候选，最终收录仍以官方商品身份和类型为准。"""
         maker_id = self._normalize_maker_id(maker_id)
@@ -7490,6 +8005,37 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             return [], None
         codes = [code for code in catalog
                  if code not in known_rjcodes and self.normalize_rjcode(code) == code]
+
+        async def classify(rjcode, product, *, allow_implicit_workno=False):
+            maker = product.get("maker") if isinstance(product.get("maker"), dict) else {}
+            product_maker_id = self._normalize_maker_id(product.get("maker_id") or maker.get("id"))
+            workno = self.normalize_rjcode(product.get("workno") or (rjcode if allow_implicit_workno else ""))
+            if product_maker_id != maker_id or workno != rjcode:
+                return None
+            audio_type = self._circle_product_audio_type(product)
+            fact = await self._circle_edition_candidate(product)
+            if fact.get("work_type") == "MOV":
+                audio_type = True
+            if audio_type is False and non_audio_codes is not None:
+                non_audio_codes.add(rjcode)
+            if audio_type is not True:
+                return None
+            return {
+                "rjcode": rjcode,
+                "title": product.get("work_name") or "",
+                "maker_id": maker_id,
+                "maker_name": product.get("maker_name") or maker.get("name") or "",
+                "release_date": self._circle_product_release_date({**product, "workno": workno}, rjcode),
+                "source": "dlsite",
+                "_asmr_checked": True,
+                "_edition_fact": fact,
+            }
+
+        semaphore = asyncio.Semaphore(10)
+
+        async def verify(rjcode):
+            async with semaphore:
+                return await classify(rjcode, await self._get_circle_candidate_product(rjcode))
 
         # 新社团没有本地 metadata 缓存时，历史目录可能包含大量停售作品。
         # 逐个 get_product_info 会为每个 RJ 走完整 product 页面链路，几十个作品就会
@@ -7512,46 +8058,23 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             if payloads is None:
                 return [], catalog
             candidates = []
+            mixed_codes = []
             for rjcode in codes:
-                product = payloads.get(rjcode) if isinstance(payloads, dict) else None
+                product = payloads.get(rjcode)
                 if not isinstance(product, dict):
                     continue
                 product_workno = self.normalize_rjcode(product.get("workno") or rjcode)
                 maker = product.get("maker") if isinstance(product.get("maker"), dict) else {}
                 product_maker_id = self._normalize_maker_id(product.get("maker_id") or maker.get("id"))
-                if (product_maker_id != maker_id or product_workno != rjcode
-                        or str(product.get("work_type") or "").upper() != "SOU"):
+                if product_maker_id != maker_id or product_workno != rjcode:
                     continue
-                candidates.append({
-                    "rjcode": rjcode,
-                    "title": product.get("work_name") or "",
-                    "maker_id": maker_id,
-                    "maker_name": product.get("maker_name") or maker.get("name") or "",
-                    "source": "dlsite",
-                })
+                if product.get("work_type") == "MOV" or (
+                        product_may_have_mixed_media(product) and self._circle_product_audio_type(product) is None):
+                    mixed_codes.append(rjcode)
+                elif candidate := await classify(rjcode, product, allow_implicit_workno=True):
+                    candidates.append(candidate)
+            candidates.extend(item for item in await asyncio.gather(*(verify(code) for code in mixed_codes)) if item)
             return candidates, catalog
-
-        semaphore = asyncio.Semaphore(10)
-
-        async def verify(rjcode):
-            async with semaphore:
-                try:
-                    info = await self.dlsite_service.get_product_info(rjcode)
-                except Exception:
-                    logger.warning("[社团补全] 历史候选官方校验失败 RJ=%s", rjcode, exc_info=True)
-                    return None
-                product = (info or {}).get("product") or {}
-                if (self._normalize_maker_id(product.get("maker_id")) != maker_id
-                        or self.normalize_rjcode(product.get("workno")) != rjcode
-                        or str(product.get("work_type") or "").upper() != "SOU"):
-                    return None
-                return {
-                    "rjcode": rjcode,
-                    "title": product.get("work_name") or "",
-                    "maker_id": maker_id,
-                    "maker_name": product.get("maker_name") or "",
-                    "source": "dlsite",
-                }
 
         candidates = await asyncio.gather(*(verify(code) for code in codes))
         return [item for item in candidates if item is not None], catalog
@@ -7800,18 +8323,22 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
     def _persist_bonus_cover_facts(self, codes, cache):
         from sqlalchemy.dialects.postgresql import insert
         from ..models.database import CircleCompletionCoverFact
-        with SessionLocal.begin() as db:
-            for code in sorted(set(codes)):
-                statuses = ["available" if cache.has_local(code, variant=variant) else
-                            "missing" if cache.has_known_missing(code, variant=variant) else "unknown"
-                            for variant in ("card", "list")]
-                conclusion = ("available" if "available" in statuses else
-                              "missing" if statuses == ["missing", "missing"] else "unknown")
-                values = dict(rjcode=code, card_status=statuses[0], list_status=statuses[1],
-                              conclusion=conclusion, pending=conclusion == "unknown", checked_at=get_local_now())
-                statement = insert(CircleCompletionCoverFact).values(**values)
+        checked_at = get_local_now()
+        values = []
+        for code in sorted(set(codes)):
+            statuses = ["available" if cache.has_local(code, variant=variant) else
+                        "missing" if cache.has_known_missing(code, variant=variant) else "unknown"
+                        for variant in ("card", "list")]
+            conclusion = ("available" if "available" in statuses else
+                          "missing" if statuses == ["missing", "missing"] else "unknown")
+            values.append(dict(rjcode=code, card_status=statuses[0], list_status=statuses[1],
+                               conclusion=conclusion, pending=conclusion == "unknown", checked_at=checked_at))
+        if values:
+            # 单条语句先拿全批封面行锁，再由语句级触发器更新社团控制行。
+            statement = insert(CircleCompletionCoverFact).values(values)
+            with SessionLocal.begin() as db:
                 db.execute(statement.on_conflict_do_update(index_elements=["rjcode"],
-                    set_={key: value for key, value in values.items() if key != "rjcode"}))
+                    set_={key: statement.excluded[key] for key in values[0] if key != "rjcode"}))
 
     def invalidate_completion_cover_cache(self, rjcode):
         """只有已登记特典的业务封面结论需要更新；普通图片不改变展示 revision。"""
@@ -8076,6 +8603,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 if normalized and normalized not in normalized_filter:
                     normalized_filter.append(normalized)
 
+        await asyncio.to_thread(self._write_circle_bonus_fields, circle_id, normalized_filter, bonus_updates)
+        return bonus_updates
+
+    def _write_circle_bonus_fields(self, circle_id, normalized_filter, bonus_updates):
         db = SessionLocal()
         changed = False
         try:
@@ -8214,7 +8745,6 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             db.close()
         if changed:
             self.invalidate_completion_view_cache(circle_id)
-        return bonus_updates
 
     @with_dlsite_api_snapshot
     async def index_circle_catalog(
@@ -8312,21 +8842,60 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             maker_id=identity_seed["maker_id"],
         )
         dlsite_candidates: List[Dict[str, Any]] = []
+        non_audio_codes: Set[str] = set()
+        unchecked_audio_codes: Set[str] = set()
         discovery_catalogs: Dict[str, Dict[str, Dict]] = {}
+        incremental_members: Dict[str, tuple[set[str], set[str], set[str]]] = {}
+        release_refresh_members: Set[str] = set()
+
+        def load_incremental_members(scope: str) -> tuple[set[str], set[str], set[str]]:
+            with SessionLocal() as db:
+                catalog = self._find_catalog_by_normalized_name(db, self.normalize_circle_name(circle_query))
+                catalog_scope = str(catalog.circle_id or "").strip() if catalog else ""
+                if re.fullmatch(r"RG\d+", catalog_scope, re.IGNORECASE) and catalog_scope != scope:
+                    # 同名但 maker ID 不一致，不借用另一社团的作品事实。
+                    return set(), set(), set()
+                scope = catalog_scope or scope
+            if scope not in incremental_members:
+                incremental_members[scope] = self._load_incremental_circle_members(scope)
+            return incremental_members[scope]
+
+        async def reusable_dlsite_members(maker_id: str) -> set[str]:
+            _, members, _ = await asyncio.to_thread(load_incremental_members, maker_id)
+            return members
+
+        def load_release_refresh_members(maker_id: str) -> set[str]:
+            with SessionLocal() as db:
+                catalog = self._find_catalog_by_normalized_name(
+                    db, self.normalize_circle_name(circle_query)
+                )
+                scope = str(catalog.circle_id or '').strip() if catalog else maker_id
+            return self._load_incremental_release_refresh_members(scope)
+
+        incremental_mode = only_new_works and not force_refresh
         if include_dlsite:
+            if incremental_mode and identity_seed["maker_id"]:
+                release_refresh_members = await asyncio.to_thread(
+                    load_release_refresh_members, identity_seed["maker_id"],
+                )
             with perf.timed("stage_dlsite_candidates"):
                 dlsite_candidates = await self._collect_dlsite_circle_candidates(
                     circle_query,
                     identity_seed["maker_id"],
                     progress_callback=report,
                     perf=perf,
+                    load_reusable_members=reusable_dlsite_members if incremental_mode else None,
+                    refresh_codes=release_refresh_members,
+                    non_audio_codes=non_audio_codes,
+                    unchecked_codes=unchecked_audio_codes,
+                    force_refresh=force_refresh,
                 )
-            cached_maker_candidates = self._collect_cached_maker_candidates(identity_seed["maker_id"])
+            cached_maker_candidates = await asyncio.to_thread(self._collect_cached_maker_candidates, identity_seed["maker_id"])
             known_dlsite_rjcodes = {
                 self.normalize_rjcode(item.get("rjcode"))
                 for item in dlsite_candidates
                 if self.normalize_rjcode(item.get("rjcode"))
-            }
+            } | non_audio_codes | unchecked_audio_codes
             cached_maker_candidates = [
                 item
                 for item in cached_maker_candidates
@@ -8345,20 +8914,33 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 (item.get("maker_id") for item in dlsite_candidates if item.get("maker_id")), ""
             )
             with perf.timed("stage_archived_circle_discovery"):
+                known_discovery_codes = {self.normalize_rjcode(item.get("rjcode")) for item in dlsite_candidates}
+                known_discovery_codes.update(non_audio_codes | unchecked_audio_codes)
+                if incremental_mode and discovery_maker_id:
+                    known_discovery_codes.update(await reusable_dlsite_members(discovery_maker_id))
                 archived_candidates, discovery_catalog = await self._collect_archived_circle_candidates(
                     discovery_maker_id,
-                    {self.normalize_rjcode(item.get("rjcode")) for item in dlsite_candidates},
+                    known_discovery_codes,
+                    non_audio_codes=non_audio_codes,
                 )
             ensure_not_cancelled()
             if discovery_catalog is not None:
                 discovery_catalogs[discovery_maker_id] = discovery_catalog
             dlsite_candidates.extend(archived_candidates)
+            await self._expand_circle_editions(dlsite_candidates, non_audio_codes)
+            unchecked_audio_codes.difference_update(
+                item["rjcode"] for item in dlsite_candidates if item.get("_edition_fact")
+            )
             perf.inc("dlsite_archived_candidates", len(archived_candidates))
             report(47, f"已通过官方接口验证并补充历史作品 {len(archived_candidates)} 件",
                    dlsite_archived_candidates=len(archived_candidates))
         ensure_not_cancelled()
 
-        combined_candidates = local_candidates + kikoeru_candidates + dlsite_candidates
+        excluded_codes = non_audio_codes | unchecked_audio_codes
+        combined_candidates = [
+            item for item in local_candidates + kikoeru_candidates + dlsite_candidates
+            if self.normalize_rjcode(item.get("rjcode")) not in excluded_codes
+        ]
         invalid_circle_query_hint = self._build_invalid_circle_query_hint(
             circle_query,
             local_candidates_count=len(local_candidates),
@@ -8375,7 +8957,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             circle_query_hint=invalid_circle_query_hint,
         )
         if not combined_candidates:
-            identity = self.resolve_circle_identity("", circle_query, circle_query)
+            identity = identity_seed
         else:
             preferred = next((item for item in combined_candidates if item.get("maker_id")), combined_candidates[0])
             identity = self.resolve_circle_identity(preferred.get("maker_id"), preferred.get("maker_name"), circle_query)
@@ -8410,13 +8992,12 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             raise ValueError("无法确定社团标识")
         normalized_circle_name = str(identity.get("circle_name_normalized") or "").strip()
         if normalized_circle_name:
-            db = SessionLocal()
-            try:
-                existing_catalog = self._find_catalog_by_normalized_name(db, normalized_circle_name)
-                if existing_catalog and str(existing_catalog.circle_id or "").strip():
-                    circle_id = str(existing_catalog.circle_id).strip()
-            finally:
-                db.close()
+            def find_existing_circle_id():
+                with SessionLocal() as db:
+                    existing_catalog = self._find_catalog_by_normalized_name(db, normalized_circle_name)
+                    return str(existing_catalog.circle_id or "").strip() if existing_catalog else ""
+
+            circle_id = await asyncio.to_thread(find_existing_circle_id) or circle_id
         if not circle_id or str(circle_id).strip().lower().startswith("name:"):
             if invalid_circle_query_hint:
                 raise ValueError(
@@ -8424,22 +9005,79 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 )
             raise ValueError("未识别到有效社团标识，已跳过入社团目录")
 
+        async def require_published(target_seq: int) -> Dict[str, Any]:
+            report(97, "等待本次社团索引快照发布", circle_id=circle_id, target_seq=target_seq)
+            with perf.timed("stage_publish_wait"):
+                state = await self._wait_for_published_circle_revision(
+                    circle_id, target_seq, cancel_callback=cancel_callback,
+                )
+            if state["applied_seq"] >= target_seq:
+                return state
+            reason = state["worker_error"] or ("物化正在构建" if state["building"] else "物化队列尚未完成")
+            message = (
+                f"社团索引快照未发布：{reason} "
+                f"（目标 {target_seq}，已发布 {state['applied_seq']}，当前请求 {state['requested_seq']}）"
+            )
+            log_circle_completion_event(
+                "index_failed", status="failed", summary=message, circle_id=circle_id,
+                circle_name=identity["circle_name"] or circle_query,
+                detail={"publication": state, "perf": perf.snapshot()},
+            )
+            raise RuntimeError(message)
+
         existing_canonical_rjcodes: set[str] = set()
-        if only_new_works and circle_id:
-            db = SessionLocal()
-            try:
-                existing_canonical_rjcodes = {
-                    str(row.canonical_rjcode or "").strip().upper()
-                    for row in db.query(CircleWork).filter(CircleWork.circle_id == circle_id).all()
-                    if str(row.canonical_rjcode or "").strip()
-                }
-            finally:
-                db.close()
+        repair_members: set[str] = set()
+        skipped_existing = 0
+        if only_new_works and circle_id and not force_refresh:
+            with perf.timed("stage_incremental_candidates"):
+                if circle_id not in incremental_members:
+                    incremental_members[circle_id] = await asyncio.to_thread(
+                        self._load_incremental_circle_members, circle_id,
+                    )
+                existing_canonical_rjcodes, reusable_members, repair_members = incremental_members[circle_id]
+                candidates_to_check = [
+                    item for item in combined_candidates
+                    if (self.normalize_rjcode(item.get("rjcode")) not in reusable_members
+                        or item.get("_edition_fact")
+                        or self.normalize_rjcode(item.get("rjcode")) in release_refresh_members)
+                ]
+                skipped_existing = len(combined_candidates) - len(candidates_to_check)
+                perf.inc("incremental_candidates_reused", skipped_existing)
+                combined_candidates = candidates_to_check
+
+        with perf.timed("stage_candidate_audio_type"):
+            candidate_codes = {self.normalize_rjcode(item.get("rjcode")) for item in combined_candidates}
+            checked_codes = {self.normalize_rjcode(item.get("rjcode")) for item in combined_candidates
+                             if item.get("_asmr_checked")}
+            classify_semaphore = asyncio.Semaphore(10)
+
+            async def check_candidate_type(code: str) -> None:
+                ensure_not_cancelled()
+                async with classify_semaphore:
+                    result = await self._classify_asmr_work_candidate(code)
+                if result is False:
+                    non_audio_codes.add(code)
+                elif result is None:
+                    unchecked_audio_codes.add(code)
+
+            await asyncio.gather(*(check_candidate_type(code) for code in sorted(candidate_codes - checked_codes - {""})))
+        excluded_codes = non_audio_codes | unchecked_audio_codes
+        combined_candidates = [
+            item for item in combined_candidates if self.normalize_rjcode(item.get("rjcode")) not in excluded_codes
+        ]
+        perf.inc("dlsite_non_audio_excluded", len(non_audio_codes))
+        perf.inc("dlsite_audio_type_unconfirmed", len(unchecked_audio_codes))
+        if unchecked_audio_codes:
+            perf.add_diagnostics({"rjcode": code, "reason": "未确认官方商品类型"}
+                                 for code in sorted(unchecked_audio_codes)[:20])
+        if excluded_codes:
+            report(54, f"已排除 {len(non_audio_codes)} 件非音声；{len(unchecked_audio_codes)} 件类型待确认",
+                   non_audio_excluded=len(non_audio_codes), audio_type_unconfirmed=len(unchecked_audio_codes))
 
         aggregated: Dict[str, Dict[str, Any]] = {}
+        release_dates_by_rjcode: Dict[str, str] = {}
         total_candidates = max(1, len(combined_candidates))
         metadata_checked = 0
-        skipped_existing = 0
         candidate_semaphore = asyncio.Semaphore(16)
 
         # ============ Phase 1：一次性批量预取所有外部数据 ============
@@ -8473,10 +9111,13 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     snapshot_candidates,
                     maker_id=str(identity.get("maker_id") or ""),
                     force_refresh=force_refresh,
+                    enqueue_probes=not incremental_mode,
                     progress_callback=_snapshot_progress,
                     cancel_callback=cancel_callback,
                     perf=perf,
                     discovery_catalogs=discovery_catalogs,
+                    repair_members=repair_members,
+                    non_audio_codes=non_audio_codes,
                 )
         else:
             external_snapshot = CircleCompletionSnapshot()
@@ -8487,35 +9128,20 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             ★ P2 优化：candidate 自己的 metadata 完全不拉，只对 **canonical + preferred**
             两条 RJ 拉完整 metadata（含 product/info/ajax 特典字段）。如果 candidate
             本身就是 canonical 或 preferred，会自然命中 cache 不重复拉。
-            ``_classify_asmr_work_candidate`` 用 ``product.json`` API（wave 1 已经
-            热好的 cache）兜底，零外部 IO；``_candidate_belongs_to_identity`` 用
-            canonical_metadata 的 maker_name 校验，依然有效。
+            作品类型已在外部快照前校验；这里只校验 canonical_metadata 的社团归属。
             翻译版只要不是 preferred，``product/info/ajax`` 一次都不会被打。
             """
             ensure_not_cancelled()
             rjcode = self.normalize_rjcode(item.get("rjcode"))
-            if not rjcode:
+            if not rjcode or not external_snapshot.get_canonical_rj(rjcode):
                 return None
             async with candidate_semaphore:
-                # candidate 自己的 metadata 不再拉。``_classify_asmr_work_candidate``
-                # 用 product.json API cache 兜底（wave 1 的 resolve_canonical_rj 已经热好）。
-                # dlsite 候选在 fetch_candidate 阶段已完成 ASMR 检查，此处跳过避免重复调用 DLsite API
-                if not item.get("_asmr_checked") and not await self._is_asmr_work_candidate(rjcode, None):
-                    return None
                 # P4：优先复用 external_snapshot 已经算好的 canonical / canonical_info。
                 # Wave 1 已经在 force_refresh=True 时刷新过 DLsite 关联链；prepare_candidate
                 # 阶段保持 refresh=False 即可保证零重复 resolve_canonical_rj 调用。
-                canonical_info = None
-                canonical = ""
-                snap_canonical = external_snapshot.get_canonical_rj(rjcode) if external_snapshot else None
-                if snap_canonical:
-                    canonical = snap_canonical
-                    canonical_info = (external_snapshot.canonical_info_by_canonical.get(snap_canonical) or {}).copy()
-                    if canonical_info and not canonical_info.get("canonical_rjcode"):
-                        canonical_info["canonical_rjcode"] = snap_canonical
-                if not canonical_info:
-                    canonical_info = await self.resolve_canonical_rj(rjcode, refresh=False)
-                    canonical = canonical_info.get("canonical_rjcode") or rjcode
+                canonical = external_snapshot.get_canonical_rj(rjcode)
+                canonical_info = dict(external_snapshot.canonical_info_by_canonical.get(canonical) or {})
+                canonical_info.setdefault("canonical_rjcode", canonical)
 
                 # ★ 修复 BUG #3（韩英 / 其他外语版被独立成卡）：
                 # 在 input rjcode 自己的 link_map 信号下，直接判定它是否属于"非简繁日"分组。
@@ -8534,15 +9160,15 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     input_link_meta.get("link_type"),
                     input_link_meta.get("lang"),
                 ).get("key")
-                if input_group == "other":
+                official_language = self._is_official_language_link(input_link_meta)
+                if input_group == "other" and not official_language and not item.get("_edition_fact"):
                     return None
 
                 # ★ 只对 canonical 拉一次完整 metadata：用于 OR is_bonus_work、maker_name 校验、
                 # foreign_lang 判定、bucket 字段兜底。
-                try:
-                    canonical_metadata = await self._fetch_metadata_dict(canonical)
-                except Exception:
-                    canonical_metadata = {}
+                canonical_metadata = await self._fetch_metadata_dict(
+                    canonical, refresh=canonical in release_refresh_members
+                )
                 display_metadata_map: Dict[str, Dict[str, Any]] = {}
                 if canonical:
                     display_metadata_map[self.normalize_rjcode(canonical)] = canonical_metadata or {}
@@ -8559,15 +9185,15 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     if preferred_rjcode == self.normalize_rjcode(canonical):
                         preferred_metadata = canonical_metadata
                     else:
-                        try:
-                            preferred_metadata = await self._fetch_metadata_dict(preferred_rjcode)
-                        except Exception:
-                            preferred_metadata = canonical_metadata
+                        preferred_metadata = await self._fetch_metadata_dict(
+                            preferred_rjcode,
+                            refresh=preferred_rjcode in release_refresh_members,
+                        )
                     display_metadata_map[preferred_rjcode] = preferred_metadata or {}
                 foreign_lang = self._looks_like_non_chinese_translation_title(
                     preferred_title,
                     canonical_metadata.get("work_name"),
-                    item.get("title"),
+                    None if official_language else item.get("title"),
                 )
                 if foreign_lang:
                     return None
@@ -8614,6 +9240,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         candidates_by_canonical: Dict[str, List[Dict[str, Any]]] = {}
         for raw_item in combined_candidates:
             raw_rj = self.normalize_rjcode(raw_item.get("rjcode"))
+            if raw_rj in repair_members and not external_snapshot.get_canonical_rj(raw_rj):
+                continue
             if not raw_rj:
                 continue
             snap_canonical = (
@@ -8672,19 +9300,12 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             preferred_metadata = prepared["preferred_metadata"]
             preferred_title = prepared["preferred_title"]
             public_linked_rjcodes = prepared["public_linked_rjcodes"]
-            if only_new_works and canonical in existing_canonical_rjcodes:
-                skipped_existing += 1
-                report(
-                    72 + int((metadata_checked / total_candidates) * 2),
-                    f"整理候选作品 {metadata_checked}/{total_candidates}",
-                    aggregated_count=len(aggregated),
-                    metadata_checked_count=metadata_checked,
-                    skipped_existing_count=skipped_existing,
-                    existing_indexed_count=len(existing_canonical_rjcodes),
-                )
-                continue
             bucket = aggregated.setdefault(canonical, {
                 "canonical_rjcode": canonical,
+                "official_language_codes": {
+                    code for code, meta in (prepared["canonical_info"].get("link_map") or {}).items()
+                    if self._is_official_language_link(meta)
+                },
                 "display_rjcode": preferred_variant["rjcode"] or rjcode,
                 "title": preferred_title or str(canonical_metadata.get("work_name") or item.get("title") or metadata.get("work_name") or ""),
                 "maker_id": str(canonical_metadata.get("maker_id") or metadata.get("maker_id") or item.get("maker_id") or identity["maker_id"] or ""),
@@ -8718,8 +9339,21 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             if not str(bucket.get("price_text") or "").strip():
                 bucket["price_text"] = str(preferred_metadata.get("price_text") or metadata.get("price_text") or canonical_metadata.get("price_text") or item.get("price_text") or "").strip()
             bucket["is_bonus_work"] = bool(canonical_metadata.get("is_bonus_work")) or bool(preferred_metadata.get("is_bonus_work"))
+            bucket["edition_facts"] = list({
+                fact["rjcode"]: fact for value in prepared["items"] if (fact := value.get("_edition_fact"))
+            }.values())
             bucket["has_bonus"] = bool(canonical_metadata.get("has_bonus")) or bool(preferred_metadata.get("has_bonus"))
-            release_date = str(canonical_metadata.get("release_date") or metadata.get("release_date") or item.get("release_date") or "").strip()
+            # 聚合会把主候选的 RJ 改成 canonical，日期必须从尚未改写的候选按 RJ 取。
+            linked_date_codes = {canonical, preferred_variant["rjcode"], *public_linked_rjcodes}
+            for sibling in prepared["items"]:
+                sibling_rj = self.normalize_rjcode(sibling.get("rjcode"))
+                if sibling_rj in linked_date_codes and sibling.get("source") == "dlsite":
+                    if official_date := sibling.get("release_date"):
+                        release_dates_by_rjcode[sibling_rj] = official_date
+            release_date = release_dates_by_rjcode.get(canonical) or str(
+                canonical_metadata.get("release_date") or ""
+            ).strip()
+            bucket["release_date"] = release_date
             work_is_unreleased = self._is_future_release_date(release_date)
             def _valid_cover(*urls: Any) -> str:
                 for u in urls:
@@ -8727,13 +9361,24 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     if s.startswith("https://"):
                         return s
                 return ""
+            cover_url = _valid_cover(
+                bucket.get("image_url"), canonical_metadata.get("cover_url"),
+                metadata.get("cover_url"), item.get("image_url"),
+            )
+            cache = get_circle_image_cache_service()
+            if cache.dlsite_cover_stage(cover_url) == "preview":
+                image_code = cache.cache_rjcode_for_url(cover_url, canonical)
+                for sibling in prepared["items"]:
+                    official_cover = str(sibling.get("image_url") or "")
+                    if (sibling.get("source") == "dlsite"
+                            and cache.extract_image_rjcode(official_cover) == image_code
+                            and cache.dlsite_cover_stage(official_cover) == "released"
+                            and sibling.get("release_date")
+                            and not is_unreleased(sibling["release_date"])):
+                        cover_url = official_cover
+                        break
             bucket["image_url"] = self._normalize_dlsite_cover_url(
-                _valid_cover(
-                    bucket.get("image_url"),
-                    canonical_metadata.get("cover_url"),
-                    metadata.get("cover_url"),
-                    item.get("image_url"),
-                ),
+                cover_url,
                 bucket.get("display_rjcode") or canonical or rjcode,
                 is_unreleased=work_is_unreleased,
             )
@@ -8775,7 +9420,27 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             )
 
         if not aggregated:
-            if only_new_works and existing_canonical_rjcodes:
+            removed_non_audio = 0
+            if non_audio_codes:
+                def remove_non_audio_rows():
+                    removed = 0
+                    with perf.timed("stage_index_db_commit"), SessionLocal() as db:
+                        for row in db.query(CircleWork).filter(
+                            CircleWork.circle_id == circle_id, CircleWork.canonical_rjcode.in_(non_audio_codes),
+                        ).all():
+                            db.delete(row)
+                            removed += 1
+                        db.commit()
+                    return removed
+
+                removed_non_audio = await asyncio.to_thread(remove_non_audio_rows)
+                perf.inc("dlsite_non_audio_removed", removed_non_audio)
+                if removed_non_audio:
+                    await asyncio.to_thread(self.invalidate_completion_view_cache, circle_id)
+            if (only_new_works and existing_canonical_rjcodes) or removed_non_audio:
+                pending_repairs = perf.counters.get("incremental_repair_pending", 0)
+                target_seq = await asyncio.to_thread(self._current_circle_publication_target, circle_id)
+                publication = await require_published(target_seq)
                 summary = await self.build_circle_completion_view(circle_id)
                 indexed_counts = {
                     "works": len(summary.get("works") or []),
@@ -8785,6 +9450,44 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     "downloadable_count": int(summary.get("downloadable_count") or 0),
                     "dl_count": int(summary.get("dl_count") or 0),
                 }
+                _index_duration_ms = max(0, int((time.monotonic() - _index_start_monotonic) * 1000))
+                perf_payload = perf.snapshot()
+                log_circle_completion_event(
+                    "index_completed",
+                    status="partial" if pending_repairs or unchecked_audio_codes else "success",
+                    summary=(
+                        f"复用 {skipped_existing} 个候选，移除 {removed_non_audio} 件已确认非音声，"
+                        f"当前作品 {indexed_counts['works']} 个"
+                    ),
+                    circle_id=circle_id,
+                    circle_name=identity["circle_name"] or circle_query,
+                    detail={
+                        "indexed_counts": indexed_counts,
+                        "local_owned_count": indexed_counts["local_owned_count"],
+                        "owned_count": indexed_counts["owned_count"],
+                        "missing_count": indexed_counts["missing_count"],
+                        "downloadable_count": indexed_counts["downloadable_count"],
+                        "dl_count": indexed_counts["dl_count"],
+                        "works_count": indexed_counts["works"],
+                        "duration_ms": _index_duration_ms,
+                        "task_duration_ms": _index_duration_ms,
+                        "perf": perf_payload,
+                        "only_new_works": bool(only_new_works),
+                        "non_audio_removed_count": removed_non_audio,
+                        "audio_type_unconfirmed_count": len(unchecked_audio_codes),
+                        "existing_indexed_count": len(existing_canonical_rjcodes),
+                        "skipped_existing_count": skipped_existing,
+                        "newly_indexed_count": 0,
+                        "pending_relation_count": pending_repairs,
+                        "resource_probe": {
+                            "enqueued": 0,
+                            "rejected_count": 0,
+                            "rejected": [],
+                        },
+                        "published_snapshot_ready": True,
+                        "publication": publication,
+                    },
+                )
                 report(100, "索引完成", aggregated_count=0, skipped_existing_count=skipped_existing)
                 return {
                     "circle_id": circle_id,
@@ -8794,26 +9497,37 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     },
                     "indexed_counts": indexed_counts,
                     "incremental": {
-                        "only_new_works": True,
+                        "only_new_works": bool(only_new_works),
+                        "non_audio_removed_count": removed_non_audio,
+                        "audio_type_unconfirmed_count": len(unchecked_audio_codes),
                         "existing_indexed_count": len(existing_canonical_rjcodes),
                         "skipped_existing_count": skipped_existing,
                         "newly_indexed_count": 0,
+                        "pending_relation_count": pending_repairs,
                     },
                 }
 
-            db = SessionLocal()
-            try:
-                row = db.query(CircleCatalog).filter(CircleCatalog.circle_id == circle_id).first()
-                if row is None:
-                    row = CircleCatalog(circle_id=circle_id)
-                    db.add(row)
-                row.circle_name = identity["circle_name"] or circle_query
-                row.circle_name_normalized = identity["circle_name_normalized"]
-                row.source_mask = "none"
-                row.last_indexed_at = datetime.now()
-                db.commit()
-            finally:
-                db.close()
+            def write_empty_catalog():
+                db = SessionLocal()
+                try:
+                    row = db.query(CircleCatalog).filter(CircleCatalog.circle_id == circle_id).first()
+                    if row is None:
+                        row = CircleCatalog(circle_id=circle_id)
+                        db.add(row)
+                    row.circle_name = identity["circle_name"] or circle_query
+                    row.circle_name_normalized = identity["circle_name_normalized"]
+                    row.source_mask = "none"
+                    row.last_indexed_at = datetime.now()
+                    with perf.timed("stage_index_db_commit"):
+                        db.flush()
+                        target_seq = self._circle_publication_target(db, circle_id)
+                        db.commit()
+                finally:
+                    db.close()
+                return target_seq
+
+            target_seq = await asyncio.to_thread(write_empty_catalog)
+            await require_published(target_seq)
             report(100, "索引完成", aggregated_count=0)
             return {
                 "circle_id": circle_id,
@@ -8835,7 +9549,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         total_aggregated = max(1, len(aggregated))
         asmr_semaphore = asyncio.Semaphore(12)
 
-        async def load_probe_inputs() -> List[tuple[str, Dict[str, Any], Dict[str, Dict[str, Any]], Dict[str, Any]]]:
+        def load_probe_inputs() -> List[tuple[str, Dict[str, Any], Dict[str, Dict[str, Any]], Dict[str, Any]]]:
             db = SessionLocal()
             try:
                 link_rows = (
@@ -8849,9 +9563,13 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 )
                 link_map_by_canonical: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
                 for link_row in link_rows:
+                    if link_row.link_type == "bonus" or link_row.linked_rjcode in non_audio_codes:
+                        continue
                     link_map_by_canonical[str(link_row.canonical_rjcode or "")][str(link_row.linked_rjcode or "")] = {
                         "link_type": str(link_row.link_type or ""),
                         "lang": str(link_row.lang or ""),
+                        "evidence_source": link_row.evidence_source,
+                        "evidence_status": link_row.evidence_status,
                     }
                 # 一次性收集所有需要查询的 rjcodes，批量查询 metadata，避免 N 次 DB 往返
                 all_linked_rjcodes: Set[str] = set()
@@ -8875,10 +9593,11 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             finally:
                 db.close()
 
-        probe_payloads = await load_probe_inputs()
+        probe_payloads = await asyncio.to_thread(load_probe_inputs)
         async def run_payload(payload: tuple[str, Dict[str, Any], Dict[str, Dict[str, Any]], Dict[str, Any]]) -> tuple[str, str]:
             canonical, item, metadata_map, canonical_info = payload
-            if item.get("is_unreleased") or is_unreleased(item.get("release_date")):
+            if (item.get("is_unreleased") or is_unreleased(item.get("release_date"))
+                    or any(fact.get("work_type") == "MOV" for fact in item.get("edition_facts", ()))):
                 return canonical, ""
             async with asmr_semaphore:
                 # ★ Phase 2：传 snapshot 让 _find_public_downloadable_work 全本地查询，
@@ -8913,7 +9632,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         perf.add_stage("stage_asmr_check", (time.monotonic() - _asmr_check_started_at) * 1000)
         report(90, "从库存索引核对本地收录态", aggregated_count=len(aggregated))
         _local_owned_check_started_at = time.monotonic()
-        local_owned_stats = self._apply_library_index_owned_state_to_items(aggregated)
+        local_owned_stats = await asyncio.to_thread(self._apply_library_index_owned_state_to_items, aggregated)
         if perf:
             perf.inc("local_index_owned_count", int(local_owned_stats.get("owned_count") or 0))
             perf.inc("local_index_subtitle_count", int(local_owned_stats.get("subtitle_count") or 0))
@@ -8949,92 +9668,152 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             )
             if thumb_url.startswith(("http://", "https://")):
                 thumb_download_pairs.append((cover_cache_rjcode, thumb_url))
-        if cover_download_pairs or thumb_download_pairs:
-            # P6：封面缓存后台化。索引完成即可返回，封面下载不阻塞 progress。
-            self._schedule_circle_cover_cache(circle_id, cover_download_pairs, thumb_download_pairs)
-            report(
-                92,
-                f"已派发后台封面缓存任务 {len(cover_download_pairs)} / 列表小图 {len(thumb_download_pairs)}",
-                cover_total=len(cover_download_pairs),
-                cover_thumb_total=len(thumb_download_pairs),
-                cover_background=True,
-            )
-
         report(94, "写入社团索引")
-        db = SessionLocal()
-        try:
-            ensure_not_cancelled()
-            catalog = db.query(CircleCatalog).filter(CircleCatalog.circle_id == circle_id).first()
-            if catalog is None:
-                catalog = CircleCatalog(circle_id=circle_id)
-                db.add(catalog)
-            catalog.circle_name = identity["circle_name"] or circle_query
-            catalog.circle_name_normalized = identity["circle_name_normalized"]
-            catalog.source_mask = ",".join(sorted({flag for item in aggregated.values() for flag in item["source_flags"]}))
-            catalog.last_indexed_at = datetime.now()
-            catalog.last_local_sync_at = datetime.now()
+        def write_circle_index():
+            newly_indexed_count = len(aggregated)
+            updated_version_group_count = 0
+            db = SessionLocal()
+            try:
+                ensure_not_cancelled()
+                catalog = db.query(CircleCatalog).filter(CircleCatalog.circle_id == circle_id).first()
+                if catalog is None:
+                    catalog = CircleCatalog(circle_id=circle_id)
+                    db.add(catalog)
+                catalog.circle_name = identity["circle_name"] or circle_query
+                catalog.circle_name_normalized = identity["circle_name_normalized"]
+                catalog_sources = {flag for item in aggregated.values() for flag in item["source_flags"]}
+                if incremental_mode:
+                    catalog_sources.update(filter(None, str(catalog.source_mask or "").split(",")))
+                catalog.source_mask = ",".join(sorted(catalog_sources))
+                catalog.last_indexed_at = datetime.now()
+                catalog.last_local_sync_at = datetime.now()
 
-            existing_rows = {
-                row.canonical_rjcode: row
-                for row in db.query(CircleWork).filter(CircleWork.circle_id == circle_id).all()
-            }
-            confirmed_bonus_rjcodes = self._confirmed_bonus_rjcodes(
-                db, aggregated.keys(), circle_id=circle_id,
-            )
-            for canonical, item in aggregated.items():
-                row = existing_rows.pop(canonical, None)
-                if row is None:
-                    row = CircleWork(id=str(uuid.uuid4()), circle_id=circle_id, canonical_rjcode=canonical)
-                    db.add(row)
-                row.display_rjcode = item["display_rjcode"]
-                row.title = item["title"]
-                row.maker_id = item["maker_id"]
-                row.maker_name = item["maker_name"]
-                row.image_url = item.get("image_url") or ""
-                row.price_text = str(item.get("price_text") or "").strip() or None
-                row.is_bonus_work = bool(item.get("is_bonus_work")) or canonical in confirmed_bonus_rjcodes
-                row.has_bonus = bool(item.get("has_bonus"))
-                row.source_mask = ",".join(sorted(item["source_flags"]))
-                row.linked_rjcodes = item["linked_rjcodes"]
-                row.has_kikoeru = bool(item["has_kikoeru"])
-                row.kikoeru_found_rjcodes = list(item["kikoeru_found_rjcodes"] or [])
-                row.kikoeru_subtitle_rjcodes = list(item["kikoeru_subtitle_rjcodes"] or [])
-                row.has_dlsite = bool(item["has_dlsite"] or "dlsite" in item["source_flags"])
-                row.has_asmr_one = bool(item["has_asmr_one"])
-                row.asmr_available_rjcode = item["asmr_available_rjcode"]
-                if row.is_bonus_work and self.normalize_rjcode(row.asmr_available_rjcode) != self.normalize_rjcode(row.display_rjcode):
-                    row.asmr_available_rjcode = None
-                    row.has_asmr_one = False
-                row.kikoeru_work_id = item["kikoeru_work_id"]
-                row.dlsite_cached_at = datetime.now() if row.has_dlsite else row.dlsite_cached_at
-                row.asmr_one_cached_at = datetime.now() if row.has_asmr_one else row.asmr_one_cached_at
-            owned_rows_written = self._upsert_library_owned_rows_from_items(
-                db,
-                aggregated,
-                prune_unmatched=bool(local_owned_stats.get("ready_index_available")),
-            )
-            if perf:
-                perf.inc("local_owned_rows_written", owned_rows_written)
-                perf.inc(
-                    "local_index_ready_available",
-                    1 if local_owned_stats.get("ready_index_available") else 0,
+                existing_rows = {
+                    row.canonical_rjcode: row
+                    for row in db.query(CircleWork).filter(CircleWork.circle_id == circle_id).all()
+                }
+                confirmed_bonus_rjcodes = self._confirmed_bonus_rjcodes(
+                    db, aggregated.keys(), circle_id=circle_id,
                 )
-            if not only_new_works and aggregated:
-                for obsolete in existing_rows.values():
-                    db.delete(obsolete)
-            db.commit()
-        except Exception:
-            db.rollback()
-            log_circle_completion_event(
-                "index_failed",
-                status="failed",
-                summary=f"社团索引失败：{circle_query}",
-                circle_id=circle_id,
-                circle_name=identity["circle_name"] or circle_query,
-            )
-            raise
-        finally:
-            db.close()
+                for canonical, item in aggregated.items():
+                    current = existing_rows.pop(canonical, None)
+                    members = item["official_language_codes"]
+                    prior_rows = [current] if current is not None else []
+                    for member in sorted(members - {canonical}):
+                        obsolete = existing_rows.get(member)
+                        if obsolete is not None and not obsolete.is_bonus_work and member not in aggregated:
+                            prior_rows.append(existing_rows.pop(member))
+                    if incremental_mode and prior_rows:
+                        newly_indexed_count -= 1
+                        updated_version_group_count += 1
+                    row = current
+                    if row is None:
+                        row = CircleWork(id=str(uuid.uuid4()), circle_id=circle_id, canonical_rjcode=canonical)
+                        db.add(row)
+                    if incremental_mode or len(prior_rows) > 1:
+                        item["source_flags"].update(
+                            flag for prior in prior_rows for flag in str(prior.source_mask or "").split(",") if flag
+                        )
+                        row.source_tags = sorted({tag for prior in prior_rows for tag in prior.source_tags or []})
+                        row.created_at = min((prior.created_at for prior in prior_rows if prior.created_at), default=None)
+                        row.email_watcher_first_seen_at = min(
+                            (prior.email_watcher_first_seen_at for prior in prior_rows if prior.email_watcher_first_seen_at),
+                            default=None,
+                        )
+                    for obsolete in prior_rows:
+                        if obsolete is not row:
+                            db.delete(obsolete)
+                    image_url = item.get("image_url") or ""
+                    if image_cache_service.dlsite_cover_stage(image_url) == "released":
+                        cover_code = image_cache_service.extract_image_rjcode(image_url)
+                        if cover_code:
+                            for prior in prior_rows:
+                                if image_cache_service.cache_rjcode_for_url(prior.image_url, prior.display_rjcode) != cover_code:
+                                    continue
+                                variants = ("card", "list") if image_cache_service.dlsite_cover_stage(
+                                    str(prior.image_url or "")
+                                ) == "preview" else self._legacy_preview_cover_variants(
+                                    image_cache_service, prior, cover_code, release_dates_by_rjcode.get(cover_code)
+                                    or (item.get("release_date") if cover_code == canonical else ""),
+                                )
+                                for variant in variants:
+                                    image_cache_service.mark_preview_cover(cover_code, variant)
+                    row.display_rjcode = item["display_rjcode"]
+                    row.title = item["title"]
+                    row.maker_id = item["maker_id"]
+                    row.maker_name = item["maker_name"]
+                    row.image_url = image_url
+                    row.price_text = str(item.get("price_text") or "").strip() or None
+                    row.is_bonus_work = bool(item.get("is_bonus_work")) or canonical in confirmed_bonus_rjcodes
+                    row.has_bonus = bool(item.get("has_bonus"))
+                    row.source_mask = ",".join(sorted(item["source_flags"]))
+                    row.linked_rjcodes = item["linked_rjcodes"]
+                    if item["edition_facts"]:
+                        row.edition_facts = list({
+                            fact["rjcode"]: fact for fact in [
+                                *(row.edition_facts or []), *item["edition_facts"],
+                            ]
+                        }.values())
+                    row.has_kikoeru = bool(item["has_kikoeru"])
+                    row.kikoeru_found_rjcodes = list(item["kikoeru_found_rjcodes"] or [])
+                    row.kikoeru_subtitle_rjcodes = list(item["kikoeru_subtitle_rjcodes"] or [])
+                    row.has_dlsite = bool(item["has_dlsite"] or "dlsite" in item["source_flags"])
+                    row.has_asmr_one = bool(item["has_asmr_one"])
+                    row.asmr_available_rjcode = item["asmr_available_rjcode"]
+                    if row.is_bonus_work and self.normalize_rjcode(row.asmr_available_rjcode) != self.normalize_rjcode(row.display_rjcode):
+                        row.asmr_available_rjcode = None
+                        row.has_asmr_one = False
+                    row.kikoeru_work_id = item["kikoeru_work_id"]
+                    row.dlsite_cached_at = datetime.now() if row.has_dlsite else row.dlsite_cached_at
+                    row.asmr_one_cached_at = datetime.now() if row.has_asmr_one else row.asmr_one_cached_at
+                owned_rows_written = self._upsert_library_owned_rows_from_items(
+                    db,
+                    aggregated,
+                    prune_unmatched=bool(local_owned_stats.get("ready_index_available")),
+                )
+                if perf:
+                    perf.inc("local_owned_rows_written", owned_rows_written)
+                    perf.inc(
+                        "local_index_ready_available",
+                        1 if local_owned_stats.get("ready_index_available") else 0,
+                    )
+                removed_non_audio = 0
+                for code, obsolete in existing_rows.items():
+                    if code in non_audio_codes:
+                        db.delete(obsolete)
+                        removed_non_audio += 1
+                    elif not only_new_works and not unchecked_audio_codes.intersection(
+                        [code, obsolete.display_rjcode, *(obsolete.linked_rjcodes or [])]
+                    ):
+                        db.delete(obsolete)
+                perf.inc("dlsite_non_audio_removed", removed_non_audio)
+                with perf.timed("stage_index_db_commit"):
+                    db.flush()
+                    self._write_circle_index_release_dates(db, release_dates_by_rjcode)
+                    target_seq = self._circle_publication_target(db, circle_id)
+                    db.commit()
+            except Exception:
+                db.rollback()
+                log_circle_completion_event(
+                    "index_failed",
+                    status="failed",
+                    summary=f"社团索引失败：{circle_query}",
+                    circle_id=circle_id,
+                    circle_name=identity["circle_name"] or circle_query,
+                    detail={"perf": perf.snapshot()},
+                )
+                raise
+            finally:
+                db.close()
+            return newly_indexed_count, updated_version_group_count, removed_non_audio, target_seq
+
+        newly_indexed_count, updated_version_group_count, removed_non_audio, target_seq = await asyncio.to_thread(write_circle_index)
+        if cover_download_pairs or thumb_download_pairs:
+            # 索引换图单独调度，已有的页面封面后台任务不能吞掉本轮正式图。
+            self._schedule_circle_cover_cache(f"{circle_id}:index", cover_download_pairs, thumb_download_pairs)
+
+        for code in release_dates_by_rjcode:
+            self._metadata_cache.pop(code, None)
 
         # ★ bonus 字段补刷统一收口在写路径里跑一次：
         # ``_apply_dlsite_bonus_info`` 只覆盖了"本次真正向 DLsite 拉了一次 product 的"
@@ -9068,11 +9847,49 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
 
         report(97, "生成社团视图摘要", circle_id=circle_id)
         from .resource_source_service import get_resource_source_service
-        await asyncio.to_thread(get_resource_source_service().enqueue_circle, circle_id)
-        self.invalidate_completion_view_cache(circle_id)
-        published_ready = await self._wait_for_published_circle_revision(circle_id)
-        if not published_ready:
-            raise RuntimeError("社团索引快照尚未发布完成，不能生成完成记录")
+        resource_service = get_resource_source_service()
+        resource_probe_result: Dict[str, Any] = {"enqueued": 0, "rejected": []}
+        with perf.timed("stage_resource_probe_enqueue") if perf else contextlib.nullcontext():
+            if incremental_mode:
+                # 增量索引只为本轮实际解析/更新的作品组入队；已确认且未变化的组
+                # 已在前置筛选阶段复用，不能在这里再次触发 YAAS 探测。
+                changed_probe_codes = {
+                    code
+                    for item in aggregated.values()
+                    for code in (
+                        [item.get("canonical_rjcode"), item.get("display_rjcode")]
+                        + list(item.get("linked_rjcodes") or [])
+                    )
+                    if self.normalize_rjcode(code)
+                }
+                if changed_probe_codes:
+                    from .circle_subtitle_repair_service import get_circle_subtitle_repair_service
+                    resource_probe_result = await asyncio.to_thread(
+                        resource_service.enqueue_codes, changed_probe_codes,
+                    )
+                    await asyncio.to_thread(
+                        get_circle_subtitle_repair_service().enqueue_probe_codes,
+                        [canonical for canonical, item in aggregated.items() if not item.get("is_bonus_work")
+                         and not any(fact.get("work_type") == "MOV" for fact in item["edition_facts"])],
+                    )
+            else:
+                resource_probe_result = await asyncio.to_thread(resource_service.enqueue_circle, circle_id)
+        resource_probe_result = resource_probe_result or {"enqueued": 0, "rejected": []}
+        rejected_probe_items = list(resource_probe_result.get("rejected") or [])
+        if perf:
+            perf.inc("resource_probe_enqueued", int(resource_probe_result.get("enqueued") or 0))
+            perf.inc("resource_probe_rejected", len(rejected_probe_items))
+        if rejected_probe_items:
+            report(
+                97,
+                f"资源探测部分完成：入队 {int(resource_probe_result.get('enqueued') or 0)} 个，"
+                f"拒绝 {len(rejected_probe_items)} 个",
+                resource_probe_enqueued=int(resource_probe_result.get("enqueued") or 0),
+                resource_probe_rejected=len(rejected_probe_items),
+                resource_probe_rejections=rejected_probe_items[:10],
+            )
+        await asyncio.to_thread(self.invalidate_completion_view_cache, circle_id)
+        publication = await require_published(target_seq)
         summary = await asyncio.to_thread(self._read_published_completion, circle_id, "index_snapshot", include_dl_only=True)
         summary["downloadable_count"] = sum(1 for item in summary.get("works", [])
             if not item.get("server_owned") and item.get("has_downloadable_source"))
@@ -9087,8 +9904,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         _index_duration_ms = max(0, int((time.monotonic() - _index_start_monotonic) * 1000))
         # P0：完整耗时画像写进 detail.perf，方便后续 SQL 聚合 / Grafana 面板。
         perf_payload = perf.snapshot()
+        pending_relations = perf.counters.get("incremental_repair_pending", 0)
         log_circle_completion_event(
             "index_completed",
+            status="partial" if pending_relations or rejected_probe_items or unchecked_audio_codes else "success",
             summary=(
                 f"本地有 {indexed_counts['local_owned_count']} 个 / "
                 f"库存已收录 {indexed_counts['owned_count']} 个 / "
@@ -9119,8 +9938,18 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 "only_new_works": bool(only_new_works),
                 "existing_indexed_count": len(existing_canonical_rjcodes),
                 "skipped_existing_count": skipped_existing,
-                "newly_indexed_count": len(aggregated),
-                "published_snapshot_ready": published_ready,
+                "newly_indexed_count": newly_indexed_count,
+                "updated_version_group_count": updated_version_group_count,
+                "pending_relation_count": pending_relations,
+                "non_audio_removed_count": removed_non_audio,
+                "audio_type_unconfirmed_count": len(unchecked_audio_codes),
+                "resource_probe": {
+                    "enqueued": int(resource_probe_result.get("enqueued") or 0),
+                    "rejected_count": len(rejected_probe_items),
+                    "rejected": rejected_probe_items[:20],
+                },
+                "published_snapshot_ready": True,
+                "publication": publication,
             },
         )
         try:
@@ -9143,7 +9972,11 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 "only_new_works": bool(only_new_works),
                 "existing_indexed_count": len(existing_canonical_rjcodes),
                 "skipped_existing_count": skipped_existing,
-                "newly_indexed_count": len(aggregated),
+                "newly_indexed_count": newly_indexed_count,
+                "updated_version_group_count": updated_version_group_count,
+                "pending_relation_count": pending_relations,
+                "non_audio_removed_count": removed_non_audio,
+                "audio_type_unconfirmed_count": len(unchecked_audio_codes),
             },
         }
 
@@ -9152,31 +9985,50 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         from .circle_completion_read_model import read_recent
         return await asyncio.to_thread(read_recent, SessionLocal, self.normalize_circle_name(keyword), limit)
 
-    async def _wait_for_published_circle_revision(self, circle_id: str, *, timeout_seconds: float = 12.0) -> bool:
-        """索引写入提交后等待物化快照追上，避免完成日志读取到旧空快照。"""
-        deadline = time.monotonic() + max(0.5, float(timeout_seconds or 12.0))
+    @staticmethod
+    def _circle_publication_target(db, circle_id: str) -> int:
+        from ..models.database import CircleCompletionControl
+        control = db.get(CircleCompletionControl, circle_id, populate_existing=True)
+        return int(control.requested_seq) if control else 0
 
-        def state() -> Tuple[int, int]:
-            from ..models.database import CircleCompletionControl, CircleCompletionHead
+    def _current_circle_publication_target(self, circle_id: str) -> int:
+        with SessionLocal() as db:
+            return self._circle_publication_target(db, circle_id)
+
+    async def _wait_for_published_circle_revision(
+        self, circle_id: str, target_seq: int, *, timeout_seconds: float = 12.0,
+        cancel_callback: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """只等本次事实事务产生的序号，不追逐后续后台写入。"""
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+
+        def state() -> Dict[str, Any]:
+            from sqlalchemy import select
+            from ..models.database import CircleCompletionControl as Control, CircleCompletionHead as Head
+            from .log_sanitizer import sanitize_text_for_log
             with SessionLocal() as db:
-                control = db.get(CircleCompletionControl, str(circle_id or ""))
-                head = db.get(CircleCompletionHead, str(circle_id or ""))
-                return (
-                    int(getattr(control, "requested_seq", 0) or 0),
-                    int(getattr(head, "applied_seq", 0) or 0) if head and head.revision and head.active_generation else -1,
-                )
+                row = db.execute(select(Control, Head).outerjoin(
+                    Head, Head.circle_id == Control.circle_id,
+                ).where(Control.circle_id == circle_id)).first()
+                control, head = row if row is not None else (None, None)
+                return {
+                    "target_seq": target_seq,
+                    "requested_seq": int(control.requested_seq) if control else 0,
+                    "applied_seq": int(head.applied_seq) if head and head.revision and head.active_generation else -1,
+                    "building": bool(control and control.lease_until and control.lease_until > get_local_now()),
+                    "worker_error": sanitize_text_for_log(
+                        (control.last_error or "").partition("\n")[0] if control else "", max_length=300,
+                    ),
+                }
 
-        while time.monotonic() < deadline:
-            requested_seq, applied_seq = await asyncio.to_thread(state)
-            if requested_seq <= applied_seq:
-                return True
-            await asyncio.sleep(0.15)
-        requested_seq, applied_seq = await asyncio.to_thread(state)
-        logger.warning(
-            "[社团补全] 索引完成日志等待物化超时 circle_id=%s requested_seq=%s applied_seq=%s",
-            circle_id, requested_seq, applied_seq,
-        )
-        return requested_seq <= applied_seq
+        while True:
+            if cancel_callback and cancel_callback():
+                raise asyncio.CancelledError()
+            publication = await asyncio.to_thread(state)
+            remaining = deadline - time.monotonic()
+            if publication["applied_seq"] >= target_seq or remaining <= 0:
+                return publication
+            await asyncio.sleep(min(0.15, remaining))
 
     def _build_filter_skip_reasons(self, resources: List[Dict[str, Any]]) -> Dict[str, List[str]]:
         config = get_config()
@@ -9718,32 +10570,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 pass
         return self._download_preview_job_snapshot(payload)
 
-    async def refresh_circle_owned_state(
-        self,
-        circle_id: str,
-        canonical_rjcodes: List[str],
-        *,
-        progress_callback: Optional[Callable[..., None]] = None,
-        cancel_callback: Optional[Callable[[], bool]] = None,
-    ) -> Dict[str, Any]:
-        """只从 ready 库存索引批量刷新本地拥有态，不触发任何外部请求。"""
-        from .activity_log_service import log_circle_completion_event
-
-        normalized_codes: List[str] = []
-        for value in canonical_rjcodes or []:
-            code = self.normalize_rjcode(value)
-            if code and code not in normalized_codes:
-                normalized_codes.append(code)
-        if not circle_id:
-            raise ValueError("缺少社团标识")
-        if not normalized_codes:
-            raise ValueError("没有选中要刷新的作品")
-
-        def report(progress: int, step: str, **meta: Any) -> None:
-            if progress_callback:
-                progress_callback(progress, step, **meta)
-
-        report(5, "读取选中作品", total_count=len(normalized_codes), processed_count=0)
+    @staticmethod
+    def _load_selected_refresh_rows(circle_id, normalized_codes):
+        # 读事务在工作线程内结束，网络阶段只使用脱管对象。
         db = SessionLocal()
         try:
             catalog = db.query(CircleCatalog).filter(CircleCatalog.circle_id == circle_id).first()
@@ -9762,6 +10591,38 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             db.expunge_all()
         finally:
             db.close()
+        return catalog, rows
+
+    async def refresh_circle_owned_state(
+        self,
+        circle_id: str,
+        canonical_rjcodes: List[str],
+        *,
+        progress_callback: Optional[Callable[..., None]] = None,
+        cancel_callback: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """从库存索引刷新拥有态，并用已有 DLsite 证据补齐缺失的特典归属。"""
+        from .activity_log_service import log_circle_completion_event
+        from .dlsite_edition_bonus import repair_cached_bonus_parents
+
+        normalized_codes: List[str] = []
+        for value in canonical_rjcodes or []:
+            code = self.normalize_rjcode(value)
+            if code and code not in normalized_codes:
+                normalized_codes.append(code)
+        if not circle_id:
+            raise ValueError("缺少社团标识")
+        if not normalized_codes:
+            raise ValueError("没有选中要刷新的作品")
+
+        def report(progress: int, step: str, **meta: Any) -> None:
+            if progress_callback:
+                progress_callback(progress, step, **meta)
+
+        report(5, "读取选中作品", total_count=len(normalized_codes), processed_count=0)
+        catalog, rows = await asyncio.to_thread(
+            self._load_selected_refresh_rows, circle_id, normalized_codes,
+        )
 
         if cancel_callback and cancel_callback():
             raise RuntimeError("用户取消")
@@ -9789,7 +10650,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             }
 
         report(30, "批量查询库存索引", total_count=len(rows), processed_count=0)
-        owned_stats = self._apply_library_index_owned_state_to_items(items_by_canonical)
+        owned_stats = await asyncio.to_thread(self._apply_library_index_owned_state_to_items, items_by_canonical)
         if not owned_stats.get("ready_index_available"):
             raise ValueError("库存索引尚未就绪，无法刷新本地拥有状态")
         if cancel_callback and cancel_callback():
@@ -9802,79 +10663,106 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             processed_count=0,
             kikoeru_owned_count=int(owned_stats.get("owned_count") or 0),
         )
-        refreshed_items: List[Dict[str, Any]] = []
-        write_db = SessionLocal()
-        try:
-            now_ts = datetime.now()
-            for row in rows:
-                canonical = self.normalize_rjcode(row.canonical_rjcode)
-                item = items_by_canonical.get(canonical)
-                if not item:
-                    continue
-                found_rjcodes = [
-                    code
-                    for code in (self.normalize_rjcode(value) for value in list(item.get("kikoeru_found_rjcodes") or []))
-                    if code
-                ]
-                subtitle_rjcodes = [
-                    code
-                    for code in (self.normalize_rjcode(value) for value in list(item.get("kikoeru_subtitle_rjcodes") or []))
-                    if code
-                ]
-                source_flags = set(item.get("source_flags") or set())
-                if item.get("local_owned"):
-                    source_flags.add("kikoeru")
-                else:
-                    source_flags.discard("kikoeru")
-
-                previous = before_by_canonical.get(canonical) or {}
-                changed = (
-                    bool(previous.get("has_kikoeru")) != bool(item.get("local_owned"))
-                    or list(previous.get("found_rjcodes") or []) != sorted(found_rjcodes)
-                    or list(previous.get("subtitle_rjcodes") or []) != sorted(subtitle_rjcodes)
+        def write_owned_state():
+            refreshed_items: List[Dict[str, Any]] = []
+            write_db = SessionLocal()
+            try:
+                now_ts = datetime.now()
+                repaired_bonus_parents = repair_cached_bonus_parents(
+                    get_dlsite_bonus_probe_service(), write_db, circle_id, items_by_canonical.keys(),
                 )
-                row.has_kikoeru = bool(item.get("local_owned"))
-                row.kikoeru_found_rjcodes = found_rjcodes
-                row.kikoeru_subtitle_rjcodes = subtitle_rjcodes
-                row.source_mask = ",".join(sorted(source_flags))
-                row.updated_at = now_ts
-                write_db.merge(row)
+                write_rows = {row.canonical_rjcode: row for row in write_db.query(CircleWork).filter(
+                    CircleWork.circle_id == circle_id,
+                    CircleWork.canonical_rjcode.in_(items_by_canonical),
+                ).all()}
+                for row in rows:
+                    canonical = self.normalize_rjcode(row.canonical_rjcode)
+                    item = items_by_canonical.get(canonical)
+                    current = write_rows.get(canonical)
+                    if not item or current is None:
+                        continue
+                    found_rjcodes = [
+                        code
+                        for code in (self.normalize_rjcode(value) for value in list(item.get("kikoeru_found_rjcodes") or []))
+                        if code
+                    ]
+                    subtitle_rjcodes = [
+                        code
+                        for code in (self.normalize_rjcode(value) for value in list(item.get("kikoeru_subtitle_rjcodes") or []))
+                        if code
+                    ]
+                    source_flags = set((current.source_mask or "").split(",")) - {""}
+                    if item.get("local_owned"):
+                        source_flags.add("kikoeru")
+                    else:
+                        source_flags.discard("kikoeru")
 
-                refreshed_items.append({
-                    "canonical_rjcode": canonical,
-                    "title": str(row.title or ""),
-                    "display_rjcode": str(row.display_rjcode or canonical),
-                    "has_kikoeru": bool(item.get("local_owned")),
-                    "local_owned": bool(item.get("local_owned")),
-                    "server_match_rjcodes": found_rjcodes,
-                    "server_match_primary_rjcode": found_rjcodes[0] if found_rjcodes else "",
-                    "subtitle_present": bool(subtitle_rjcodes),
-                    "local_subtitle_present": bool(item.get("local_subtitle_present")),
-                    "local_folder_size": int(item.get("local_folder_size") or 0),
-                    "local_file_count": int(item.get("local_file_count") or 0),
-                    "subtitle_file_count": int(item.get("subtitle_file_count") or 0),
-                    "subtitle_dir": str(item.get("subtitle_dir") or ""),
-                    "changed": changed,
-                    "change_count": 1 if changed else 0,
-                })
+                    previous = before_by_canonical.get(canonical) or {}
+                    changed = (
+                        bool(previous.get("has_kikoeru")) != bool(item.get("local_owned"))
+                        or list(previous.get("found_rjcodes") or []) != sorted(found_rjcodes)
+                        or list(previous.get("subtitle_rjcodes") or []) != sorted(subtitle_rjcodes)
+                        or canonical in repaired_bonus_parents
+                    )
+                    current.has_kikoeru = bool(item.get("local_owned"))
+                    current.kikoeru_found_rjcodes = found_rjcodes
+                    current.kikoeru_subtitle_rjcodes = subtitle_rjcodes
+                    current.source_mask = ",".join(sorted(source_flags))
+                    current.updated_at = now_ts
 
-            self._upsert_library_owned_rows_from_items(
-                write_db,
-                items_by_canonical,
-                prune_unmatched=True,
-            )
-            catalog.last_local_sync_at = now_ts
-            catalog.updated_at = now_ts
-            write_db.merge(catalog)
-            write_db.commit()
-        except Exception:
-            write_db.rollback()
-            raise
-        finally:
-            write_db.close()
+                    refreshed_items.append({
+                        "canonical_rjcode": canonical,
+                        "title": str(row.title or ""),
+                        "display_rjcode": str(row.display_rjcode or canonical),
+                        "has_kikoeru": bool(item.get("local_owned")),
+                        "local_owned": bool(item.get("local_owned")),
+                        "server_match_rjcodes": found_rjcodes,
+                        "server_match_primary_rjcode": found_rjcodes[0] if found_rjcodes else "",
+                        "subtitle_present": bool(subtitle_rjcodes),
+                        "local_subtitle_present": bool(item.get("local_subtitle_present")),
+                        "local_folder_size": int(item.get("local_folder_size") or 0),
+                        "local_file_count": int(item.get("local_file_count") or 0),
+                        "subtitle_file_count": int(item.get("subtitle_file_count") or 0),
+                        "subtitle_dir": str(item.get("subtitle_dir") or ""),
+                        "changed": changed,
+                        "change_count": 1 if changed else 0,
+                    })
+
+                self._upsert_library_owned_rows_from_items(
+                    write_db,
+                    items_by_canonical,
+                    prune_unmatched=True,
+                )
+                catalog.last_local_sync_at = now_ts
+                catalog.updated_at = now_ts
+                write_db.merge(catalog)
+                publication_target = 0
+                if repaired_bonus_parents:
+                    write_db.flush()
+                    publication_target = self._circle_publication_target(write_db, circle_id)
+                write_db.commit()
+            except Exception:
+                write_db.rollback()
+                raise
+            finally:
+                write_db.close()
+            return refreshed_items, repaired_bonus_parents, publication_target
+
+        refreshed_items, repaired_bonus_parents, publication_target = await asyncio.to_thread(write_owned_state)
 
         changed_count = sum(1 for item in refreshed_items if item.get("changed"))
         owned_count = int(owned_stats.get("owned_count") or 0)
+        repaired_count = len(repaired_bonus_parents)
+        for code in repaired_bonus_parents.values():
+            self._metadata_cache.pop(code, None)
+        await asyncio.to_thread(self.invalidate_completion_view_cache, circle_id)
+        publication_pending = False
+        if publication_target:
+            report(95, "等待特典挂载发布", repaired_bonus_parent_count=repaired_count)
+            publication = await self._wait_for_published_circle_revision(
+                circle_id, publication_target, cancel_callback=cancel_callback,
+            )
+            publication_pending = publication["applied_seq"] < publication_target
         report(
             100,
             "本地拥有状态刷新完成",
@@ -9882,6 +10770,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             processed_count=len(rows),
             changed_count=changed_count,
             kikoeru_owned_count=owned_count,
+            repaired_bonus_parent_count=repaired_count,
             owned_only=True,
         )
         log_circle_completion_event(
@@ -9895,10 +10784,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 "changed_count": changed_count,
                 "kikoeru_owned_count": owned_count,
                 "owned_only": True,
+                "repaired_bonus_parent_count": repaired_count,
                 "canonical_rjcodes": normalized_codes[:200],
             },
         )
-        self.invalidate_completion_view_cache(circle_id)
         return {
             "circle_id": circle_id,
             "circle_name": catalog.circle_name,
@@ -9908,8 +10797,29 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             "asmr_available_count": sum(1 for row in rows if row.has_asmr_one),
             "kikoeru_owned_count": owned_count,
             "owned_only": True,
+            "repaired_bonus_parent_count": repaired_count,
+            "bonus_publication_pending": publication_pending,
             "items": refreshed_items,
         }
+
+    async def _refresh_selected_edition_candidates(self, rows, *, force_refresh):
+        semaphore = asyncio.Semaphore(10)
+
+        async def fetch(code):
+            async with semaphore:
+                product = await self._get_circle_candidate_product(code, refresh=force_refresh)
+                fact = await self._circle_edition_candidate(product)
+            if not fact:
+                return None
+            return dict(rjcode=code, title=product.get("work_name") or "",
+                        maker_id=fact["maker_id"], maker_name=product.get("maker_name"),
+                        source="dlsite", _asmr_checked=True, _edition_fact=fact)
+
+        codes = {code for row in rows if not row.is_bonus_work
+                 for code in (row.canonical_rjcode, row.display_rjcode) if code}
+        candidates = [item for item in await asyncio.gather(*(fetch(code) for code in sorted(codes))) if item]
+        await self._expand_circle_editions(candidates, set(), refresh=force_refresh)
+        return candidates
 
     async def refresh_circle_works(
         self,
@@ -9932,35 +10842,50 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         if not normalized_codes:
             raise ValueError("没有选中要刷新的作品")
 
-        # === 阶段 A：短读事务 ===
-        # 之前这里是"一个 db session 跨越整个循环"，循环里有十几个 await HTTP IO
-        # （resolve_canonical / fetch_metadata / probe kikoeru / download_many 等），
-        # SQLAlchemy session 自始至终都占着一个连接，又随 row.x = y 长时间持有事务，
-        # 其他任何写库的接口（任务中心写状态、操作日志、
-        # 邮件监听、库存索引等）就只能排到 30s busy_timeout 兜底队列里慢慢等。
-        # 现在拆成"读 → 无 session 跑 IO → 写"三段：循环期间 connection / 写锁
-        # 全部释放，其他页面 API 不会再被这条长任务卡住。
-        db = SessionLocal()
-        try:
-            catalog = db.query(CircleCatalog).filter(CircleCatalog.circle_id == circle_id).first()
-            if catalog is None:
-                raise ValueError("社团不存在")
-            rows = (
-                db.query(CircleWork)
-                .filter(CircleWork.circle_id == circle_id, CircleWork.canonical_rjcode.in_(normalized_codes))
-                .all()
-            )
-            if not rows:
-                raise ValueError("没有找到选中的作品")
-            # expunge_all 让 catalog / rows 脱管：循环中可以继续读写它们的 attributes，
-            # 但 session 不再跟踪 dirty 状态、也不再持有连接。
-            db.expunge_all()
-        finally:
-            db.close()
-
-        verified_bonus_rjcodes = self._load_bonus_rjcodes_for_owned_state(set(normalized_codes))
+        catalog, rows = await asyncio.to_thread(
+            self._load_selected_refresh_rows, circle_id, normalized_codes,
+        )
+        verified_bonus_rjcodes = await asyncio.to_thread(
+            self._load_bonus_rjcodes_for_owned_state, set(normalized_codes),
+        )
 
         try:
+            selected_editions = await self._refresh_selected_edition_candidates(rows, force_refresh=force_refresh)
+            facts_by_canonical = defaultdict(list)
+            candidates_by_canonical = {}
+            for item in selected_editions:
+                fact = item["_edition_fact"]
+                code = item["rjcode"]
+                if catalog.circle_id.startswith("RG") and item["maker_id"] != catalog.circle_id:
+                    continue
+                # 日文发行事实包含自己的语言链，避免受旧反向翻译边影响。
+                if fact.get("language_members", {}).get("JPN") == code:
+                    canonical = code
+                else:
+                    relation = await self.resolve_canonical_rj(code, refresh=force_refresh)
+                    canonical = self.normalize_rjcode(relation.get("canonical_rjcode")) or code
+                facts_by_canonical[canonical].append(fact)
+                candidates_by_canonical.setdefault(canonical, item)
+            if facts_by_canonical:
+                remaining = set(facts_by_canonical) - set(normalized_codes)
+                def load_linked_rows():
+                    with SessionLocal() as db:
+                        linked_rows = db.query(CircleWork).filter(
+                            CircleWork.circle_id == circle_id, CircleWork.canonical_rjcode.in_(remaining),
+                        ).all() if remaining else []
+                        db.expunge_all()
+                    return linked_rows
+
+                linked_rows = await asyncio.to_thread(load_linked_rows)
+                rows.extend(linked_rows)
+                for canonical in sorted(remaining - {row.canonical_rjcode for row in linked_rows}):
+                    item = candidates_by_canonical[canonical]
+                    rows.append(CircleWork(
+                        id=str(uuid.uuid4()), circle_id=circle_id, canonical_rjcode=canonical,
+                        display_rjcode=item["rjcode"], title=item["title"], maker_id=item["maker_id"],
+                        maker_name=item.get("maker_name"), source_mask="dlsite",
+                        has_dlsite=True,
+                    ))
             refreshed_items = []
             refreshed_count = 0
             asmr_available_count = 0
@@ -10085,6 +11010,12 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 if cancel_callback and cancel_callback():
                     raise RuntimeError("用户取消")
                 canonical = self.normalize_rjcode(row.canonical_rjcode)
+                if facts := facts_by_canonical.get(canonical):
+                    row.edition_facts = list({fact["rjcode"]: fact for fact in (
+                        *(row.edition_facts or ()), *facts,
+                    )}.values())
+                is_movie = any(entry.get("work_type") == "MOV" and not entry.get("bonus")
+                               for entry in (row.edition_facts or []))
                 preferred_seed = row.display_rjcode or canonical
                 previous_snapshot = {
                     "display_rjcode": str(row.display_rjcode or "").strip(),
@@ -10167,7 +11098,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                         if not (metadata_map.get(self.normalize_rjcode(variant.get("rjcode"))) or {}).get("is_bonus_work")
                     ]
                     linked_rjcodes = [variant["rjcode"] for variant in allowed_variants if variant.get("rjcode")]
-                if is_bonus_work:
+                if is_movie:
+                    actual_norm = resolved_asmr_norm = ""
+                elif is_bonus_work:
                     exact = self._completion_bonus_display_rjcode(canonical, row.display_rjcode, metadata_map)
                     actual_rjcode = None
                     asmr_probe_status = ASMR_PROBE_STATUS_MISSING
@@ -10235,7 +11168,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     "source_flags": set(),
                     "is_bonus_work": is_bonus_work,
                 }
-                local_owned_stats = self._apply_library_index_owned_state_to_items({canonical: local_state_item})
+                local_owned_stats = await asyncio.to_thread(
+                    self._apply_library_index_owned_state_to_items, {canonical: local_state_item},
+                )
                 if local_owned_stats.get("ready_index_available"):
                     local_owned_ready_index_available = True
                     local_owned_items_for_write[canonical] = local_state_item
@@ -10406,26 +11341,29 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 asmr_available_count=asmr_available_count,
                 kikoeru_owned_count=kikoeru_owned_count,
             )
-            now_ts = datetime.now()
-            catalog.last_indexed_at = now_ts
-            catalog.updated_at = now_ts
-            write_db = SessionLocal()
-            try:
-                for refreshed_row in rows:
-                    write_db.merge(refreshed_row)
-                if local_owned_items_for_write:
-                    self._upsert_library_owned_rows_from_items(
-                        write_db,
-                        local_owned_items_for_write,
-                        prune_unmatched=local_owned_ready_index_available,
-                    )
-                write_db.merge(catalog)
-                write_db.commit()
-            except Exception:
-                write_db.rollback()
-                raise
-            finally:
-                write_db.close()
+            def write_selected_works():
+                now_ts = datetime.now()
+                catalog.last_indexed_at = now_ts
+                catalog.updated_at = now_ts
+                write_db = SessionLocal()
+                try:
+                    for refreshed_row in rows:
+                        write_db.merge(refreshed_row)
+                    if local_owned_items_for_write:
+                        self._upsert_library_owned_rows_from_items(
+                            write_db,
+                            local_owned_items_for_write,
+                            prune_unmatched=local_owned_ready_index_available,
+                        )
+                    write_db.merge(catalog)
+                    write_db.commit()
+                except Exception:
+                    write_db.rollback()
+                    raise
+                finally:
+                    write_db.close()
+
+            await asyncio.to_thread(write_selected_works)
 
             # ★ bonus 字段补刷（和 index_circle_catalog 保持一致）：
             # 浏览路径已经退化成纯 DB 读、不再做 lazy_refresh，所以"刷新选中作品"
@@ -10463,7 +11401,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             await self._refresh_circle_bonus_fields(
                 circle_id,
                 bonus_lookup_rjcodes,
-                canonical_filter=normalized_codes,
+                canonical_filter=[row.canonical_rjcode for row in rows],
                 force=True,
             )
 
@@ -10495,7 +11433,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     "refreshed_items": refreshed_items[:50],
                 },
             )
-            self.invalidate_completion_view_cache(circle_id)
+            await asyncio.to_thread(self.invalidate_completion_view_cache, circle_id)
             return {
                 "circle_id": circle_id,
                 "circle_name": catalog.circle_name,

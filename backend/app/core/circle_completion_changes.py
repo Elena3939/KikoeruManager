@@ -38,11 +38,21 @@ RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
           'local_downloaded_count', value->'local_downloaded_count')
       WHEN source_table = 'circle_completion_cover_facts' THEN
         jsonb_build_object('rjcode', value->'rjcode', 'conclusion', value->'conclusion')
+      WHEN source_table = 'dlsite_bonus_probe_cache' THEN
+        jsonb_build_object('rjcode', value->'rjcode',
+                           'is_hidden_bonus_audio', value->'is_hidden_bonus_audio')
+      WHEN source_table = 'circle_catalogs' THEN
+        value - ARRAY['updated_at','last_indexed_at','last_local_sync_at']
+      WHEN source_table = 'dlsite_bonus_probe_dates' THEN
+        CASE WHEN value->>'status' = 'completed' AND value->>'gap_limit' = '500'
+          THEN jsonb_build_object('maker_id', value->'maker_id', 'release_date', value->'release_date',
+                                 'mode', value->'mode', 'status', value->'status', 'gap_limit', value->'gap_limit')
+        END
       ELSE value - ARRAY['updated_at','checked_at','cached_at']
     END
 $$;
 CREATE OR REPLACE FUNCTION circle_completion_capture() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE rows jsonb; codes text[]; circles text[];
+DECLARE rows jsonb; codes text[]; circles text[]; affected_date record;
 BEGIN
     IF TG_OP = 'INSERT' THEN
         SELECT jsonb_agg(to_jsonb(n)) INTO rows FROM new_rows n;
@@ -59,14 +69,29 @@ BEGIN
             UNION ALL (SELECT value FROM new_values EXCEPT SELECT value FROM old_values)
         ) SELECT jsonb_agg(value) INTO rows FROM changed;
     END IF;
+    IF TG_TABLE_NAME = 'dlsite_bonus_probe_cache' AND rows IS NOT NULL THEN
+        SELECT jsonb_agg(value) INTO rows
+        FROM jsonb_array_elements(rows) AS changed(value)
+        WHERE value->>'is_hidden_bonus_audio' = 'true';
+    END IF;
     IF rows IS NULL THEN RETURN NULL; END IF;
     IF TG_TABLE_NAME = 'dlsite_bonus_probe_dates' THEN
-        SELECT array_agg(DISTINCT w.circle_id) INTO circles
-        FROM jsonb_array_elements(rows) r
-        JOIN work_metadata m ON m.maker_id = r->>'maker_id' AND m.release_date = r->>'release_date'
-        JOIN circle_works w ON w.canonical_rjcode = m.rjcode OR w.display_rjcode = m.rjcode
-            OR w.linked_rjcodes @> jsonb_build_array(m.rjcode);
-        PERFORM circle_completion_enqueue(circles, ARRAY[]::text[], TG_TABLE_NAME, true);
+        FOR affected_date IN
+            WITH dates AS (
+                SELECT DISTINCT r->>'maker_id' AS maker_id, r->>'release_date' AS release_date
+                FROM jsonb_array_elements(rows) r
+                WHERE r->>'status' = 'completed' AND r->>'gap_limit' = '500'
+            )
+            SELECT w.circle_id, array_agg(DISTINCT w.canonical_rjcode) AS codes
+            FROM dates d
+            JOIN work_metadata m USING (maker_id, release_date)
+            JOIN circle_works w ON w.canonical_rjcode = m.rjcode OR w.display_rjcode = m.rjcode
+                OR w.linked_rjcodes @> jsonb_build_array(m.rjcode)
+            GROUP BY w.circle_id ORDER BY w.circle_id
+        LOOP
+            PERFORM circle_completion_enqueue(ARRAY[affected_date.circle_id]::text[],
+                affected_date.codes, TG_TABLE_NAME);
+        END LOOP;
         RETURN NULL;
     END IF;
     IF TG_TABLE_NAME = 'circle_completion_cover_facts' AND TG_OP <> 'UPDATE' THEN

@@ -381,7 +381,7 @@ class MetadataService:
     async def _fetch_by_rj(self, rjcode: str, *, path: str = "", force_refresh: bool = False) -> dict:
 
         if self.config.metadata.cache_enabled and not force_refresh:
-            cached = self._get_cached_metadata(rjcode)
+            cached = await asyncio.to_thread(self._get_cached_metadata, rjcode)
             if cached and not self._should_refresh_cached_metadata(cached):
                 logger.info("使用缓存元数据: %s", rjcode)
                 payload = cached.to_dict()
@@ -457,7 +457,7 @@ class MetadataService:
             and metadata.metadata_source != "minimal"
             and metadata.metadata_verification_status == "verified"
         ):
-            self._cache_metadata(metadata)
+            await asyncio.to_thread(self._cache_metadata, metadata)
         return payload
 
     def _should_refresh_cached_metadata(self, cached: WorkMetadataModel) -> bool:
@@ -768,21 +768,25 @@ class MetadataService:
         # 已有时间戳的就算 is_bonus_work=False 也"理论上"代表实际确认过不是特典，跳过。
         # ``force=True`` 时绕过这条过滤，对所有传进来的 RJ 都重新拉一次 product_info_ajax，
         # 用于修复"接口失败被错误打时间戳"的存量数据。
-        db = next(get_db())
-        try:
-            query = db.query(WorkMetadataModel).filter(
-                WorkMetadataModel.rjcode.in_(normalized)
-            )
-            if not force:
-                query = query.filter(WorkMetadataModel.bonus_info_checked_at.is_(None))
-            rows = query.all()
-            from .release_dates import is_unreleased
-            pending = [
-                str(row.rjcode or "").strip().upper() for row in rows
-                if str(row.rjcode or "").strip() and not is_unreleased(row.release_date)
-            ]
-        finally:
-            db.close()
+        def load_pending():
+            db = next(get_db())
+            try:
+                query = db.query(WorkMetadataModel).filter(
+                    WorkMetadataModel.rjcode.in_(normalized)
+                )
+                if not force:
+                    query = query.filter(WorkMetadataModel.bonus_info_checked_at.is_(None))
+                rows = query.all()
+                from .release_dates import is_unreleased
+                pending = [
+                    str(row.rjcode or "").strip().upper() for row in rows
+                    if str(row.rjcode or "").strip() and not is_unreleased(row.release_date)
+                ]
+            finally:
+                db.close()
+            return pending
+
+        pending = await asyncio.to_thread(load_pending)
         if not pending:
             return {}
 
@@ -813,34 +817,37 @@ class MetadataService:
             success_payload[rj] = (is_bonus, has_bonus_value)
 
         if success_payload:
-            db = next(get_db())
-            try:
-                rows = (
-                    db.query(WorkMetadataModel)
-                    .filter(WorkMetadataModel.rjcode.in_(list(success_payload.keys())))
-                    .all()
-                )
-                for row in rows:
-                    rj = str(row.rjcode or "").strip().upper()
-                    payload = success_payload.get(rj)
-                    if not payload:
-                        continue
-                    is_bonus, has_bonus_value = payload
-                    row.is_bonus_work = is_bonus
-                    row.has_bonus = has_bonus_value
-                    row.bonus_info_checked_at = now
-                    updated[rj] = {
-                        "is_bonus_work": is_bonus,
-                        "has_bonus": has_bonus_value,
-                        "bonus_info_checked_at": now.isoformat(),
-                    }
-                db.commit()
-            except Exception as exc:
-                logger.warning("更新 work_metadata bonus 字段失败: %s", exc)
-                db.rollback()
-                updated.clear()
-            finally:
-                db.close()
+            def write_bonus_updates():
+                db = next(get_db())
+                try:
+                    rows = (
+                        db.query(WorkMetadataModel)
+                        .filter(WorkMetadataModel.rjcode.in_(list(success_payload.keys())))
+                        .all()
+                    )
+                    for row in rows:
+                        rj = str(row.rjcode or "").strip().upper()
+                        payload = success_payload.get(rj)
+                        if not payload:
+                            continue
+                        is_bonus, has_bonus_value = payload
+                        row.is_bonus_work = is_bonus
+                        row.has_bonus = has_bonus_value
+                        row.bonus_info_checked_at = now
+                        updated[rj] = {
+                            "is_bonus_work": is_bonus,
+                            "has_bonus": has_bonus_value,
+                            "bonus_info_checked_at": now.isoformat(),
+                        }
+                    db.commit()
+                except Exception as exc:
+                    logger.warning("更新 work_metadata bonus 字段失败: %s", exc)
+                    db.rollback()
+                    updated.clear()
+                finally:
+                    db.close()
+
+            await asyncio.to_thread(write_bonus_updates)
 
         if updated:
             logger.info("[bonus_lazy_refresh] 补刷 %s 个作品的 bonus 字段", len(updated))

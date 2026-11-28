@@ -189,7 +189,7 @@ class ResourceSourceService:
         from ..models.link_sheet import LinkSheetCurrent
         codes = {code for item in items for code in item.get('resource_probe_rjcodes',
                  [item.get('canonical_rjcode'), item.get('display_rjcode')]) if code}
-        # 链接库比对的是作品完整关联链；resource_probe_rjcodes 只覆盖 YAAS
+        # 妙蛙种子库比对的是作品完整关联链；resource_probe_rjcodes 只覆盖 YAAS
         # 探测编号，不能拿它作为妙蛙种子 RJ 对比的范围。
         sheet_lookup_codes = {
             code
@@ -214,7 +214,7 @@ class ResourceSourceService:
             item['resource_sources'] = ([{'id': 'asmr.one', 'label': 'asmr.one'}] if item.get('has_asmr_one') else [])
             if hits:
                 item['resource_sources'].append({'id': SOURCE, 'label': 'YAAS', 'rjcodes': hits})
-            # 特典有独立 RJ；本体/语言关联 RJ 的链接库资源不能继承给特典。
+            # 特典有独立 RJ；本体/语言关联 RJ 的妙蛙种子库资源不能继承给特典。
             # 普通作品仍按完整关联链匹配，保留本体与语言版本的现有行为。
             if item.get('is_bonus_work'):
                 sheet_item_codes = list(dict.fromkeys([
@@ -570,7 +570,7 @@ class ResourceSourceService:
         raise ResourceSourceError('YAAS 下载节点跳转或限流次数过多，请稍后重试')
 
     async def combine_plan(self, rjcode, asmr_builder, refresh=False, *, exact=False, sheet_plans=None):
-        """来源并发查询；批量预览可传入本次请求已读取的链接库计划。"""
+        """来源并发查询；批量预览可传入本次请求已读取的妙蛙种子库计划。"""
         options, errors = [], []
         from .link_sheet_service import get_link_sheet_service
         sources = ['asmr.one', SOURCE, 'link_sheet']
@@ -712,14 +712,40 @@ class ResourceSourceService:
                 codes.add(row.canonical_rjcode)
                 codes.add(row.display_rjcode)
                 codes.update(row.linked_rjcodes or [])
-        self.enqueue_codes(codes)
+        return self.enqueue_codes(codes)
 
     def enqueue_codes(self, codes, *, refresh=False):
         """关联链确定后即可入队，与 ASMR/元数据阶段重叠执行。"""
         from ..models.database import WorkMetadata
-        codes = {normalize_rj(code) for code in codes if normalize_rj(code)}
+        normalized_codes = set()
+        rejected = []
+        for code in codes:
+            try:
+                normalized = normalize_rj(code)
+            except ValueError as exc:
+                rejected.append({
+                    "field": "resource_probe_rjcodes",
+                    "value": repr(code)[:120],
+                    "reason": str(exc),
+                })
+                continue
+            if not re.fullmatch(r"RJ\d{6,8}", str(normalized or "")):
+                rejected.append({
+                    "field": "resource_probe_rjcodes",
+                    "value": repr(code)[:120],
+                    "reason": "该来源只支持 RJ 六位或八位作品号",
+                })
+                continue
+            normalized_codes.add(normalized)
+        if rejected:
+            logging.getLogger(__name__).error(
+                "YAAS 资源探测入队部分完成：拒绝 %d 个不支持作品号，样本=%s",
+                len(rejected),
+                rejected[:10],
+            )
+        codes = normalized_codes
         if not codes:
-            return
+            return {"enqueued": 0, "rejected": rejected}
         with SessionLocal() as db:
             unreleased = {
                 row.rjcode for row in db.query(WorkMetadata.rjcode, WorkMetadata.release_date).filter(
@@ -738,6 +764,7 @@ class ResourceSourceService:
                 )
                 db.execute(statement)
             db.commit()
+        return {"enqueued": len(values), "rejected": rejected}
 
     def pending_codes(self):
         from ..models.database import WorkMetadata

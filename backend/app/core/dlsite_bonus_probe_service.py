@@ -6,8 +6,8 @@ import re
 import uuid
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta
-from sqlalchemy import or_, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import any_, bindparam, or_, text
+from sqlalchemy.dialects.postgresql import ARRAY, insert as pg_insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from ..config.settings import BonusProbeConfig, get_config
@@ -32,6 +32,7 @@ from .dlsite_service import (
 )
 from .resource_budget_service import get_resource_budget_service
 from .circle_image_cache_service import get_circle_image_cache_service
+from . import dlsite_edition_bonus as edition_bonus
 
 logger = logging.getLogger(__name__)
 _POSTGRES_BIGINT_MAX = 9223372036854775807
@@ -50,8 +51,6 @@ class DLsiteBonusProbeService:
     DEFAULT_PRODUCT_INFO_CONCURRENCY = 6
     DEFAULT_CACHE_LOOKUP_BATCH_SIZE = 1000
     DEFAULT_CACHE_WRITE_BATCH_SIZE = 100
-    DEFAULT_TEMP_TABLE_LOOKUP_THRESHOLD = 3000
-    DEFAULT_TEMP_TABLE_INSERT_BATCH_SIZE = 5000
     PROBE_STRATEGY_VERSION = "date-range-v6"
 
     def __init__(self) -> None:
@@ -632,57 +631,13 @@ class DLsiteBonusProbeService:
         normalized = self._dedupe(rjcodes)
         if not normalized:
             return []
-        if self._should_use_temp_table_lookup(db, len(normalized)):
-            try:
-                return self._cache_rows_by_temp_table_sync(db, normalized)
-            except Exception:
-                logger.warning(
-                    "[DLsite特典探测] 临时表查询缓存失败，回退分批 IN: count=%s",
-                    len(normalized),
-                    exc_info=True,
-                )
-        return self._cache_rows_by_chunked_in_sync(db, normalized)
-
-    def _cache_rows_by_chunked_in_sync(self, db, normalized: Sequence[str]) -> List[DLsiteBonusProbeCache]:
         rows: List[DLsiteBonusProbeCache] = []
-        batch_size = self._cache_lookup_batch_size()
-        for batch in self._chunk(normalized, batch_size):
-            rows.extend(
-                db.query(DLsiteBonusProbeCache)
-                .filter(DLsiteBonusProbeCache.rjcode.in_(batch))
-                .all()
-            )
+        column = DLsiteBonusProbeCache.rjcode
+        predicate = column == any_(bindparam("probe_rjcodes", type_=ARRAY(column.type)))
+        query = db.query(DLsiteBonusProbeCache).filter(predicate)
+        for batch in self._chunk(normalized, self._cache_lookup_batch_size()):
+            rows.extend(query.params(probe_rjcodes=batch).all())
         return rows
-
-    def _should_use_temp_table_lookup(self, db, count: int) -> bool:
-        if count < self.DEFAULT_TEMP_TABLE_LOOKUP_THRESHOLD:
-            return False
-        try:
-            bind = db.get_bind()
-            dialect_name = str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
-        except Exception:
-            dialect_name = ""
-        return dialect_name == "postgresql"
-
-    def _cache_rows_by_temp_table_sync(self, db, normalized: Sequence[str]) -> List[DLsiteBonusProbeCache]:
-        temp_name = f"tmp_bonus_probe_rjcodes_{uuid.uuid4().hex}"
-        connection = db.connection()
-        connection.exec_driver_sql(f"CREATE TEMP TABLE {temp_name} (rjcode text PRIMARY KEY) ON COMMIT DROP")
-        try:
-            insert_sql = f"INSERT INTO {temp_name} (rjcode) VALUES (%s) ON CONFLICT DO NOTHING"
-            for batch in self._chunk(normalized, self.DEFAULT_TEMP_TABLE_INSERT_BATCH_SIZE):
-                connection.exec_driver_sql(insert_sql, [(rjcode,) for rjcode in batch])
-            return (
-                db.query(DLsiteBonusProbeCache)
-                .from_statement(text(
-                    f"SELECT c.* FROM {DLsiteBonusProbeCache.__tablename__} c "
-                    f"JOIN {temp_name} t ON t.rjcode = c.rjcode"
-                ))
-                .all()
-            )
-        finally:
-            with suppress(Exception):
-                connection.exec_driver_sql(f"DROP TABLE IF EXISTS {temp_name}")
 
     def _candidate_shard_key(self, rjcode: Any) -> int:
         number = self._rj_number(rjcode)
@@ -1230,7 +1185,9 @@ class DLsiteBonusProbeService:
         cache_options = {"force_refresh": True} if force_refresh else {}
         features = await asyncio.to_thread(self._load_cached_features_sync, normalized, **cache_options)
 
-        normalized_expected_date = self.normalize_date(expected_release_date)
+        normalized_expected_date = (
+            self.normalize_date(expected_release_date) if expected_release_date else ""
+        )
         missing = [
             workno for workno in normalized
             if (
@@ -1251,13 +1208,17 @@ class DLsiteBonusProbeService:
         for batch in self._chunk(missing, batch_size):
             probed = await self.dlsite_service.probe_product_info_features(batch, concurrency=concurrency)
             request_count += 1
-            checked_count += len(batch)
+            checked_count += sum(feature.probe_status in {"ok", "missing"} for feature in probed.values())
             for workno, feature in probed.items():
                 normalized_workno = self.normalize_rjcode(workno)
                 features[normalized_workno] = feature
-            await asyncio.to_thread(self._upsert_cache_features_sync, list(probed.values()))
+            confirmed = [feature for feature in probed.values() if feature.probe_status in {"ok", "missing"}]
+            if confirmed:
+                await asyncio.to_thread(self._upsert_cache_features_sync, confirmed)
             if progress_callback:
                 progress_callback(min(len(normalized), checked_count), len(normalized))
+            if any(feature.probe_status == "error" for feature in probed.values()):
+                break
             await asyncio.sleep(0)
         return features, len(normalized) - len(missing), request_count
 
@@ -1763,8 +1724,7 @@ class DLsiteBonusProbeService:
         normalized_maker = str(maker_id or "").strip().upper()
         normalized_date = self.normalize_date(release_date)
         explicit_originals = set(self._dedupe(explicit_original_rjcodes or []))
-        bonus_number = self._rj_number(normalized_bonus)
-        candidates: List[Tuple[int, str, CircleWork]] = []
+        candidates = {}
         for row in rows or []:
             if bool(getattr(row, "is_bonus_work", False)):
                 continue
@@ -1782,15 +1742,8 @@ class DLsiteBonusProbeService:
             # 否则会在同社团跨日期作品中按 RJ 数字距离误选最近项。
             if normalized_date and self.normalize_date(getattr(metadata, "release_date", "")) != normalized_date:
                 continue
-            original_number = self._rj_number(canonical)
-            distance = (
-                abs(original_number[0] - bonus_number[0])
-                if original_number and bonus_number
-                else 10**12
-            )
-            candidates.append((distance, canonical, row))
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        return candidates[0][2] if candidates else None
+            candidates[canonical] = row
+        return next(iter(candidates.values())) if len(candidates) == 1 else None
 
     def _explicit_bonus_original_rjcodes_sync(self, db, *, circle_id: str, bonus_rjcode: str) -> set[str]:
         normalized_circle = str(circle_id or "").strip()
@@ -2095,7 +2048,9 @@ class DLsiteBonusProbeService:
         finally:
             db.close()
 
-    def _upsert_bonus_canonical_link(self, db, *, original_rjcode: str, bonus_rjcode: str) -> None:
+    def _upsert_bonus_canonical_link(
+        self, db, *, original_rjcode: str, bonus_rjcode: str, evidence_source: str = "dlsite_bonus_probe",
+    ) -> None:
         original = self.normalize_rjcode(original_rjcode)
         bonus = self.normalize_rjcode(bonus_rjcode)
         if not original or not bonus or original == bonus:
@@ -2117,7 +2072,7 @@ class DLsiteBonusProbeService:
             db.add(row)
         row.link_type = "bonus"
         row.lang = ""
-        row.evidence_source = "dlsite_bonus_probe"
+        row.evidence_source = evidence_source
         row.evidence_status = "verified"
         row.cached_at = datetime.now()
         row.updated_at = datetime.now()
@@ -2240,6 +2195,10 @@ class DLsiteBonusProbeService:
         *,
         probe_release_date: str = "",
         target_original_rjcodes: Optional[Sequence[str]] = None,
+        exact_parents: Optional[Dict[str, str]] = None,
+        edition_anchors: Optional[Dict[str, Any]] = None,
+        evidence_source: str = "dlsite_bonus_probe",
+        db_session=None,
     ) -> int:
         if not circle_id or not features:
             return 0
@@ -2247,7 +2206,7 @@ class DLsiteBonusProbeService:
         if not features:
             return 0
         normalized_probe_date = self.normalize_date(probe_release_date)
-        db = SessionLocal()
+        db = db_session if db_session is not None else SessionLocal()
         inserted_or_updated = 0
         try:
             # 同一社团的日期 worker 可能命中相同 RJ；锁住整个事务，避免查后插入竞态。
@@ -2261,11 +2220,15 @@ class DLsiteBonusProbeService:
                 catalog.source_mask = ",".join(sorted(flags))
                 catalog.updated_at = datetime.now()
 
-            original_rows = (
-                db.query(CircleWork)
-                .filter(CircleWork.circle_id == circle_id, CircleWork.is_bonus_work == False)  # noqa: E712
-                .all()
+            originals = db.query(CircleWork).filter(
+                CircleWork.circle_id == circle_id, CircleWork.is_bonus_work == False,  # noqa: E712
             )
+            if exact_parents is not None:
+                originals = originals.filter(CircleWork.canonical_rjcode.in_({
+                    edition_anchors[parent]["canonical"] for parent in exact_parents.values()
+                }))
+            original_rows = originals.all()
+            originals_by_code = {row.canonical_rjcode: row for row in original_rows}
             target_set = set(self._dedupe(target_original_rjcodes or []))
             if target_set:
                 original_rows = [
@@ -2295,19 +2258,32 @@ class DLsiteBonusProbeService:
                     release_date=effective_release_date,
                     bonus_rjcode=rjcode,
                 )
-                original_row = self._select_original_work_for_bonus(
-                    original_rows,
-                    metadata_by_rj,
-                    bonus_rjcode=rjcode,
-                    maker_id=maker_id,
-                    release_date=effective_release_date,
-                    trust_request_release_date=bool(target_set),
-                    explicit_original_rjcodes=self._explicit_bonus_original_rjcodes_sync(
-                        db,
-                        circle_id=circle_id,
+                exact_parent = ""
+                if exact_parents is not None:
+                    exact_parent = exact_parents[rjcode]
+                    original_row = originals_by_code.get(edition_anchors[exact_parent]["canonical"])
+                    official_aliases = set()
+                    if original_row is not None:
+                        for fact in original_row.edition_facts or []:
+                            languages = fact.get("language_members") or {}
+                            if not fact.get("bonus") and languages.get("JPN") == original_row.canonical_rjcode:
+                                official_aliases.update(languages.values())
+                    if original_row is None or exact_parent not in {
+                        original_row.canonical_rjcode, *(original_row.linked_rjcodes or []), *official_aliases,
+                    }:
+                        raise ValueError("候选主作的发行关系已变更，请重新探测")
+                else:
+                    original_row = self._select_original_work_for_bonus(
+                        original_rows,
+                        metadata_by_rj,
                         bonus_rjcode=rjcode,
-                    ),
-                )
+                        maker_id=maker_id,
+                        release_date=effective_release_date,
+                        trust_request_release_date=bool(target_set),
+                        explicit_original_rjcodes=self._explicit_bonus_original_rjcodes_sync(
+                            db, circle_id=circle_id, bonus_rjcode=rjcode,
+                        ),
+                    )
                 original_rjcode = self.normalize_rjcode(original_row.canonical_rjcode) if original_row else ""
                 metadata = db.query(WorkMetadata).filter(WorkMetadata.rjcode == rjcode).first()
                 if metadata is None:
@@ -2341,8 +2317,10 @@ class DLsiteBonusProbeService:
                 row.has_bonus = False
                 row.has_dlsite = True
                 row.has_asmr_one = False
-                row.linked_rjcodes = self._merge_rjcodes([], original_rjcode, rjcode)
+                row.linked_rjcodes = self._merge_rjcodes([], exact_parent or original_rjcode, rjcode)
                 flags = {item for item in str(row.source_mask or "").split(",") if item}
+                if exact_parent:
+                    flags.discard(edition_bonus.PENDING)
                 flags.add("dlsite")
                 flags.add("dlsite_bonus_probe")
                 row.source_mask = ",".join(sorted(flags))
@@ -2350,11 +2328,12 @@ class DLsiteBonusProbeService:
                 row.updated_at = datetime.now()
 
                 if original_row is not None and original_rjcode:
-                    original_row.linked_rjcodes = self._merge_rjcodes(
-                        original_row.linked_rjcodes or [original_row.display_rjcode or original_rjcode],
-                        original_rjcode,
-                        rjcode,
-                    )
+                    if not exact_parent:
+                        original_row.linked_rjcodes = self._merge_rjcodes(
+                            original_row.linked_rjcodes or [original_row.display_rjcode or original_rjcode],
+                            original_rjcode,
+                            rjcode,
+                        )
                     original_row.has_bonus = True
                     original_flags = {item for item in str(original_row.source_mask or "").split(",") if item}
                     original_flags.add("dlsite_bonus_probe")
@@ -2374,27 +2353,34 @@ class DLsiteBonusProbeService:
                     )
                     self._upsert_bonus_canonical_link(
                         db,
-                        original_rjcode=original_rjcode,
+                        original_rjcode=exact_parent or original_rjcode,
                         bonus_rjcode=rjcode,
+                        evidence_source=evidence_source,
                     )
                 inserted_or_updated += 1
-            db.commit()
+            if db_session is None:
+                db.commit()
         except Exception:
             db.rollback()
             raise
         finally:
-            db.close()
+            if db_session is None:
+                db.close()
 
+        if db_session is None:
+            self._invalidate_bonus_writes(circle_id, [feature.workno for feature in features])
+        return inserted_or_updated
+
+    def _invalidate_bonus_writes(self, circle_id, codes):
         try:
             from .circle_completion_service import get_circle_completion_service
 
             circle_service = get_circle_completion_service()
             circle_service.invalidate_completion_view_cache(circle_id)
-            for feature in features:
-                circle_service._metadata_cache.pop(self.normalize_rjcode(feature.workno), None)
+            for code in codes:
+                circle_service._metadata_cache.pop(self.normalize_rjcode(code), None)
         except Exception:
             logger.debug("[DLsite特典探测] 失效社团补全缓存失败 circle_id=%s", circle_id, exc_info=True)
-        return inserted_or_updated
 
     def resolve_circle_context(self, circle_id: str, maker_id: str = "") -> Dict[str, str]:
         normalized_circle_id = str(circle_id or "").strip()
@@ -2648,6 +2634,77 @@ class DLsiteBonusProbeService:
         finally:
             db.close()
 
+    async def _probe_edition_bonus_date(
+        self, circle_id, maker_id, release_date, anchors, *, gap_limit, mode, batch_size,
+        concurrency, force_refresh, progress_callback,
+    ):
+        codes = set(anchors)
+        for anchor in anchors:
+            number, width = self._rj_number(anchor)
+            codes.update(f"RJ{n:0{width}d}" for n in range(number + 1, number + edition_bonus.WINDOW + 1))
+        ordered = sorted(codes, key=lambda code: self._rj_number(code)[0])
+        features, cached, requests = await self._load_or_probe_features(
+            ordered, batch_size=batch_size, concurrency=concurrency, force_refresh=force_refresh,
+            progress_callback=(
+                (lambda checked, total: progress_callback({
+                    "release_date": release_date, "checked_probe_count": checked, "probe_count": total,
+                })) if progress_callback else None
+            ),
+        )
+        result = {
+            "circle_id": circle_id, "maker_id": maker_id, "release_date": release_date,
+            "probe_count": len(ordered) - cached, "candidate_count": len(ordered),
+            "cached_hit_count": cached, "request_count": requests, "public_count": len(anchors),
+        }
+        incomplete = any(code not in features or features[code].probe_status not in {"ok", "missing"}
+                         for code in ordered)
+        for code, anchor in anchors.items():
+            feature = features.get(code)
+            if not feature or not feature.exists or feature.maker_id != maker_id or (
+                self.normalize_date(feature.release_date) != release_date
+            ) or feature.price <= 0:
+                incomplete = True
+            else:
+                anchor["title"] = feature.title
+        result["incomplete"] = incomplete
+        if incomplete:
+            return {**result, "error_message": "发行组主作或候选区间未取得完整结果"}
+
+        candidates = {
+            code: feature for code, feature in features.items()
+            if code not in anchors and self._selected_hidden_hit_matches_release_date(feature, release_date=release_date)
+            and self._hidden_bonus_matches(feature, maker_id=maker_id, release_date=release_date)
+        }
+        cache = get_circle_image_cache_service()
+        gate = asyncio.Semaphore(6)
+
+        async def cover(code):
+            async with gate:
+                return await cache.ensure_local_for_filename(f"{code}.jpg", log_failure=False)
+
+        facts = cache.cover_facts(candidates)
+        unknown = [code for code in candidates if facts.get(code) is not False]
+        await asyncio.gather(*(cover(code) for code in unknown))
+        facts = cache.cover_facts(candidates)
+        if any(facts.get(code) is None for code in candidates) or any(
+            self._needs_dl_count_refresh(feature)
+            and feature.maker_id == maker_id
+            and self._selected_hidden_hit_matches_release_date(feature, release_date=release_date)
+            for feature in features.values()
+        ):
+            return {**result, "incomplete": True, "error_message": "仍有特典候选未确认封面或下载数"}
+        confirmed = {code: feature for code, feature in candidates.items() if facts.get(code) is True}
+        # 窗口内同 maker 的付费商品（含其它发售日）都是编号前驱的边界。
+        products = {
+            code for code, feature in features.items()
+            if feature.exists and feature.maker_id == maker_id and code not in candidates
+            and (int(feature.price or 0) > 0 or bool(feature.is_sale))
+        }
+        return await asyncio.to_thread(
+            edition_bonus.persist_scan, self, circle_id, maker_id, release_date, gap_limit, mode, anchors,
+            confirmed, result, products,
+        )
+
     async def probe_date(
         self,
         *,
@@ -2695,6 +2752,16 @@ class DLsiteBonusProbeService:
                 }
         if force_refresh and not normalized_target_rjcodes:
             raise ValueError("强制重查必须指定选中原作")
+        anchors = await asyncio.to_thread(
+            edition_bonus.indexed_family, self, normalized_circle_id, normalized_maker_id,
+            normalized_date, normalized_target_rjcodes,
+        )
+        if anchors:
+            return await self._probe_edition_bonus_date(
+                normalized_circle_id, normalized_maker_id, normalized_date, anchors,
+                gap_limit=gap_limit, mode=mode, batch_size=batch_size, concurrency=concurrency,
+                force_refresh=force_refresh, progress_callback=probe_progress_callback,
+            )
         refresh_negative = force_refresh or await asyncio.to_thread(
             self._requires_strategy_refresh_sync,
             circle_id=normalized_circle_id, maker_id=normalized_maker_id,
@@ -2936,8 +3003,10 @@ class DLsiteBonusProbeService:
                         self._publish_candidate_features(shard_features)
                         cached_hits += shard_cached_hits
                         requests += shard_requests
-                        checked_before += len(shard_candidates)
                         remember_hidden_hits(shard_features.values(), enforce_selected_relevance=True)
+                        if any(feature.probe_status == "error" for feature in shard_features.values()):
+                            break
+                        checked_before += len(shard_candidates)
                 finally:
                     await self._release_candidate_shards(candidate_shards)
                 # 必须先释放自己领取的全部区间，再等待其它日期，避免交叉等待死锁。
@@ -3239,7 +3308,7 @@ class DLsiteBonusProbeService:
                 completed_probe_count = await append_result(result)
                 if progress_callback:
                     message = (
-                        f"{worker_label} 跳过 {release_date}：{str(result.get('error_message') or '')[:80]}"
+                        f"{worker_label} 探测失败 {release_date}：{str(result.get('error_message') or '')[:80]}"
                         if result.get("failed")
                         else f"{worker_label} 完成 {release_date}：命中 {result.get('hit_count', 0)} 个"
                     )

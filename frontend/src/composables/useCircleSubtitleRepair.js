@@ -24,6 +24,7 @@ export function useCircleSubtitleRepair(circleId, items) {
   let browserDownload = null
   let browserDownloadTimer = null
   const codeOf = item => String(item?.canonical_rjcode || '').toUpperCase()
+  const queryCodes = computed(() => [...new Set(items.value.map(codeOf).filter(Boolean))].slice(0, 100))
   const keyOf = target => JSON.stringify([target.library_id, target.folder_path])
   const tasks = item => states.value[codeOf(item)] || []
   const statusLabel = task => task?.browser_verification_required ? '浏览器下载' : task?.skipped_reason ? '已跳过' : task?.awaiting_manual_match ? '待配对' : ({ pending: '已加入', processing: '爬取中', waiting_manual: '待配对', completed: '已结束', failed: '失败', paused: '已暂停', cancelled: '已取消', waiting_retry: '等待重试' }[task?.status] || task?.status || '')
@@ -31,11 +32,11 @@ export function useCircleSubtitleRepair(circleId, items) {
   async function refresh() {
     if (!active) return
     const circle = circleId.value
-    const codes = [...new Set(items.value.map(codeOf).filter(Boolean))]
+    const codes = queryCodes.value
     const current = ++revision
     if (!circle || !codes.length) { states.value = {}; return }
     try {
-      const response = await circleCompletionApi.subtitleRepairTasks({ circle_id: circle, canonical_rjcodes: codes.slice(0, 100) })
+      const response = await circleCompletionApi.subtitleRepairTasks({ circle_id: circle, canonical_rjcodes: codes })
       if (current === revision && circle === circleId.value) states.value = response.items || {}
     } catch (error) { console.debug('[社团字幕] 任务状态读取失败', error) }
   }
@@ -232,7 +233,7 @@ export function useCircleSubtitleRepair(circleId, items) {
     visible.value = true
   }
   provide('circleSubtitleRepair', { tasks, create, view, busy: () => busy.value })
-  watch(() => [circleId.value, items.value.map(codeOf).join('|')], () => { states.value = {}; void refresh() })
+  watch([circleId, () => JSON.stringify(queryCodes.value)], () => { states.value = {}; void refresh() })
   watch(circleId, () => { visible.value = false; closePendingBrowserDownload() })
   onMounted(startRealtime)
   onActivated(startRealtime)

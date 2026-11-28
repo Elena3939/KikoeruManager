@@ -18044,6 +18044,12 @@ class CircleCompletionCoverFetchRequest(BaseModel):
     force: bool = False
 
 
+class CircleCompletionCoverFetchBatchRequest(BaseModel):
+    rjcodes: List[str] = []
+    variant: str = "card"
+    force: bool = False
+
+
 class CircleCompletionExternalSearchRequest(BaseModel):
     circle_id: str
     canonical_rjcodes: List[str]
@@ -21007,6 +21013,54 @@ async def circle_completion_bonus_probe_job_status(job_id: str):
         raise HTTPException(status_code=500, detail=f"查询 DLsite 特典探测任务失败: {str(exc)}")
 
 
+class CircleEditionBonusDecision(BaseModel):
+    revision: str
+    assignments: Dict[str, Optional[str]]
+
+
+class CircleManualBonusDecision(BaseModel):
+    assignments: Dict[str, Optional[str]]
+
+
+@app.get("/api/circle-completion/circles/{circle_id}/bonus-reviews")
+async def circle_completion_bonus_reviews(circle_id: str):
+    from ..core.dlsite_edition_bonus import get_reviews
+
+    return {"reviews": await asyncio.to_thread(get_reviews, circle_id)}
+
+
+@app.post("/api/circle-completion/circles/{circle_id}/bonus-reviews/{review_id}")
+async def circle_completion_resolve_bonus_review(circle_id: str, review_id: int, payload: CircleEditionBonusDecision):
+    from ..core.dlsite_bonus_probe_service import get_dlsite_bonus_probe_service
+    from ..core.dlsite_edition_bonus import resolve_review
+
+    try:
+        count = await asyncio.to_thread(
+            resolve_review, get_dlsite_bonus_probe_service(), circle_id, review_id,
+            payload.revision, payload.assignments,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"success": True, "assigned_count": count}
+
+
+@app.post("/api/circle-completion/circles/{circle_id}/bonus-manual-assignments")
+async def circle_completion_resolve_manual_bonus_assignments(circle_id: str, payload: CircleManualBonusDecision):
+    from ..core.dlsite_bonus_probe_service import get_dlsite_bonus_probe_service
+    from ..core.dlsite_edition_bonus import resolve_manual_assignments
+
+    try:
+        count = await asyncio.to_thread(
+            resolve_manual_assignments,
+            get_dlsite_bonus_probe_service(),
+            circle_id,
+            payload.assignments,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"success": True, "assigned_count": count}
+
+
 @app.get("/api/circle-completion/circles/{circle_id}/bonus-probe-status")
 async def circle_completion_bonus_probe_status(circle_id: str, limit: int = 20):
     from ..core.dlsite_bonus_probe_service import get_dlsite_bonus_probe_service
@@ -21242,7 +21296,10 @@ async def circle_subtitle_repair_tasks(request: CircleSubtitleRepairRequest):
     from ..core.circle_subtitle_repair_service import get_circle_subtitle_repair_service
     if len(request.canonical_rjcodes) > 100:
         raise HTTPException(status_code=400, detail="每次最多查询 100 个作品")
-    states = await asyncio.to_thread(get_circle_subtitle_repair_service().task_states, request.circle_id, request.canonical_rjcodes)
+    states = await run_sync_stage(
+        "circle_subtitle_task_states", get_circle_subtitle_repair_service().task_states,
+        request.circle_id, request.canonical_rjcodes,
+    )
     return {"success": True, "items": states}
 
 
@@ -21371,6 +21428,7 @@ async def circle_completion_work_location(
     compare_filter: str = "all",
     search: str = "",
     sort: str = "updated_desc",
+    view_mode: str = "list",
 ):
     from ..core.circle_completion_service import get_circle_completion_service
 
@@ -21398,6 +21456,7 @@ async def circle_completion_work_location(
             compare_filter=compare_filter,
             search=search,
             sort=sort,
+            view_mode=view_mode,
         )
         return {"success": True, **result}
     except ValueError as exc:
@@ -21444,8 +21503,9 @@ async def circle_completion_cover(filename: str):
 
     - 文件名通过 ``CircleImageCacheService.resolve_filename`` 做严格白名单
       校验（只允许 ``RJ\\d{6,8}.jpg``），杜绝 ``../`` 路径穿越。
-    - 文件不存在时排入受控后台下载，当前请求立即返回 404；缓存原子落盘后，
-      后续请求返回本地文件，浏览器不再额外直连 DLsite CDN。
+    - 文件缺失时只返回 404，不在图片展示请求里启动外部下载。
+      封面下载统一由 ``/api/circle-completion/cover/fetch`` 的明确操作触发，
+      避免滚动页面因为渲染图片而产生隐式网络任务。
     - 30 天 ``public`` 缓存：索引刷新会原子重写同名文件，浏览器拿旧缓存的
       代价仅是封面没及时换，可接受。
     """
@@ -21453,11 +21513,8 @@ async def circle_completion_cover(filename: str):
 
     image_cache_service = get_circle_image_cache_service()
     cache_path = image_cache_service.resolve_filename(filename)
-    cached = cache_path is not None and await asyncio.to_thread(cache_path.is_file)
-    if cache_path is not None and not cached:
-        # 缺图不能阻塞 HTTP 请求：下载放入受控后台任务，当前请求立即返回 404。
-        # 前端会显示占位并可稍后重试，避免每张图占用 12 秒事件循环预算。
-        image_cache_service.schedule_ensure_for_filename(filename)
+    rjcode, variant = image_cache_service._parse_filename(filename)
+    cached = cache_path is not None and await asyncio.to_thread(image_cache_service.has_local, rjcode, variant)
     if not cached:
         raise HTTPException(
             status_code=404,
@@ -21477,6 +21534,7 @@ async def circle_completion_cover(filename: str):
 async def circle_completion_fetch_cover(payload: CircleCompletionCoverFetchRequest):
     """按 RJ 立即补齐社团补全封面缓存。"""
 
+    from ..core.circle_completion_presentation import version_local_cover_url
     from ..core.circle_image_cache_service import get_circle_image_cache_service
 
     service = get_circle_image_cache_service()
@@ -21506,8 +21564,52 @@ async def circle_completion_fetch_cover(payload: CircleCompletionCoverFetchReque
         "rjcode": rjcode,
         "variant": variant,
         "filename": path.name,
-        "cover_url": service.get_local_url(rjcode, variant),
+        "cover_url": version_local_cover_url(service.get_local_url(rjcode, variant), service, {}),
     }
+
+
+@app.post("/api/circle-completion/cover/fetch-batch")
+async def circle_completion_fetch_cover_batch(payload: CircleCompletionCoverFetchBatchRequest):
+    """批量补齐首屏加载失败的封面，避免前端逐张触发请求。"""
+    from ..core.circle_completion_presentation import version_local_cover_url
+    from ..core.circle_image_cache_service import get_circle_image_cache_service
+
+    service = get_circle_image_cache_service()
+    variant = service._normalize_variant(payload.variant)
+    codes = list(dict.fromkeys(
+        service.normalize_rjcode(value) for value in (payload.rjcodes or [])
+        if service.normalize_rjcode(value)
+    ))[:64]
+    if not codes:
+        return {"success": True, "variant": variant, "results": []}
+
+    semaphore = asyncio.Semaphore(8)
+
+    async def fetch_one(code: str) -> dict:
+        try:
+            async with semaphore:
+                path = await service.fetch_local_for_rjcode(
+                    code, variant=variant, force=bool(payload.force),
+                )
+        except Exception as exc:
+            logger.debug("[社团补全] 批量封面补齐失败 rjcode=%s: %s", code, sanitize_text_for_log(exc))
+            return {"rjcode": code, "success": False, "error_code": "request_failed"}
+        if path is not None and path.is_file():
+            from ..core.circle_completion_service import get_circle_completion_service
+            await asyncio.to_thread(get_circle_completion_service().invalidate_completion_cover_cache, code)
+            return {
+                "rjcode": code,
+                "success": True,
+                "cover_url": version_local_cover_url(service.get_local_url(code, variant), service, {}),
+            }
+        return {
+            "rjcode": code,
+            "success": False,
+            **service.failure_detail(code, variant),
+        }
+
+    results = await asyncio.gather(*(fetch_one(code) for code in codes))
+    return {"success": any(item["success"] for item in results), "variant": variant, "results": results}
 
 
 @app.post("/api/circle-completion/download-preview/version")
