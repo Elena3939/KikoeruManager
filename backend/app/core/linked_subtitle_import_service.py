@@ -22,6 +22,7 @@ from .fs_utils import copy_file_publish_sync, directory_has_files, move_path_rep
 from .kikoeru_duplicate_service import get_kikoeru_service
 from .library_manager import SynologyFileStationClient, get_library_manager
 from .password_utils import normalize_password_value
+from .request_performance import measure_stage, request_metrics
 from .rj_subtitle_service import get_rj_subtitle_service
 from .task_engine import Task, TaskStatus, TaskType, get_task_engine
 from .ttl_cache import TTLCache
@@ -1014,6 +1015,9 @@ class LinkedSubtitleImportService:
     ) -> str:
         library = self.library_manager.get_library_definition(library_id)
         normalized_target_folder = str(target_folder_path or "").strip()
+        metrics = request_metrics.get()
+        if metrics is not None:
+            metrics["subtitle_target_library_type"] = library.type
         if not normalized_target_folder:
             raise ValueError("缺少目标目录，无法应用字幕补配结果")
 
@@ -1026,14 +1030,17 @@ class LinkedSubtitleImportService:
                 raise RuntimeError(f"远程库存 {library_id} 缺少群晖连接配置")
             target_subtitle_dir = f"{normalized_target_folder.rstrip('/')}/subtitles"
             client = self.library_manager.get_cached_synology_client(library.synology)
-            await self.library_manager._ensure_remote_directory(client, normalized_target_folder)
-            await self.library_manager.replace_remote_directory_with_local(
-                library_id=library_id,
-                source_dir=workbench_subtitle_dir,
-                target_path=target_subtitle_dir,
-            )
-            await asyncio.to_thread(shutil.rmtree, workbench_root_dir, True)
-            self._cleanup_empty_workbench_shell(workbench_root_dir)
+            with measure_stage("subtitle_remote_ensure_ms"):
+                await self.library_manager._ensure_remote_directory(client, normalized_target_folder)
+            with measure_stage("subtitle_remote_replace_ms"):
+                await self.library_manager.replace_remote_directory_with_local(
+                    library_id=library_id,
+                    source_dir=workbench_subtitle_dir,
+                    target_path=target_subtitle_dir,
+                )
+            with measure_stage("subtitle_cleanup_ms"):
+                await asyncio.to_thread(shutil.rmtree, workbench_root_dir, True)
+                self._cleanup_empty_workbench_shell(workbench_root_dir)
             # 索引同步：只重扫 subtitles 子目录（避免重扫整个 RJ 100+ 文件）
             self._notify_index_after_subtitle_publish(library, target_subtitle_dir)
             self.invalidate_target_folder_summary_cache(library_id)
@@ -1042,14 +1049,16 @@ class LinkedSubtitleImportService:
         target_folder = os.path.abspath(normalized_target_folder)
         target_subtitle_dir = os.path.join(target_folder, "subtitles")
         target_parent_dir = os.path.dirname(target_subtitle_dir)
-        os.makedirs(target_parent_dir, exist_ok=True)
-        await run_file_operation_async(
-            move_path_replacing_sync, workbench_subtitle_dir, target_subtitle_dir,
-        )
+        with measure_stage("subtitle_local_replace_ms"):
+            os.makedirs(target_parent_dir, exist_ok=True)
+            await run_file_operation_async(
+                move_path_replacing_sync, workbench_subtitle_dir, target_subtitle_dir,
+            )
 
         try:
-            await asyncio.to_thread(shutil.rmtree, workbench_root_dir, True)
-            self._cleanup_empty_workbench_shell(workbench_root_dir)
+            with measure_stage("subtitle_cleanup_ms"):
+                await asyncio.to_thread(shutil.rmtree, workbench_root_dir, True)
+                self._cleanup_empty_workbench_shell(workbench_root_dir)
         except Exception:
             logger.warning("[字幕补配] 清理本地工作台目录失败: %s", workbench_root_dir, exc_info=True)
         # 索引同步：只重扫 subtitles 子目录（避免重扫整个 RJ 100+ 文件）
@@ -1078,9 +1087,10 @@ class LinkedSubtitleImportService:
         try:
             if not subtitle_directory_absolute_path:
                 return
-            self.library_manager._enqueue_index_replace_subtree_many(
-                library, [subtitle_directory_absolute_path],
-            )
+            with measure_stage("subtitle_index_enqueue_ms"):
+                self.library_manager._enqueue_index_replace_subtree_many(
+                    library, [subtitle_directory_absolute_path],
+                )
         except Exception:
             logger.debug(
                 "[索引] 字幕落盘后通知索引失败 path=%s",
@@ -1140,7 +1150,11 @@ class LinkedSubtitleImportService:
 
         while datetime.now().timestamp() <= deadline:
             try:
-                contents = await self.library_manager.folder_contents(library_id, normalized_dir, prefer_index=False)
+                metrics = request_metrics.get()
+                if metrics is not None:
+                    metrics["subtitle_verify_attempts"] = metrics.get("subtitle_verify_attempts", 0) + 1
+                with measure_stage("subtitle_verify_remote_list_ms"):
+                    contents = await self.library_manager.folder_contents(library_id, normalized_dir, prefer_index=False)
                 items = [item for item in (contents.get("items") or []) if not item.get("is_directory")]
                 last_items = items
                 if len(items) >= minimum_count:
@@ -1154,7 +1168,8 @@ class LinkedSubtitleImportService:
                     minimum_count,
                     exc,
                 )
-            await asyncio.sleep(poll_interval_seconds)
+            with measure_stage("subtitle_verify_retry_wait_ms"):
+                await asyncio.sleep(poll_interval_seconds)
 
         if last_items:
             return last_items
@@ -1179,23 +1194,29 @@ class LinkedSubtitleImportService:
         if not library_id or not target_folder_path or not subtitle_dir or not workbench_root_dir:
             raise ValueError("字幕补配工作台缺少必要路径信息，无法完成最终应用")
 
-        expected_file_count = self._count_local_subtitle_files(subtitle_dir)
+        with measure_stage("subtitle_workspace_scan_ms"):
+            expected_file_count = self._count_local_subtitle_files(subtitle_dir)
+        metrics = request_metrics.get()
+        if metrics is not None:
+            metrics["subtitle_expected_files"] = expected_file_count
         if expected_file_count <= 0:
             raise ValueError(
                 "字幕补配工作台可发布字幕数量异常，已阻止覆盖目标 subtitles 目录: "
                 f"expected>=1 actual={expected_file_count}"
             )
-        final_subtitle_dir = await self._publish_workbench_to_target(
-            library_id=library_id,
-            workbench_root_dir=workbench_root_dir,
-            subtitle_dir=subtitle_dir,
-            target_folder_path=target_folder_path,
-        )
-        final_items = await self._wait_for_published_subtitles(
-            library_id=library_id,
-            subtitle_dir=final_subtitle_dir,
-            expected_count=expected_file_count,
-        )
+        with measure_stage("subtitle_publish_ms"):
+            final_subtitle_dir = await self._publish_workbench_to_target(
+                library_id=library_id,
+                workbench_root_dir=workbench_root_dir,
+                subtitle_dir=subtitle_dir,
+                target_folder_path=target_folder_path,
+            )
+        with measure_stage("subtitle_verify_ms"):
+            final_items = await self._wait_for_published_subtitles(
+                library_id=library_id,
+                subtitle_dir=final_subtitle_dir,
+                expected_count=expected_file_count,
+            )
         metadata.update({
             "subtitle_dir": final_subtitle_dir,
             "subtitle_library_id": library_id,

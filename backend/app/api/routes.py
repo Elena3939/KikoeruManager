@@ -2378,6 +2378,10 @@ async def _call_next_with_perf_log(request: Request, call_next):
     )
     if is_circle_works:
         metrics["measurement_schema"] = "circle-works-v1"
+    is_subtitle_complete = (
+        request.url.path.startswith("/api/rj-subtitle/task/")
+        and request.url.path.endswith("/manual-complete")
+    )
     metrics_token = request_metrics.set(metrics)
     try:
         response = await call_next(request)
@@ -2414,9 +2418,9 @@ async def _call_next_with_perf_log(request: Request, call_next):
         is_slow = _SLOW_API_LOG_THRESHOLD_SECONDS > 0 and elapsed >= _SLOW_API_LOG_THRESHOLD_SECONDS
         is_error = status_code >= 500
         is_important_4xx = status_code in _IMPORTANT_API_4XX_STATUSES
-        if is_slow or is_error or is_important_4xx:
-            log_method = logger.error if is_error else logger.warning
-            reason = "请求失败" if status_code >= 400 else "请求耗时告警"
+        if is_slow or is_error or is_important_4xx or is_subtitle_complete:
+            log_method = logger.error if is_error else logger.warning if is_slow or status_code >= 400 else logger.info
+            reason = "请求失败" if status_code >= 400 else "请求耗时告警" if is_slow else "字幕配对确认耗时"
             log_method(
                 "[API请求] %s request_id=%s method=%s path=%s status=%s elapsed_ms=%.0f query=%s context=%s resource_budget=%s slow=%s stages=%s loop_heartbeat_age_ms=%.0f",
                 reason,
@@ -17247,10 +17251,11 @@ async def rj_subtitle_manual_complete(
             # 多 worker 部署下，创建任务和确认配对可能落在不同进程；先从持久化快照补入当前进程，
             # 否则接口只能写操作记录，实际任务仍停留在“AI 配对待确认”。
             try:
-                engine.load_persisted_linked_subtitle_tasks(
-                    task_ids={task_id},
-                    refresh_existing=True,
-                )
+                with measure_stage("subtitle_task_restore_ms"):
+                    engine.load_persisted_linked_subtitle_tasks(
+                        task_ids={task_id},
+                        refresh_existing=True,
+                    )
                 task = engine.get_task(task_id)
             except Exception:
                 logger.warning("[字幕补配] 当前进程加载持久化任务失败: task_id=%s", task_id, exc_info=True)
@@ -17344,12 +17349,17 @@ async def rj_subtitle_manual_complete(
         naming_strategy = str(request.naming_strategy or task.task_metadata.get("naming_strategy") or "audio").lower()
         source_mode = str(task.task_metadata.get("source_mode") or "").strip().lower()
         is_linked_import_task = source_mode in {"linked_translation_archive_import", "subtitle_folder_import"}
+        metrics = request_metrics.get()
+        if metrics is not None:
+            metrics["subtitle_source_mode"] = source_mode if is_linked_import_task else "rj_subtitle"
+            metrics["subtitle_applied_pairs"] = applied_pairs
         if is_linked_import_task:
             # 补配工作台的字幕还在临时目录时，确认后才发布到目标库存。
-            linked_finalize_result = await get_linked_subtitle_import_service().finalize_manual_match_task(
-                task,
-                expected_min_files=1,
-            )
+            with measure_stage("subtitle_finalize_ms"):
+                linked_finalize_result = await get_linked_subtitle_import_service().finalize_manual_match_task(
+                    task,
+                    expected_min_files=1,
+                )
         else:
             # RJ 字幕抓取工作台已经直接在作品目录中重命名 / 删除字幕，不能再走补配发布，
             # 更不能在完成后 remove_task，否则状态快照会被删掉，刷新后又显示旧的 AI 待确认。
@@ -17525,7 +17535,9 @@ async def rj_subtitle_manual_complete(
                     conflict_query = conflict_query.filter(ConflictWork.new_path == source_path)
                 else:
                     conflict_query = conflict_query.filter(ConflictWork.task_id == task_id)
-                for conflict in conflict_query.all():
+                with measure_stage("subtitle_pending_record_read_ms"):
+                    conflicts = conflict_query.all()
+                for conflict in conflicts:
                     analysis_info = dict(conflict.analysis_info or {})
                     import_summary = dict(analysis_info.get("import_result_summary") or {})
                     import_summary["manual_match_completed"] = True
@@ -17533,12 +17545,13 @@ async def rj_subtitle_manual_complete(
                     import_summary["manual_match_applied_pairs"] = applied_pairs
                     analysis_info["import_result_summary"] = import_summary
                     conflict.analysis_info = analysis_info
-                db.commit()
+                with measure_stage("subtitle_pending_record_commit_ms"):
+                    db.commit()
             except Exception:
                 db.rollback()
                 logger.warning("[字幕补配] 标记预检单配对完成失败: task_id=%s", task_id, exc_info=True)
             try:
-                await asyncio.to_thread(engine.persist_task_snapshot, task)
+                await run_sync_stage("subtitle_snapshot", engine.persist_task_snapshot, task)
             except Exception:
                 logger.warning("[任务中心] 字幕补配完成后保留任务快照失败: task_id=%s", task_id, exc_info=True)
         else:

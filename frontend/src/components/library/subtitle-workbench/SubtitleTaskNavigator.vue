@@ -1,7 +1,7 @@
 <template>
   <div
     ref="rootRef"
-    class="subtitle-task-navigator grid h-full min-h-0 grid-rows-[auto_auto_minmax(0,1fr)_auto] gap-2.5"
+    class="subtitle-task-navigator grid h-full min-h-0 grid-rows-[auto_auto_minmax(0,1fr)_auto] gap-y-2"
   >
     <div class="subtitle-queue-header flex items-center justify-between gap-2">
       <div class="min-w-0">
@@ -74,7 +74,7 @@
       </button>
     </div>
 
-    <div class="subtitle-queue-body">
+    <div ref="queueBodyRef" class="subtitle-queue-body">
       <AppLoadingAnimation
         v-if="ctx.subtitleQueueLoading"
         label="加载任务队列"
@@ -86,14 +86,14 @@
 
       <AppEmptyState v-else-if="!visibleTasks.length" :description="ctx.subtitleQueueTasks.length ? '当前筛选暂无任务' : '暂无字幕任务'" size="sm" />
 
-      <TransitionGroup v-else tag="div" name="sub-task-item" class="grid min-h-0 content-start gap-2 overflow-hidden">
+      <TransitionGroup v-else tag="div" name="sub-task-item" class="grid min-h-0 content-start gap-1.5">
         <button
           v-for="task in pagedTasks"
           :key="task.id"
           :ref="el => registerTaskRef(task.id, el)"
           type="button"
-          class="group grid w-full gap-1.5 rounded-[12px] border bg-white px-2.5 py-2 text-left transition-all duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)]"
-          :class="getCardClass(task)"
+          class="subtitle-task-card group grid w-full gap-1 rounded-[12px] border bg-white px-2.5 py-1.5 text-left transition-all duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)]"
+          :class="[getCardClass(task), { 'is-match-complete': isMatchComplete(task) }]"
           :disabled="isTaskInteractionLocked(task)"
           @click="handleTaskClick(task)"
         >
@@ -104,7 +104,7 @@
               <span
                 :key="`${task.id}-${getTaskStatusKey(task)}`"
                 class="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[9.5px] font-medium whitespace-nowrap transition-all duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)]"
-                :class="getStatusClass(task)"
+                :class="[getStatusClass(task), { 'subtitle-matched-badge': isMatchComplete(task) }]"
               >
                 <component :is="getStatusIcon(task)" class="h-2.5 w-2.5" :class="{ 'animate-spin': getTaskStatusKey(task) === 'processing' }" :stroke-width="2.4" />
                 {{ getStatusLabel(task) }}
@@ -128,8 +128,8 @@
                 {{ ctx.isHistoryRestoredSubtitleTask?.(task) ? '历史恢复' : '结果回填' }}
               </span>
               <span
-                v-if="task.manual_match_completed"
-                class="inline-flex items-center gap-0.5 rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 font-medium text-emerald-700"
+                v-if="isMatchComplete(task)"
+                class="subtitle-matched-badge inline-flex items-center gap-0.5 rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 font-medium text-emerald-700"
               >
                 <CheckCheck class="h-2 w-2" :stroke-width="2.4" />
                 已匹配 {{ ctx.getSubtitleMatchedPairCount?.(task) || 0 }}
@@ -159,8 +159,8 @@
               写入 {{ ctx.getSubtitleAppliedWrittenFiles?.(task).length || 0 }}
             </span>
             <span
-              v-if="task.manual_match_completed"
-              class="inline-flex items-center gap-0.5 rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 font-medium text-emerald-700"
+              v-if="isMatchComplete(task)"
+              class="subtitle-matched-badge inline-flex items-center gap-0.5 rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 font-medium text-emerald-700"
             >
               <CheckCheck class="h-2 w-2" :stroke-width="2.4" />
               已匹配 {{ ctx.getSubtitleMatchedPairCount?.(task) || 0 }}
@@ -173,7 +173,7 @@
               运行锁定
             </span>
             <span
-              v-else-if="task.awaiting_manual_match || task.status === 'awaiting_manual_match' || task.status === 'waiting_manual'"
+              v-else-if="!isMatchComplete(task) && (task.awaiting_manual_match || task.status === 'awaiting_manual_match' || task.status === 'waiting_manual')"
               class="inline-flex items-center gap-0.5 rounded border border-amber-200 bg-amber-50 px-1 py-0.5 font-medium text-amber-700"
             >
               <Link2 class="h-2 w-2" :stroke-width="2.4" />
@@ -185,7 +185,7 @@
       </TransitionGroup>
     </div>
 
-    <div v-if="totalPages > 1" class="flex items-center justify-between gap-2 px-0.5 pt-1">
+    <nav v-if="visibleTasks.length" aria-label="执行队列分页" class="subtitle-queue-pagination flex items-center justify-between gap-2 px-0.5 pt-1.5">
       <button
         type="button"
         class="group inline-flex min-h-7 items-center gap-1 rounded-[8px] border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-900 transition-all duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] hover:-translate-y-0.5 hover:scale-[1.02] hover:border-slate-300 hover:bg-slate-50 active:translate-y-0 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:translate-y-0 disabled:hover:scale-100"
@@ -207,7 +207,7 @@
         下一页
         <ChevronRight class="h-3 w-3 transition-transform duration-300 group-hover:translate-x-0.5" :stroke-width="2.2" />
       </button>
-    </div>
+    </nav>
   </div>
 </template>
 
@@ -228,10 +228,11 @@ const props = defineProps({
   }
 })
 
-const PAGE_SIZE = 6
+const PAGE_SIZE = 4
 const currentPage = ref(1)
 const clearMenuOpen = ref(false)
 const rootRef = ref(null)
+const queueBodyRef = ref(null)
 
 const clearActions = computed(() => [
   { key: 'all', label: '清理全部任务', count: props.ctx?.subtitleClearableTaskCounts?.all || 0 },
@@ -253,6 +254,10 @@ watch(() => props.ctx?.subtitleTaskManualFilter, () => {
 
 watch(() => visibleTasks.value.length, () => {
   if (currentPage.value > totalPages.value) currentPage.value = totalPages.value
+})
+
+watch([currentPage, () => props.ctx?.subtitleTaskManualFilter], () => {
+  if (queueBodyRef.value) queueBodyRef.value.scrollTop = 0
 })
 
 const taskRefs = new Map()
@@ -308,12 +313,17 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (scrollRafId) cancelAnimationFrame(scrollRafId)
   document.removeEventListener('click', handleDocumentClick)
   window.removeEventListener('keydown', handleEscape)
 })
 
 function getTaskStatusKey(task) {
   return props.ctx?.getRJSubtitleTaskStatusClass?.(task) || task?.status || 'pending'
+}
+
+function isMatchComplete(task) {
+  return Boolean(task?.manual_match_completed || getTaskStatusKey(task) === 'manual_match_completed')
 }
 
 function getStatusLabel(task) {
@@ -505,7 +515,14 @@ html.dark .subtitle-task-navigator :deep([class*="bg-rose-"]) {
 
 .subtitle-queue-body {
   min-height: 0;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.subtitle-queue-pagination {
+  grid-row: 4;
+  border-top: 1px solid rgba(148, 163, 184, 0.24);
 }
 
 .subtitle-task-title,

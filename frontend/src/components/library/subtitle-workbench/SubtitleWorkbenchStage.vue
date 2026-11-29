@@ -6,7 +6,11 @@
     >
       <aside
         class="subtitle-workbench-left-rail relative min-w-0 overflow-visible border-r border-slate-200 bg-white transition-all duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)]"
-        :class="leftRailCollapsed ? 'grid content-start gap-2 px-2 py-2.5' : 'grid grid-rows-[auto_minmax(0,1fr)] gap-3 px-3 py-3'"
+        :class="leftRailCollapsed
+          ? 'grid content-start gap-2 px-2 py-2.5'
+          : ['grid gap-3 px-3 py-3', ctx.railModes.length > 1
+            ? 'grid-rows-[auto_minmax(0,1fr)]'
+            : 'grid-rows-[minmax(0,1fr)]']"
       >
         <!-- 浮动收纳手柄 -->
         <button

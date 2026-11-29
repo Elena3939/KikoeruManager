@@ -5537,6 +5537,16 @@ html.kikoerumanager-dark .subtitle-import-workbench-dialog .subtitle-task-naviga
   color: rgba(220, 220, 228, 0.86) !important;
 }
 
+html.kikoerumanager-dark :is(.subtitle-workbench-dialog, .subtitle-import-workbench-dialog) .subtitle-task-navigator .subtitle-task-card.is-match-complete {
+  border-color: rgba(52, 211, 153, 0.42) !important;
+}
+
+html.kikoerumanager-dark :is(.subtitle-workbench-dialog, .subtitle-import-workbench-dialog) .subtitle-task-navigator span.subtitle-matched-badge {
+  background: rgba(16, 185, 129, 0.14) !important;
+  border-color: rgba(52, 211, 153, 0.38) !important;
+  color: #6ee7b7 !important;
+}
+
 html.kikoerumanager-dark .subtitle-import-workbench-dialog :is(
   .subtitle-task-navigator button,
   .subtitle-context-drawer button,
