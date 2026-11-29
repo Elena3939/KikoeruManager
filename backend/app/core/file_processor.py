@@ -102,8 +102,7 @@ class FileProcessor:
             for part in parts
         )
 
-    @staticmethod
-    def _has_zip_volume_main(file_path: str) -> bool:
+    def _has_zip_volume_main(self, file_path: str) -> bool:
         """判断 .zNN 是否有对应的 ZIP 主卷。
 
         没有主卷的 .zNN 不能直接当作 ZIP 分卷跳过，因为下载源可能只是把
@@ -113,8 +112,16 @@ class FileProcessor:
         match = re.fullmatch(r'(?P<base>.+)\.z\d{2}', filename, re.IGNORECASE)
         if not match:
             return False
-        zip_main = os.path.join(os.path.dirname(file_path), f"{match.group('base')}.zip")
-        return os.path.isfile(zip_main)
+        directory = os.path.dirname(file_path)
+        base = os.path.basename(file_path).rsplit(".", 1)[0]
+        if os.path.isfile(os.path.join(directory, f"{base}.zip")):
+            return True
+        try:
+            siblings = self._list_directory(directory, base)
+        except OSError:
+            return False
+        group = detect_archive_volume_group(file_path, sibling_names=siblings)
+        return group is not None and group.volume_type == "zip_exe_tail"
 
     @staticmethod
     def _inherit_download_password_metadata(file_path: str, engine) -> dict:
@@ -505,10 +512,10 @@ class FileProcessor:
 
         # 先检查是否是分卷文件后缀，只有真正的主执行文件才创建任务。
         # .zNN 既可能是 ZIP 分卷，也可能只是把单体 7z 伪装成了 z77 等后缀；
-        # 只有同目录存在对应 .zip 主卷时，才按 ZIP 分卷跳过。
+        # 只有同目录存在标准 ZIP 主卷或已验证的伪装尾卷，才按 ZIP 分卷跳过。
         z_match = re.search(r'\.z(\d{2})$', filename)
         if z_match and self._has_zip_volume_main(file_path):
-            logger.debug(f"[FileProcessor] 跳过 ZIP 分卷文件，等待 *.zip 主文件: {filename}")
+            logger.debug(f"[FileProcessor] 跳过 ZIP 分卷文件，由已识别的尾卷创建任务: {filename}")
             return False
 
         # 旧式 RAR 分卷: .r00, .r01, ...，应该由 *.rar 主文件触发处理
@@ -616,6 +623,11 @@ class FileProcessor:
             file_path,
             sibling_names=self._list_directory(directory),
         )
+        if shared_group and shared_group.volume_type == "zip_exe_tail":
+            return VolumeSet(
+                shared_group.base_name, shared_group.volumes,
+                "zip_exe_tail", entry_path=shared_group.main_path,
+            )
         if shared_group and shared_group.volume_type == "7z_main_with_ext":
             return VolumeSet(
                 shared_group.base_name,

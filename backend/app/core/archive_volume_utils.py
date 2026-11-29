@@ -2,6 +2,7 @@
 
 import os
 import re
+import struct
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Sequence
 
@@ -99,6 +100,116 @@ def sort_archive_volumes(paths: Iterable[str]) -> List[str]:
     return sorted(dict.fromkeys(paths), key=key)
 
 
+def is_confirmed_zip_tail(
+    path: str,
+    directory: str,
+    base_name: str,
+    *,
+    expected_volume_count: Optional[int] = None,
+) -> bool:
+    """校验 ZIP 尾卷的中央目录位置、磁盘编号和卷数。"""
+    try:
+        with open(path, "rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 65557))
+            tail = stream.read(65557)
+            offset = tail.rfind(b"PK\x05\x06")
+            if offset < 0 or len(tail) - offset < 22:
+                return False
+            _, disk, cd_disk, entries, total, cd_size, cd_offset, comment = struct.unpack_from(
+                "<4s4H2LH", tail, offset,
+            )
+            if offset + 22 + comment != len(tail):
+                return False
+            directory_end = size - len(tail) + offset
+            locator_pos = directory_end - 20
+            if locator_pos >= 0:
+                stream.seek(locator_pos)
+                locator = stream.read(20)
+            else:
+                locator = b""
+            if locator[:4] == b"PK\x06\x07":
+                _, record_disk, record_pos, disk_count = struct.unpack("<4sLQL", locator)
+                if record_pos + 56 > locator_pos:
+                    return False
+                stream.seek(record_pos)
+                record = stream.read(56)
+                if len(record) != 56:
+                    return False
+                signature, record_size, _, _, disk64, cd_disk64, entries64, total64, cd_size64, cd_offset64 = struct.unpack(
+                    "<4sQ2H2L4Q", record,
+                )
+                # ZIP64 记录及定位器必须完整衔接，不能把任意间隙当成合法尾记录。
+                if (signature != b"PK\x06\x06" or record_size < 44
+                        or record_pos + 12 + record_size != locator_pos
+                        or record_disk != disk64 or disk_count != disk64 + 1):
+                    return False
+                classic = (disk, cd_disk, entries, total, cd_size, cd_offset)
+                extended = (disk64, cd_disk64, entries64, total64, cd_size64, cd_offset64)
+                sentinels = (0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+                if any(old != sentinel and old != new
+                       for old, new, sentinel in zip(classic, extended, sentinels)):
+                    return False
+                disk, cd_disk, entries, total, cd_size, cd_offset = extended
+                directory_end = record_pos
+            if not (0 < disk < 99 and disk == cd_disk and entries == total and total > 0):
+                return False
+            if cd_offset + cd_size != directory_end:
+                return False
+            stream.seek(cd_offset)
+            if stream.read(4) != b"PK\x01\x02":
+                return False
+        if expected_volume_count is not None:
+            return expected_volume_count == disk + 1
+        indices = sorted(
+            int(match.group(1)) for name in os.listdir(directory)
+            if (match := re.fullmatch(rf"{re.escape(base_name)}\.z(\d{{2}})", name, re.IGNORECASE))
+        )
+        return indices == list(range(1, disk + 1))
+    except (OSError, struct.error):
+        return False
+
+
+def _detect_zip_exe_tail(
+    directory: str, base: str, siblings: Sequence[str],
+) -> Optional[ArchiveVolumeGroup]:
+    """识别同名标准 .zNN 与被改名为 .exe 的 ZIP 尾卷。"""
+    pattern = re.compile(rf"{re.escape(base)}\.(exe|z\d{{2}}|zip|zi-p?)", re.IGNORECASE)
+    parts: dict[int, str] = {}
+    tail = None
+    for name in siblings:
+        match = pattern.fullmatch(name)
+        if not match:
+            continue
+        suffix = match.group(1).lower()
+        path = os.path.join(directory, name)
+        if suffix == "exe":
+            if tail is not None:
+                return None
+            tail = path
+        elif suffix.startswith("z") and suffix[1:].isdigit():
+            index = int(suffix[1:])
+            if index in parts:
+                return None
+            parts[index] = path
+        elif os.path.isfile(path):
+            return None
+    if not tail or not parts or sorted(parts) != list(range(1, len(parts) + 1)):
+        return None
+    ordered = [parts[index] for index in range(1, len(parts) + 1)]
+    try:
+        if not all(os.path.isfile(path) for path in ordered):
+            return None
+        with open(ordered[0], "rb") as stream:
+            if stream.read(8) != b"PK\x07\x08PK\x03\x04":
+                return None
+    except OSError:
+        return None
+    if not is_confirmed_zip_tail(tail, directory, base, expected_volume_count=len(ordered) + 1):
+        return None
+    return ArchiveVolumeGroup(os.path.basename(tail)[:-4], [tail, *ordered], "zip_exe_tail")
+
+
 def detect_archive_volume_group(
     file_path: str,
     sibling_names: Optional[Sequence[str]] = None,
@@ -181,6 +292,15 @@ def detect_archive_volume_group(
         volumes = collect(rf"{re.escape(base)}\.zip\.\d{{3}}")
         if len(volumes) > 1:
             return ArchiveVolumeGroup(base, sort_archive_volumes(volumes), "zip_numeric_remapped")
+
+    match = re.fullmatch(r"(?P<base>.+)\.(exe|z\d{2})", filename, re.IGNORECASE)
+    if match:
+        base = match.group("base")
+        tail_name = f"{base}.exe".casefold()
+        if tail_name in sibling_by_casefold:
+            group = _detect_zip_exe_tail(directory, base, siblings)
+            if group:
+                return group
 
     match = re.fullmatch(r"(?P<base>.+)\.(?:zip|z\d{2})", filename, re.IGNORECASE)
     if match:

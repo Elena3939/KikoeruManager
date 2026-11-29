@@ -46,7 +46,12 @@ from datetime import datetime
 
 from ..config.settings import get_config
 from ..core.archive_detection import detect_embedded_7z_offset, detect_embedded_zip_offset
-from .archive_volume_utils import archive_source_identity, detect_archive_volume_group, normalize_part_volume_filename
+from .archive_volume_utils import (
+    archive_source_identity,
+    detect_archive_volume_group,
+    is_confirmed_zip_tail,
+    normalize_part_volume_filename,
+)
 from ..core.task_engine import Task, TaskStatus
 from ..core.password_utils import (
     normalize_filename_value,
@@ -1272,6 +1277,11 @@ class ExtractService:
         volume_set: Optional['VolumeSet'] = None,
     ) -> Optional['VolumeSet']:
         """收集完整的 ZIP 伪装分卷组；不完整时返回 None 交给人工流程。"""
+        if volume_set is not None and volume_set.type == "zip_exe_tail":
+            return VolumeSet(
+                volume_set.base_name, volume_set.volumes, "zip_volume_main",
+                entry_path=volume_set.entry_path,
+            )
         if volume_set is not None and volume_set.type == "zip_volume_main":
             suspects = self._scan_disguised_supplementary_siblings(volume_set)
             return self._build_disguised_zip_source_volume_set(volume_set, suspects)
@@ -1434,7 +1444,7 @@ class ExtractService:
                     return None
             except OSError:
                 return None
-        if legacy_numeric_parts_used and not self._is_confirmed_zip_tail(
+        if legacy_numeric_parts_used and not is_confirmed_zip_tail(
             final_path,
             directory,
             base_name,
@@ -5308,7 +5318,7 @@ class ExtractService:
         """
         base_name = volume_set.base_name
         vtype = volume_set.type
-        if vtype == "zip_truncated_tail":
+        if vtype in {"zip_truncated_tail", "zip_exe_tail"}:
             return file_path
 
         # 对于 .7z.xxx 格式的分卷，完全跳过规范化（这种格式是正确的）
@@ -5379,6 +5389,8 @@ class ExtractService:
 
         返回首卷的规范化文件名，如果不需要规范化则返回 None
         """
+        if volume_set.type == "zip_exe_tail":
+            return None
         base_name = volume_set.base_name
         normalized_base = self._normalize_filename(base_name)
 
@@ -5801,6 +5813,13 @@ class ExtractService:
             return None
 
         shared_group = detect_archive_volume_group(file_path)
+        if shared_group and shared_group.volume_type == "zip_exe_tail":
+            return VolumeSet(
+                shared_group.base_name,
+                [*shared_group.volumes[1:], shared_group.main_path],
+                "zip_exe_tail",
+                entry_path=shared_group.main_path,
+            )
         if shared_group and shared_group.volume_type == "7z_main_with_ext":
             return VolumeSet(
                 shared_group.base_name,
@@ -5912,7 +5931,7 @@ class ExtractService:
                 os.path.join(directory, f"{base_name}.zi"),
             )
             zip_path = next((path for path in tail_candidates if os.path.exists(path)), "")
-            if not zip_path or not self._is_confirmed_zip_tail(zip_path, directory, base_name):
+            if not zip_path or not is_confirmed_zip_tail(zip_path, directory, base_name):
                 return None
             truncated_tail = True
 
@@ -5959,75 +5978,6 @@ class ExtractService:
 
         return None
 
-    @staticmethod
-    def _is_confirmed_zip_tail(
-        path: str,
-        directory: str,
-        base_name: str,
-        *,
-        expected_volume_count: Optional[int] = None,
-    ) -> bool:
-        """仅接受 EOCD、中央目录位置和连续兄弟卷全部吻合的 .zi 尾卷。"""
-        try:
-            with open(path, "rb") as stream:
-                size = stream.seek(0, os.SEEK_END)
-                stream.seek(max(0, size - 65557))
-                tail = stream.read(65557)
-                offset = tail.rfind(b"PK\x05\x06")
-                if offset < 0 or len(tail) - offset < 22:
-                    return False
-                _, disk, cd_disk, entries, total, cd_size, cd_offset, comment = struct.unpack_from(
-                    "<4s4H2LH", tail, offset,
-                )
-                if offset + 22 + comment != len(tail):
-                    return False
-                directory_end = size - len(tail) + offset
-                locator_pos = directory_end - 20
-                if locator_pos >= 0:
-                    stream.seek(locator_pos)
-                    locator = stream.read(20)
-                else:
-                    locator = b""
-                if locator[:4] == b"PK\x06\x07":
-                    _, record_disk, record_pos, disk_count = struct.unpack("<4sLQL", locator)
-                    if record_pos + 56 > locator_pos:
-                        return False
-                    stream.seek(record_pos)
-                    record = stream.read(56)
-                    if len(record) != 56:
-                        return False
-                    signature, record_size, _, _, disk64, cd_disk64, entries64, total64, cd_size64, cd_offset64 = struct.unpack(
-                        "<4sQ2H2L4Q", record,
-                    )
-                    # ZIP64 记录及定位器必须完整衔接，不能把任意间隙当成合法尾记录。
-                    if (signature != b"PK\x06\x06" or record_size < 44
-                            or record_pos + 12 + record_size != locator_pos
-                            or record_disk != disk64 or disk_count != disk64 + 1):
-                        return False
-                    classic = (disk, cd_disk, entries, total, cd_size, cd_offset)
-                    extended = (disk64, cd_disk64, entries64, total64, cd_size64, cd_offset64)
-                    sentinels = (0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
-                    if any(old != sentinel and old != new
-                           for old, new, sentinel in zip(classic, extended, sentinels)):
-                        return False
-                    disk, cd_disk, entries, total, cd_size, cd_offset = extended
-                    directory_end = record_pos
-                if not (0 < disk < 99 and disk == cd_disk and entries == total and total > 0):
-                    return False
-                if cd_offset + cd_size != directory_end:
-                    return False
-                stream.seek(cd_offset)
-                if stream.read(4) != b"PK\x01\x02":
-                    return False
-            if expected_volume_count is not None:
-                return expected_volume_count == disk + 1
-            indices = sorted(
-                int(match.group(1)) for name in os.listdir(directory)
-                if (match := re.fullmatch(rf"{re.escape(base_name)}\.z(\d{{2}})", name, re.IGNORECASE))
-            )
-            return indices == list(range(1, disk + 1))
-        except (OSError, struct.error):
-            return False
 
     def _build_exe_e_volume_set(self, directory: str, base_name: str) -> Optional['VolumeSet']:
         """构建自解压 .exe + .eNN 分卷组（国产 SFX 工具特有命名）。
