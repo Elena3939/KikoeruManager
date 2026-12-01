@@ -114,6 +114,27 @@ frontend/vite.config.js.timestamp-*.mjs
 .npm-codegraph-cache/
 .playwright-cli/
 
+# 本地文档和开发记录
+/docs/
+/progress.md
+*.local.md
+
+# 测试产物和工具缓存
+/.codex-test-*
+/.codex-*-test/
+/.codex-whisp-sync-*/
+test-results/
+playwright-report/
+coverage/
+.coverage
+.coverage.*
+.nyc_output/
+.cache/
+.mypy_cache/
+.ruff_cache/
+.vitest/
+.vite/
+
 # Backend / view scratch dirs
 backend/tempView/
 backend/_conflicts/
