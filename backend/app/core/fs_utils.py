@@ -54,5 +54,5 @@ async def move_path_efficient(
 from .staged_file_move import (
     MoveCleanupPending, copy_file_publish_sync, copy_path_exclusive_sync,
     move_path_sync, move_path_replacing_sync, publish_path,
-    run_file_operation_async,
+    rename_entry_noreplace, run_file_operation_async,
 )

@@ -6,12 +6,12 @@ import uuid
 from collections import Counter
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, func, literal_column, or_, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert
 
 from ..models.database import (
     ActivityLog, ConflictWork, DeferredArchiveJob, InputScanCandidate, InputScanEntry,
-    InputScanOutbox, InputScanRun, InputSourceClaim, SessionLocal,
+    InputScanOutbox, InputScanOutcomeState, InputScanRun, InputSourceClaim, SessionLocal,
     Task as TaskRecord, TaskCenterItem, get_local_now,
 )
 
@@ -834,7 +834,7 @@ class InputScanRepository:
         """查询只读；协调者按节流周期物化有变化的父记录。"""
         with self.session_factory.begin() as db:
             query = db.query(InputScanRun).filter_by(id=scan_id)
-            run = (query.with_for_update() if materialize else query).one_or_none()
+            run = (query.with_for_update(key_share=True) if materialize else query).one_or_none()
             if not run:
                 return None
             counts = dict(db.query(InputScanCandidate.state, func.count()).filter_by(
@@ -862,7 +862,22 @@ class InputScanRepository:
             scan_status = run.scan_status
             if run.producer_closed and not pending and scan_status == "running":
                 scan_status = "completed"
-            task_counts = self._root_outcomes(db, scan_id)
+            outcome = db.get(InputScanOutcomeState, scan_id)
+            if outcome is not None and outcome.applied_version == outcome.version:
+                task_counts = outcome.outcomes or {}
+            else:
+                task_counts = self._root_outcomes(db, scan_id)
+                if materialize:
+                    if outcome is None:
+                        # 若事实事务抢先登记失效，保留它的待处理序号。
+                        db.execute(insert(InputScanOutcomeState).values(
+                            scan_id=scan_id, version=0, applied_version=0, outcomes=dict(task_counts),
+                        ).on_conflict_do_nothing())
+                    else:
+                        db.execute(update(InputScanOutcomeState).where(
+                            InputScanOutcomeState.scan_id == scan_id,
+                            InputScanOutcomeState.version == outcome.version,
+                        ).values(applied_version=outcome.version, outcomes=dict(task_counts)))
             if task_counts.get("processing"):
                 execution = "running"
             elif not run.producer_closed or pending or any(
@@ -949,15 +964,18 @@ class InputScanRepository:
         roots = select(
             TaskRecord.id.label("id"), TaskRecord.id.label("root_id"),
         ).join(InputScanCandidate, InputScanCandidate.task_id == TaskRecord.id).where(
-            InputScanCandidate.scan_id == scan_id,
+            InputScanCandidate.scan_id == scan_id, InputScanCandidate.task_id.is_not(None),
         ).cte("input_task_tree", recursive=True)
-        tree = roots.union(select(
-            TaskRecord.id, roots.c.root_id,
-        ).join(roots, TaskRecord.task_metadata["parent_task_id"].astext == roots.c.id))
+        parent_id = TaskRecord.task_metadata.op("->>")(literal_column("'parent_task_id'"))
+        # 递归按当前父任务查子任务，避免每一层重新扫描整张任务表。
+        children = select(TaskRecord.id).where(parent_id == roots.c.id).correlate(roots).offset(0).lateral()
+        tree = roots.union(select(children.c.id, roots.c.root_id).select_from(roots.join(children, true())))
         tasks = db.execute(select(
             tree.c.root_id, TaskRecord.id, TaskRecord.status,
             TaskRecord.task_metadata["multi_rj_dispatch_failures"].label("dispatch_failures"),
         ).join(tree, TaskRecord.id == tree.c.id)).all()
+        if not tasks:
+            return Counter()
         task_ids = [row.id for row in tasks]
         waiting_ids = {
             row.task_id for row in db.query(ConflictWork.task_id).filter(
@@ -1001,13 +1019,19 @@ class InputScanRepository:
                 InputScanRun.created_at.desc(), InputScanRun.id,
             ).limit(min(100, max(1, limit)))]
 
-    def unsettled_runs(self):
-        """只追踪尚未结算的批次，不每秒重聚合已完成的历史。"""
+    def outcome_work(self):
+        """读取轻量版本，已结算的批次仅在下游事实变更后再次发布。"""
         with self.session_factory() as db:
-            return [row.id for row in db.query(InputScanRun.id).filter(
+            return db.query(
+                InputScanRun.id, InputScanRun.revision,
+                InputScanOutcomeState.version, InputScanOutcomeState.applied_version,
+            ).outerjoin(
+                InputScanOutcomeState, InputScanOutcomeState.scan_id == InputScanRun.id,
+            ).filter(
                 (InputScanRun.scan_status.in_(["starting", "running", "cancelling", "interrupted"]))
-                | (InputScanRun.execution_status.in_(["not_started", "running", "waiting"])),
-            )]
+                | (InputScanRun.execution_status.in_(["not_started", "running", "waiting"]))
+                | InputScanOutcomeState.version.is_distinct_from(InputScanOutcomeState.applied_version),
+            ).all()
 
     def recoverable(self):
         with self.session_factory() as db:

@@ -251,6 +251,18 @@ def publish_path(source, destination, *, overwrite=False):
         raise OSError(code, os.strerror(code), destination)
 
 
+def rename_entry_noreplace(source, destination, *, overwrite=False):
+    """只改变目录项，不扫描子树，也不进行跨盘复制。"""
+    source, destination = os.path.abspath(source), os.path.abspath(destination)
+    if os.path.normcase(source) == os.path.normcase(destination):
+        return
+    _check_scope()
+    mode = os.lstat(source).st_mode
+    if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+        raise ValueError("重命名不支持设备、FIFO 或 socket: " + source)
+    publish_path(source, destination, overwrite=overwrite)
+
+
 def snapshot(path):
     """不跟随符号链接，同时覆盖目录成员和身份；禁止特殊文件。"""
     result = {}
@@ -280,16 +292,18 @@ def _phase(name, source, destination, callback=None):
 def copy_path_exclusive_sync(source, destination, *, progress_cb=None, checkpoint=None,
                              buffer_size=BUFFER_SIZE, progress_throttle_bytes=4 * 1024 * 1024,
                              phase_cb=None, on_created=None, register_host_operation=None,
-                             verify_hashes=False):
+                             verify_hashes=False, source_manifest=None, return_manifests=False):
     transaction = {}
     try:
-        return _copy_path_exclusive_sync(
+        result = _copy_path_exclusive_sync(
             source, destination, progress_cb=progress_cb, checkpoint=checkpoint,
             buffer_size=buffer_size, progress_throttle_bytes=progress_throttle_bytes,
             phase_cb=phase_cb, on_created=on_created,
             register_host_operation=register_host_operation, verify_hashes=verify_hashes,
+            source_manifest=source_manifest,
             transaction=transaction,
         )
+        return result if return_manifests else result[0]
     except BaseException:
         if transaction.get("operation"):
             try:
@@ -301,7 +315,7 @@ def copy_path_exclusive_sync(source, destination, *, progress_cb=None, checkpoin
 
 def _copy_path_exclusive_sync(source, destination, *, progress_cb, checkpoint,
                               buffer_size, progress_throttle_bytes, phase_cb, on_created,
-                              register_host_operation, verify_hashes, transaction):
+                              register_host_operation, verify_hashes, source_manifest, transaction):
     """创建独占副本，不发布最终目标、不删来源；保留上层业务的校验与事务。"""
     source, destination = os.fspath(source), os.fspath(destination)
     def check():
@@ -309,7 +323,7 @@ def _copy_path_exclusive_sync(source, destination, *, progress_cb, checkpoint,
         if checkpoint:
             checkpoint()
     check()
-    frozen = snapshot(source)
+    frozen = source_manifest if source_manifest is not None else snapshot(source)
     config = move_config()
     client = None
     mapping_version = None
@@ -460,7 +474,7 @@ def _copy_path_exclusive_sync(source, destination, *, progress_cb, checkpoint,
         logger.info("目录快速克隆完成 文件数=%s ioctl及检查耗时=%.3fs 文件同步耗时=%.3fs",
                     len(hardlinks), clone_seconds, sync_seconds)
     emit(True)
-    return frozen
+    return frozen, target
 
 
 def _journal_root():
@@ -596,20 +610,22 @@ def move_path_sync(source, destination, *, overwrite=False, progress_cb=None, ca
             # 精确目标语义；目录合并由业务层逐项调度。
             if not overwrite and os.path.lexists(destination):
                 raise FileExistsError(errno.EEXIST, "移动目标已存在", destination)
-            snapshot(source)  # 原生重命名前也拒绝特殊文件。
-            try:
-                publish_path(source, destination, overwrite=overwrite)
-            except OSError as exc:
-                if exc.errno != errno.EXDEV:
-                    raise
-            else:
+            source_device = os.lstat(source).st_dev
+            destination_device = os.stat(os.path.dirname(destination)).st_dev
+            if source_device == destination_device:
                 try:
-                    _phase("重命名", source, destination, phase_cb)
-                    fsync_directory(os.path.dirname(destination))
-                    fsync_directory(os.path.dirname(source))
-                except Exception as exc:
-                    raise MoveCleanupPending("重命名已提交，后续确认失败，禁止回滚目标") from exc
-                return
+                    rename_entry_noreplace(source, destination, overwrite=overwrite)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                else:
+                    try:
+                        _phase("重命名", source, destination, phase_cb)
+                        fsync_directory(os.path.dirname(destination))
+                        fsync_directory(os.path.dirname(source))
+                    except Exception as exc:
+                        raise MoveCleanupPending("重命名已提交，后续确认失败，禁止回滚目标") from exc
+                    return
             operation_id = str(uuid.uuid4())
             record = {"version": 1, "source": source, "destination": destination, "overwrite": overwrite,
                       "stage": os.path.join(os.path.dirname(destination),
@@ -628,13 +644,12 @@ def move_path_sync(source, destination, *, overwrite=False, progress_cb=None, ca
                 record.setdefault("host_operations", []).append(operation_id)
                 atomic_json(record_path, record)
 
-            copy_path_exclusive_sync(
+            _, target_manifest = copy_path_exclusive_sync(
                 source, stage, checkpoint=check, progress_cb=progress_cb, buffer_size=buffer_size,
                 progress_throttle_bytes=progress_throttle_bytes, phase_cb=phase_cb,
-                on_created=created, register_host_operation=register, verify_hashes=verify_hashes)
-            if snapshot(source) != record["source_manifest"]:
-                raise RuntimeError("来源在移动期间变化，拒绝发布")
-            record.update(state="staged", target_manifest=snapshot(stage))
+                on_created=created, register_host_operation=register, verify_hashes=verify_hashes,
+                source_manifest=record["source_manifest"], return_manifests=True)
+            record.update(state="staged", target_manifest=target_manifest)
             atomic_json(record_path, record)
         check()
         if record["state"] == "staged":

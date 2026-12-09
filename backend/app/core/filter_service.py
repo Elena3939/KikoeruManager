@@ -12,6 +12,7 @@ import concurrent.futures
 from ..config.settings import get_config
 from ..core.task_engine import Task
 from .filter_planner import scan_tree, plan_filter
+from .file_move_protocol import MAX_RENAME_BATCH
 from .filter_recovery_service import get_filter_recovery_service
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,40 @@ class FilterService:
         """动态获取最新配置"""
         return get_config()
     
+    def _configured_rules(self, config):
+        return config.rules or [
+            self._create_filter_rule("过滤无SE的WAV文件", r'(?:SE|音|音效)(?:[な無]し|CUT).*\.WAV$'),
+            self._create_filter_rule("过滤MP3文件", r'\.mp3$', enabled=False),
+        ]
+
+    def preview_entries(self, entries):
+        """对未暂存的目录复用过滤计划，不搬动原始文件。"""
+        config = copy.deepcopy(self.config.filter)
+        if not config.enabled:
+            return entries
+        items = [{**entry, "relative_path": relative, "name": relative.rsplit("/", 1)[-1]}
+                 for relative, entry in entries.items()]
+        audio = self._detect_audio_formats_from_walk(
+            [("", (), (item["name"] for item in items if item["type"] == "file"))]
+        )
+        rules = self._configured_rules(config)
+        if audio.get("mp3") and len(audio) == 1:
+            rules = self._disable_mp3_filter(rules)
+        dirs, files = plan_filter(items, rules, config.filter_dir)
+        excluded = {item["relative_path"] for item in files}
+        excluded_dirs = {item["relative_path"] for item in dirs}
+
+        def visible(path):
+            if path in excluded:
+                return False
+            while path:
+                if path in excluded_dirs:
+                    return False
+                path = path.rpartition("/")[0]
+            return True
+
+        return {path: entry for path, entry in entries.items() if visible(path)}
+
     async def filter(self, path: str, task: Task):
         """
         过滤文件和文件夹
@@ -48,13 +83,7 @@ class FilterService:
         
         # 如果没有配置规则，使用默认规则
         config = copy.deepcopy(self.config.filter)
-        rules = config.rules
-        if not rules:
-            logger.info("未配置过滤规则，使用默认规则")
-            rules = [
-                self._create_filter_rule("过滤无SE的WAV文件", r'(?:SE|音|音效)(?:[な無]し|CUT).*\.WAV$', target="file", action="exclude", enabled=True),
-                self._create_filter_rule("过滤MP3文件", r'\.mp3$', target="file", action="exclude", enabled=False),
-            ]
+        rules = self._configured_rules(config)
         
         loop = asyncio.get_running_loop()
         stopped = threading.Event()
@@ -130,8 +159,19 @@ class FilterService:
                 )
             recovery_service.begin_capture(task.id)
             last_report = 0.0
+            host = recovery_service.capture_host_client(task.id) if selected else None
+            host_results = []
             for index, item in enumerate(selected):
                 checkpoint()
+                if host and index % MAX_RENAME_BATCH == 0:
+                    group = selected[index:index + MAX_RENAME_BATCH]
+                    try:
+                        host_results = recovery_service.capture_host_batch(task.id, group, host)
+                    except Exception as exc:
+                        logger.exception("宿主过滤批次结果未确认，保留恢复记录: %s", task.id)
+                        failures.extend({"path": row["path"], "error": str(exc)}
+                                        for row in selected[index:])
+                        break
                 def copied(size):
                     nonlocal last_report
                     now = time.monotonic()
@@ -139,11 +179,15 @@ class FilterService:
                         last_report = now
                         loop.call_soon_threadsafe(report, filtered_size + size, index)
                 try:
-                    recovery = recovery_service.capture_item(
-                        task.id, item["path"], relative_path=item["relative_path"],
-                        entry_type=item["type"], size=int(item.get("size") or 0),
-                        checkpoint=checkpoint, progress=copied,
-                    )
+                    recovery = host_results[index % MAX_RENAME_BATCH] if host else None
+                    if isinstance(recovery, Exception):
+                        raise recovery
+                    if recovery is None:
+                        recovery = recovery_service.capture_item(
+                            task.id, item["path"], relative_path=item["relative_path"],
+                            entry_type=item["type"], size=int(item.get("size") or 0),
+                            checkpoint=checkpoint, progress=copied,
+                        )
                 except Exception as exc:
                     failures.append({"path": item["path"], "error": str(exc)})
                     logger.exception("过滤搬运失败，来源及恢复副本位置见记录：%s", item["path"])

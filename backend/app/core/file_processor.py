@@ -93,7 +93,7 @@ class FileProcessor:
         """下载暂存区和搬运事务文件不能作为自动处理来源。"""
         parts = Path(file_path).parts
         return any(
-            part.lower() == ".baidu-netdisk-staging"
+            part.lower() in {".baidu-netdisk-staging", ".google-drive-staging"}
             or re.search(
                 r"\.kikoerumanager-(?:(?:clone|move|copy)-[0-9a-f-]+\.part|backup-[0-9a-f-]+)$",
                 part,

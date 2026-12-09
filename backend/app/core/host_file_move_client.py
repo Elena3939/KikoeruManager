@@ -40,6 +40,10 @@ class HostMoveClient:
         return self.request("probe", source=os.path.abspath(source),
                             destination_parent=os.path.abspath(destination_parent))
 
+    def rename_batch(self, members, mapping_version):
+        # 请求发出后等待宿主同步目录；取消在批次之间处理。
+        return self.request("rename_batch", members=members, mapping_version=mapping_version)["members"]
+
     def begin_directory(self, source, destination, mapping_version, checkpoint, register=None):
         operation_id = str(uuid.uuid4())
         checkpoint()

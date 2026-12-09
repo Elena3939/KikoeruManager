@@ -2,10 +2,12 @@
 import argparse
 import contextlib
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
 import os
+import platform
 import signal
 import socket
 import socketserver
@@ -16,14 +18,16 @@ import time
 import weakref
 from pathlib import Path, PurePosixPath
 
+CAPABILITIES = ["directory_transaction_v1", "multi_source_directory_v1", "rename_batch_v1"]
+
 try:
     from .file_move_protocol import (
-        VERSION, FICLONE, BTRFS_FS_INFO, atomic_json, check_regular,
+        VERSION, MAX_RENAME_BATCH, FICLONE, BTRFS_FS_INFO, atomic_json, check_regular,
         encode, fsync_directory, identity_stat, receive, token,
     )
 except ImportError:
     from file_move_protocol import (
-        VERSION, FICLONE, BTRFS_FS_INFO, atomic_json, check_regular,
+        VERSION, MAX_RENAME_BATCH, FICLONE, BTRFS_FS_INFO, atomic_json, check_regular,
         encode, fsync_directory, identity_stat, receive, token,
     )
 
@@ -52,6 +56,24 @@ def _mountpoints():
                 for line in stream]
 
 
+def _rename_noreplace():
+    libc = ctypes.CDLL(None, use_errno=True)
+    native = getattr(libc, "renameat2", None)
+    if native is None:
+        number = {"x86_64": 316, "aarch64": 276, "armv7l": 382, "i686": 353}.get(platform.machine())
+        if number is None:
+            raise OSError(errno.ENOSYS, "宿主不支持无覆盖原子重命名")
+        native = lambda *args: libc.syscall(number, *args)
+
+    def rename(source, source_name, target, target_name):
+        if native(source, ctypes.c_char_p(os.fsencode(source_name)),
+                  target, ctypes.c_char_p(os.fsencode(target_name)), 1) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+
+    return rename
+
+
 class Executor:
     def __init__(self, config):
         self.config = config
@@ -77,15 +99,14 @@ class Executor:
             mappings.append(item)
         return {"protocol_version": VERSION, "mapping_version": self.mapping_version,
                 "container_id": self.config["container_id"], "started_at": self.started_at,
-                "capabilities": ["directory_transaction_v1", "multi_source_directory_v1"],
+                "capabilities": CAPABILITIES,
                 "max_connections": 32, "max_executions": 4, "mappings": mappings}
 
     def _lock(self, operation_id):
         with self._guard:
             return self._locks.setdefault(operation_id, threading.Lock())
 
-    @contextlib.contextmanager
-    def open_path(self, incoming, *, parent=False):
+    def _resolve_path(self, incoming, *, parent=False, mounted_paths=None):
         path = PurePosixPath(incoming)
         if not path.is_absolute() or ".." in path.parts or str(path) != incoming:
             raise PermissionError("路径必须是白名单内的规范绝对路径")
@@ -98,12 +119,19 @@ class Executor:
         if selected is None:
             raise PermissionError("路径未列入宿主文件移动白名单")
         relative = path.relative_to(selected["container"])
+        if parent and not relative.parts:
+            raise PermissionError("不能操作白名单挂载根本身")
         host_root = selected["host"]
         host_path = str(Path(host_root).joinpath(*relative.parts))
-        for mounted in _mountpoints():
+        for mounted in _mountpoints() if mounted_paths is None else mounted_paths:
             if mounted != host_root and mounted.startswith(host_root.rstrip("/") + "/"):
                 if host_path == mounted or host_path.startswith(mounted.rstrip("/") + "/"):
                     raise PermissionError("路径包含未声明的嵌套挂载")
+        return host_root, relative, host_path
+
+    @contextlib.contextmanager
+    def open_path(self, incoming, *, parent=False, resolved=None):
+        host_root, relative, _ = resolved or self._resolve_path(incoming, parent=parent)
         parts = relative.parts[:-1] if parent else relative.parts
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
         descriptors = []
@@ -139,7 +167,61 @@ class Executor:
                 left, right = filesystem_id(source), filesystem_id(parent)
         return {"same_filesystem": left == right, "source_filesystem": left,
                 "target_filesystem": right, "mapping_version": self.mapping_version,
-                "capabilities": ["directory_transaction_v1", "multi_source_directory_v1"]}
+                "capabilities": CAPABILITIES}
+
+    def rename_batch(self, request):
+        """按源身份执行不覆盖重命名；仅按目录同步，不复制数据。"""
+        members = request["members"]
+        if request["mapping_version"] != self.mapping_version:
+            raise ValueError("宿主文件移动映射已变化")
+        if not isinstance(members, list) or not 0 < len(members) <= MAX_RENAME_BATCH:
+            raise ValueError("重命名批次大小无效")
+        if any(not isinstance(row, dict) or not isinstance(row.get("source"), str)
+               or not isinstance(row.get("destination"), str)
+               or not isinstance(row.get("source_identity"), dict) for row in members):
+            raise ValueError("重命名成员格式无效")
+        rename = _rename_noreplace()
+        results = []
+        mounted_paths = _mountpoints()
+        mapped_roots = {row["host"] for row in self.mappings}
+        with contextlib.ExitStack() as stack:
+            parents, dirty = {}, {}
+
+            def parent(path):
+                resolved = self._resolve_path(path, parent=True, mounted_paths=mounted_paths)
+                key = (resolved[0], resolved[1].parent)
+                if key not in parents:
+                    parents[key], _ = stack.enter_context(self.open_path(path, parent=True, resolved=resolved))
+                return parents[key], resolved[1].name, resolved[2]
+
+            for member in members:
+                try:
+                    source, sn, host_source = parent(member["source"])
+                    target, tn, host_target = parent(member["destination"])
+                    if host_target in mapped_roots or any(
+                        root == host_source or root.startswith(host_source + "/") for root in mapped_roots
+                    ):
+                        raise PermissionError("不能通过路径别名移动或覆盖白名单根")
+                    value = os.stat(sn, dir_fd=source, follow_symlinks=False)
+                    if not (stat.S_ISREG(value.st_mode) or stat.S_ISDIR(value.st_mode)):
+                        raise ValueError("只支持普通文件和目录的宿主重命名")
+                    if stat.S_ISDIR(value.st_mode) and any(
+                        path.startswith(host_source + "/") for path in mounted_paths
+                    ):
+                        raise PermissionError("不能重命名包含独立挂载的目录")
+                    if identity_stat(value) != member["source_identity"]:
+                        raise ValueError("宿主重命名前来源身份已变化")
+                    rename(source, sn, target, tn)
+                    for fd in (source, target):
+                        info = os.fstat(fd)
+                        dirty[(info.st_dev, info.st_ino)] = fd
+                    results.append({"state": "renamed"})
+                except (OSError, ValueError) as exc:
+                    state = "cross_device" if getattr(exc, "errno", None) == errno.EXDEV else "failed"
+                    results.append({"state": state, "error": str(exc)})
+            for fd in dirty.values():
+                os.fsync(fd)
+        return {"members": results}
 
     def multi_directory_transaction(self, request):
         """多来源合并目录；每个成员只克隆，持久化仅发生在阶段边界。"""
@@ -434,6 +516,8 @@ class Executor:
             return self.health()
         if action == "probe":
             return self.probe(request)
+        if action == "rename_batch":
+            return self.rename_batch(request)
         if action == "prepare":
             return self.prepare(request)
         if action in ("begin_multi_directory", "prepare_multi_member", "finish_multi_directory"):

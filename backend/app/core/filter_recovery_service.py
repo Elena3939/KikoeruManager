@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from .fs_utils import MoveCleanupPending, copy_path_exclusive_sync, move_path_sync, publish_path, run_file_operation_async
+from .file_move_protocol import fsync_directory, identity
+from .host_file_move_client import HostMoveClient
 
 import asyncio
 import errno
@@ -8,7 +10,9 @@ import json
 import logging
 import os
 import shutil
+import stat
 import threading
+import time
 import uuid
 import functools
 import copy
@@ -50,6 +54,8 @@ class FilterRecoveryService:
         self._recovery_root_override = recovery_root
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+        self._restore_jobs = {}
+        self._restore_queues = {}
         self._serialized_items = OrderedDict()
         self._summary_cache = {}
         self._transfer = threading.local()
@@ -293,6 +299,119 @@ class FilterRecoveryService:
             raise
         return dict(item)
 
+    def capture_host_client(self, task_id):
+        return self._rename_host_for_paths(self._payload_root(task_id))
+
+    @staticmethod
+    def _rename_host_for_paths(*paths):
+        config = get_config().file_move
+        if not config.host_enabled or os.name != "posix":
+            return None
+        client = HostMoveClient(config.socket_path, config.request_timeout_seconds)
+        health = client.request("health")
+        if "rename_batch_v1" not in health.get("capabilities", ()):
+            return None
+        mappings = tuple(row["path"].rstrip("/") for row in health["mappings"] if row["available"])
+        if not all(any(path.as_posix().startswith(root + "/") for root in mappings) for path in paths):
+            return None
+        return client, health["mapping_version"], mappings
+
+    @staticmethod
+    def _same_capture_identity(path, expected):
+        try:
+            observed = identity(path)
+        except FileNotFoundError:
+            return False
+        # 重命名可能改变 ctime，其余身份字段必须一致。
+        return all(observed[key] == value for key, value in expected.items() if key != "ctime_ns")
+
+    @task_exclusive
+    def capture_host_batch(self, task_id, selected, host):
+        """返回已提交项和明确未执行项；回包不明时保留恢复意图。"""
+        client, mapping_version, mappings = host
+        header = self._ensure_store(task_id)
+        batch_id = header["active_batch"]
+        root = self._payload_root(task_id)
+        root.mkdir(parents=True, exist_ok=True)
+        # 先持久化新增目录链，防止掉电后已移动的内容失去入口。
+        for directory in (root.parent.parent, root.parent):
+            fsync_directory(directory)
+        prepared, result = [], [None] * len(selected)
+        for index, row in enumerate(selected):
+            source = Path(os.path.abspath(row["path"]))
+            if not any(source.as_posix().startswith(mapping + "/") for mapping in mappings):
+                continue
+            try:
+                source_identity = identity(source)
+                mode = source_identity["mode"]
+                if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                    continue
+                relative = self._normalize_relative_path(row["relative_path"])
+                recovery_id = uuid.uuid4().hex
+                staging = root / (recovery_id + ".part")
+                payload = root / recovery_id / source.name
+                moved = staging / source.name
+                item = {
+                    "recovery_id": recovery_id, "batch_id": batch_id,
+                    "relative_path": relative, "restore_relative_path": relative,
+                    "name": source.name, "type": row["type"], "size": int(row.get("size") or 0),
+                    "recovery_status": "preparing", "source_path": str(source),
+                    "source_identity": source_identity, "restored_at": "", "restored_path": "",
+                }
+                staging.mkdir()
+                self._write_item(task_id, item)
+                prepared.append((index, item, source, moved, payload))
+            except Exception as exc:
+                result[index] = exc
+        if not prepared:
+            return result
+        entries = self._task_root(task_id) / "entries"
+        fsync_directory(entries.parent)
+        fsync_directory(entries)
+        fsync_directory(root)
+        outcomes = client.rename_batch([
+            {"source": str(source), "destination": str(moved), "source_identity": item["source_identity"]}
+            for _, item, source, moved, _ in prepared
+        ], mapping_version)
+        if len(outcomes) != len(prepared):
+            raise FilterRecoveryError("宿主重命名回包不完整，保留过滤恢复意图")
+        published = []
+        for (index, item, source, moved, payload), outcome in zip(prepared, outcomes):
+            if outcome["state"] == "renamed":
+                if os.path.lexists(source) or not self._same_capture_identity(moved, item["source_identity"]):
+                    result[index] = FilterRecoveryError("宿主重命名后来源或恢复副本身份发生变化")
+                    continue
+                try:
+                    publish_path(moved.parent, payload.parent)
+                except OSError as exc:
+                    result[index] = exc
+                else:
+                    published.append((index, item))
+            elif outcome["state"] in ("cross_device", "failed"):
+                # 明确失败的项没有移动；只允许真正 EXDEV 回到跨设备事务。
+                try:
+                    moved.parent.rmdir()
+                except OSError as exc:
+                    result[index] = exc
+                    continue
+                entry = entries / (item["recovery_id"] + ".json")
+                entry.unlink()
+                self._serialized_items.pop((task_id, item["recovery_id"]), None)
+                self._summary_cache.pop(task_id, None)
+                if outcome["state"] == "failed":
+                    result[index] = FilterRecoveryError(outcome.get("error") or "宿主重命名失败")
+            else:
+                result[index] = FilterRecoveryError("宿主重命名结果未知，保留恢复意图")
+        fsync_directory(root)
+        for index, item in published:
+            item["recovery_status"] = "available"
+            self._write_item(task_id, item)
+            result[index] = dict(item)
+        fsync_directory(entries)
+        if published:
+            logger.info("过滤恢复宿主原子重命名: 任务=%s 完成=%s", task_id, len(published))
+        return result
+
     @task_exclusive
     def begin_capture(self, task_id: str) -> None:
         """每次执行独立批次，不删除历史恢复内容。"""
@@ -367,24 +486,40 @@ class FilterRecoveryService:
             if str(relative_path or "").strip()
             else ""
         )
-        lock = self._task_lock(task_id)
-        acquired = lock.acquire(False)
-        if not acquired:
-            raise FilterRecoveryConflictError("该任务已有文件正在还原")
+        key = (normalized_recovery_id, normalized_relative_path)
+        jobs = self._restore_jobs.setdefault(task_id, {})
+        if key not in jobs:
+            queue = self._restore_queues.setdefault(task_id, asyncio.Lock())
+            job = asyncio.create_task(self._run_queued_restore(task_id, key, queue))
+            # 客户端断开后仍提交已排队的操作，并取出异常以免留下未观测的 Task。
+            job.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
+            jobs[key] = job
+        return await asyncio.shield(jobs[key])
+
+    async def _run_queued_restore(self, task_id, key, queue):
+        queued_at = time.monotonic()
         try:
-            operation = asyncio.create_task(self._restore_item_locked(
-                task_id,
-                normalized_recovery_id,
-                relative_path=normalized_relative_path,
-            ))
-            try:
-                return await asyncio.shield(operation)
-            except asyncio.CancelledError:
-                # 请求断开不能让后台复制脱离互斥锁继续运行。
-                await operation
-                raise
+            async with queue:
+                lock = self._task_lock(task_id)
+                # 捕获和清理也使用这把锁；等待时不占用文件 I/O 线程。
+                while not lock.acquire(False):
+                    await asyncio.sleep(0.05)
+                started_at = time.monotonic()
+                try:
+                    result = await self._restore_item_locked(task_id, key[0], relative_path=key[1])
+                    logger.info(
+                        "过滤恢复完成: 任务=%s 恢复项=%s 排队=%.3fs 执行=%.3fs",
+                        task_id, key[0], started_at - queued_at, time.monotonic() - started_at,
+                    )
+                    return result
+                finally:
+                    lock.release()
         finally:
-            lock.release()
+            jobs = self._restore_jobs[task_id]
+            jobs.pop(key)
+            if not jobs:
+                del self._restore_jobs[task_id]
+                del self._restore_queues[task_id]
 
     async def _restore_item_locked(
         self,
@@ -415,8 +550,8 @@ class FilterRecoveryService:
 
             header = await asyncio.to_thread(self._ensure_store, task_id)
             await run_file_operation_async(self._finish_archive_storage, task_id, header)
-            await asyncio.to_thread(self._reconcile, task_id)
             manifest = await asyncio.to_thread(self._read_manifest, task_id)
+            await asyncio.to_thread(self._reconcile, task_id, manifest)
             item = next(
                 (entry for entry in manifest.get("items") or [] if entry.get("recovery_id") == recovery_id),
                 None,
@@ -478,7 +613,7 @@ class FilterRecoveryService:
                 "restore_relative_path": restore_item["restore_relative_path"],
                 "started_at": datetime.now().isoformat(),
             }
-            await asyncio.to_thread(self._write_item, task_id, item)
+            await asyncio.to_thread(self._write_restore_intent, task_id, item)
             remote_restore = library is not None and library.type != "local" and not target_is_local_staging
             try:
                 if remote_restore:
@@ -507,11 +642,11 @@ class FilterRecoveryService:
                 self._write_item(task_id, item)
                 self._sync_task_metadata(engine, live_task, record, db, manifest)
             except Exception:
-                if not payload.exists():
+                if not remote_restore and not payload.exists():
                     try:
                         restored = Path(restored_path)
                         payload.parent.mkdir(parents=True, exist_ok=True)
-                        move_path_sync(restored, payload, verify_hashes=self._verify_hashes)
+                        await run_file_operation_async(self._move_restore_content, restored, payload)
                     except Exception:
                         logger.error(
                             "还原状态持久化失败且无法回滚本地内容: task_id=%s recovery_id=%s",
@@ -600,13 +735,45 @@ class FilterRecoveryService:
         self._transfer.copied = 0
         root = Path(str(target.get("root") or "")).resolve()
         relative = self._normalize_relative_path(str(item.get("restore_relative_path") or ""))
-        destination = (root / Path(relative)).resolve()
+        requested = root / Path(relative)
+        destination = requested.parent.resolve() / requested.name
         self._assert_inside(root, destination)
-        if destination.exists():
+        if os.path.lexists(destination):
             raise FilterRecoveryConflictError(f"目标已存在同名内容: {destination}")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        move_path_sync(payload, destination, verify_hashes=self._verify_hashes)
+        self._move_restore_content(payload, destination)
         return str(destination)
+
+    def _move_restore_content(self, source: Path, destination: Path) -> None:
+        source_identity = identity(source)
+        if (source_identity["device"] == destination.parent.stat().st_dev
+                and (stat.S_ISREG(source_identity["mode"]) or stat.S_ISDIR(source_identity["mode"]))):
+            host = self._rename_host_for_paths(source, destination)
+            if host is not None:
+                client, mapping_version, _ = host
+                outcomes = client.rename_batch([{
+                    "source": str(source),
+                    "destination": str(destination),
+                    "source_identity": source_identity,
+                }], mapping_version)
+                if len(outcomes) != 1:
+                    raise FilterRecoveryError("宿主重命名回包不完整，保留还原事务")
+                outcome = outcomes[0]
+                if outcome["state"] == "renamed":
+                    if os.path.lexists(source) or not self._same_capture_identity(destination, source_identity):
+                        raise FilterRecoveryError("宿主重命名后来源或目标身份变化，保留还原事务")
+                    return
+                if outcome["state"] == "failed" and os.path.lexists(destination) and self._same_capture_identity(source, source_identity):
+                    raise FilterRecoveryConflictError(f"目标已存在同名内容: {destination}")
+                if outcome["state"] != "cross_device":
+                    raise FilterRecoveryError(outcome.get("error") or "宿主重命名失败")
+        try:
+            move_path_sync(source, destination, verify_hashes=self._verify_hashes)
+        except FileExistsError as exc:
+            # 仅把明确的最终目标冲突转成可重试错误，暂存冲突保留事务。
+            if exc.filename == str(destination) and os.path.lexists(source):
+                raise FilterRecoveryConflictError(f"目标已存在同名内容: {destination}") from exc
+            raise
 
     async def _restore_remote(self, manager: Any, library: Any, payload: Path, target: Dict[str, Any], item: Dict[str, Any]) -> str:
         relative = self._normalize_relative_path(str(item.get("restore_relative_path") or ""))
@@ -800,6 +967,10 @@ class FilterRecoveryService:
             self._serialized_items.popitem(last=False)
         self._summary_cache.pop(task_id, None)
 
+    def _write_restore_intent(self, task_id, item):
+        self._write_item(task_id, item)
+        fsync_directory(self._task_root(task_id) / "entries")
+
     def _ensure_store(self, task_id):
         header_path = self._task_root(task_id) / "task.json"
         if header_path.exists():
@@ -824,19 +995,41 @@ class FilterRecoveryService:
         self._write_header(task_id, header)
         return header
 
-    def _reconcile(self, task_id):
-        for item in self._read_manifest(task_id, required=False)["items"]:
+    def _reconcile(self, task_id, manifest=None):
+        if manifest is None:
+            manifest = self._read_manifest(task_id, required=False)
+        for item in manifest["items"]:
             if item.get("pending_restore"):
                 # 不能仅靠同名目的文件推断归属，保留事务与实际位置供核对。
-                item["recovery_status"] = "incomplete"
-                self._write_item(task_id, item)
+                if item.get("recovery_status") != "incomplete":
+                    item["recovery_status"] = "incomplete"
+                    self._write_item(task_id, item)
                 continue
             if item.get("recovery_status") != "preparing":
                 continue
             payload = self._payload_path(task_id, item)
             staged = payload.parent.with_name(payload.parent.name + ".part") / payload.name
             source = Path(item["source_path"])
-            if payload.exists() and not source.exists():
+            expected = item.get("source_identity")
+            if expected and os.path.lexists(source) and not (
+                os.path.lexists(staged) or os.path.lexists(payload)
+            ):
+                # 宿主可能仍在处理已发送的请求；无目标时没有足够证据结案。
+                continue
+            if expected and os.path.lexists(source):
+                item["recovery_status"] = "incomplete"
+            elif expected and self._same_capture_identity(payload, expected) and not os.path.lexists(staged):
+                fsync_directory(payload.parent.parent)
+                item["recovery_status"] = "available"
+            elif expected and self._same_capture_identity(staged, expected) and not os.path.lexists(payload.parent):
+                fsync_directory(source.parent)
+                fsync_directory(staged.parent)
+                publish_path(staged.parent, payload.parent)
+                fsync_directory(payload.parent.parent)
+                item["recovery_status"] = "available"
+            elif expected:
+                item["recovery_status"] = "incomplete"
+            elif payload.exists() and not source.exists():
                 item["recovery_status"] = "available"
             elif staged.exists() and not source.exists() and not payload.exists():
                 os.replace(staged.parent, payload.parent)

@@ -1,7 +1,7 @@
 import os
 import re
 import shutil
-from .fs_utils import move_path_efficient, move_path_sync
+from .fs_utils import rename_entry_noreplace, run_file_operation_async
 from .input_source_rename import rename_sources, rename_sources_sync, source_rename_handler
 import contextlib
 
@@ -2462,7 +2462,12 @@ class ExtractService:
 
     @classmethod
     def _format_command_for_log(cls, cmd: List[Any]) -> str:
-        return " ".join(cls._command_arg_text(arg) for arg in cmd)
+        args = [cls._command_arg_text(arg) for arg in cmd]
+        if len(args) > 1 and args[1] == "l":
+            for index, arg in enumerate(args[2:], start=2):
+                if arg.startswith("-p") and arg != "-p-":
+                    args[index] = "-p********"
+        return " ".join(args)
 
     @staticmethod
     def _shorten_progress_text(value: str, max_chars: int = 60) -> str:
@@ -3758,11 +3763,11 @@ class ExtractService:
         completed = []
         try:
             for old, new in plans:
-                move_path_sync(old, new)
+                rename_entry_noreplace(old, new)
                 completed.append((old, new))
         except Exception:
             for old, new in reversed(completed):
-                move_path_sync(new, old)
+                rename_entry_noreplace(new, old)
             raise
         return dict(plans)
 
@@ -4321,13 +4326,16 @@ class ExtractService:
         带作品编号的目录承载嵌套包身份，必须保留供后续拆分、查重使用。
         遇到同名冲突时跳过该条目，保留原目录结构。
         """
-        if not os.path.isdir(nested_dir):
+        await run_file_operation_async(self._collapse_wrapper_dir_sync, nested_dir, parent_dir)
+
+    def _collapse_wrapper_dir_sync(self, nested_dir: str, parent_dir: str) -> None:
+        if not os.path.isdir(nested_dir) or os.path.islink(nested_dir):
             return
         try:
             entries = os.listdir(nested_dir)
             if not entries:
                 # 空目录直接删除
-                await asyncio.to_thread(shutil.rmtree, nested_dir, ignore_errors=True)
+                os.rmdir(nested_dir)
                 logger.debug("删除空嵌套目录: %s", nested_dir)
                 return
 
@@ -4346,16 +4354,17 @@ class ExtractService:
             for name in entries:
                 src = os.path.join(nested_dir, name)
                 dst = os.path.join(parent_dir, name)
-                if os.path.exists(dst):
+                try:
+                    rename_entry_noreplace(src, dst)
+                except FileExistsError:
                     logger.debug("折叠嵌套目录时跳过同名项: %s", dst)
                     continue
-                await move_path_efficient(src, dst)
                 moved_any = True
 
             # 若目录已空，删除空壳
             remaining = os.listdir(nested_dir)
             if not remaining:
-                await asyncio.to_thread(shutil.rmtree, nested_dir, ignore_errors=True)
+                os.rmdir(nested_dir)
                 if moved_any:
                     logger.info("已折叠纯容器目录: %s -> %s", nested_dir, parent_dir)
         except Exception as e:
@@ -4980,6 +4989,7 @@ class ExtractService:
                     progress_label=progress_label,
                     capture_stdout=False,
                     task=task,
+                    extract_output=(archive_path, output_path, password, opaque_file_list),
                     command_timeout=(
                         None
                         if is_trusted_parent_password_attempt or is_unencrypted_opaque_zip
@@ -5582,7 +5592,7 @@ class ExtractService:
                     )
                     continue
                 try:
-                    move_path_sync(file_path, new_path)
+                    await run_file_operation_async(rename_entry_noreplace, file_path, new_path)
                     rename_map[file_path] = new_path
                     logger.info(
                         f"[残缺后缀修复] {filename} → {new_filename} (探测真实格式={real_ext})"
@@ -5674,7 +5684,7 @@ class ExtractService:
                 )
                 continue
             try:
-                await move_path_efficient(source_path, target_path)
+                await run_file_operation_async(rename_entry_noreplace, source_path, target_path)
                 rename_map[source_path] = target_path
                 logger.info(
                     "[嵌套 SFX 分卷修复] %s -> %s（RAR 分卷，共 %d 卷）",
@@ -6327,7 +6337,7 @@ class ExtractService:
             pending_renames = []
         for old_path, new_path in pending_renames:
             try:
-                await move_path_efficient(old_path, new_path)
+                await run_file_operation_async(rename_entry_noreplace, old_path, new_path)
                 completed.append((old_path, new_path))
                 logger.info(f"[ExeESequence] 重命名: {old_path} -> {new_path}")
             except Exception as exc:
@@ -6337,7 +6347,7 @@ class ExtractService:
                 )
                 for done_old, done_new in completed:
                     try:
-                        await move_path_efficient(done_new, done_old)
+                        await run_file_operation_async(rename_entry_noreplace, done_new, done_old)
                         logger.info(f"[ExeESequence] 回滚重命名: {done_new} -> {done_old}")
                     except Exception as rollback_exc:
                         logger.error(
@@ -6482,7 +6492,7 @@ class ExtractService:
             pending_renames = []
         for old_path, new_path in pending_renames:
             try:
-                await move_path_efficient(old_path, new_path)
+                await run_file_operation_async(rename_entry_noreplace, old_path, new_path)
                 completed.append((old_path, new_path))
                 logger.info(f"[ZipNumericSplit] 重命名: {old_path} -> {new_path}")
             except Exception as exc:
@@ -6492,7 +6502,7 @@ class ExtractService:
                 )
                 for done_old, done_new in completed:
                     try:
-                        await move_path_efficient(done_new, done_old)
+                        await run_file_operation_async(rename_entry_noreplace, done_new, done_old)
                         logger.info(f"[ZipNumericSplit] 回滚重命名: {done_new} -> {done_old}")
                     except Exception as rollback_exc:
                         logger.error(
@@ -6629,7 +6639,7 @@ class ExtractService:
             pending_renames = []
         for old_path, new_path in pending_renames:
             try:
-                await move_path_efficient(old_path, new_path)
+                await run_file_operation_async(rename_entry_noreplace, old_path, new_path)
                 completed.append((old_path, new_path))
                 logger.info(f"[PartExeRemap] 重命名: {old_path} -> {new_path}")
             except Exception as exc:
@@ -6639,7 +6649,7 @@ class ExtractService:
                 )
                 for done_old, done_new in completed:
                     try:
-                        await move_path_efficient(done_new, done_old)
+                        await run_file_operation_async(rename_entry_noreplace, done_new, done_old)
                         logger.info(f"[PartExeRemap] 回滚重命名: {done_new} -> {done_old}")
                     except Exception as rollback_exc:
                         logger.error(
@@ -9595,6 +9605,7 @@ class ExtractService:
                 progress_callback=progress_callback,
                 capture_stdout=False,
                 task=task,
+                extract_output=(archive_info.path, output_path, current_password, archive_info.file_list),
             )
             if task.is_cancelled():
                 return False, "cancelled"
@@ -10050,7 +10061,6 @@ class ExtractService:
                         return False, None, "password_probe_inconclusive"
 
                 # 创建进度解析回调
-                start_time = datetime.now()
                 last_update = 0
                 last_percent = -1
                 last_entry_name = ""
@@ -10062,34 +10072,15 @@ class ExtractService:
                     percent_match = re.search(r"(\d{1,3})%", line)
                     if percent_match:
                         raw_percent = int(percent_match.group(1))
-                        # 解压阶段占 10% - 95%
-                        mapped = max(int(task.progress or 0), 30 + int(raw_percent * 0.06))
-
-                        now = datetime.now()
-                        elapsed = (now - start_time).total_seconds()
-
-                        speed_str = ""
-                        eta_str = ""
-
-                        io_runtime = task.task_metadata.get("io_runtime") or {}
-                        speed = io_runtime.get("speed_bytes_per_sec")
-                        if io_runtime.get("io_active") and speed is not None:
-                            speed_str = f"{speed / (1024 * 1024):.2f} MB/s"
-
-                        if raw_percent > 0:
-                            total_seconds = elapsed * 100 / raw_percent
-                            remaining = total_seconds - elapsed
-                            if remaining > 0:
-                                m, s = divmod(int(remaining), 60)
-                                h, m = divmod(m, 60)
-                                eta_str = f"{h:d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+                        # 任务流程的下一阶段从 45% 开始，当前包的真实进度单独发布。
+                        mapped = max(int(task.progress or 0), 40 + min(100, raw_percent) * 4 // 100)
 
                         entry_name = self._extract_7z_progress_entry_name(line)
                         if entry_name:
                             last_entry_name = entry_name
 
                         # 控制更新频率
-                        current_ts = now.timestamp()
+                        current_ts = time.monotonic()
                         if raw_percent == last_percent and not entry_name and raw_percent != 100:
                             return
                         if current_ts - last_update >= 1.5 or raw_percent == 100:
@@ -10101,26 +10092,21 @@ class ExtractService:
                                 message_parts.append(display_entry)
                             elif archive_display_name:
                                 message_parts.append(archive_display_name)
-                            status_parts = []
-                            if speed_str:
-                                status_parts.append(speed_str)
-                            if eta_str:
-                                status_parts.append(f"剩余 {eta_str}")
                             detail = " - ".join(message_parts)
-                            if status_parts:
-                                detail += f" ({', '.join(status_parts)})"
-                            task.update_progress(min(99, mapped), self._limit_progress_step(detail))
+                            task.update_progress(mapped, self._limit_progress_step(detail))
 
                 # 对同一个密码重试完整解压：被暂停 kill 掉后，恢复时希望从同一个密码
                 # 重新跑 x，而不是跳到下一个密码（那会导致恢复后丢掉85%进度并跳密码）。
                 while True:
                     task.update_progress(40, f"准备解压 (密码来源: {password_source})")
                     await self._cleanup_extract_attempt(output_path)
+                    last_update, last_percent, last_entry_name = 0, -1, ""
                     result = await self._run_7z_command(
                         cmd,
                         progress_callback=progress_callback,
                         capture_stdout=False,
                         task=task,
+                        extract_output=(archive_info.path, output_path, password, archive_info.file_list),
                     )
                     if task.is_cancelled():
                         return False, None, "cancelled"
@@ -10666,6 +10652,7 @@ class ExtractService:
                     verify_mode == "full"
                     and (
                         self._is_zip_like_archive(archive_info.path)
+                        or re.search(r"\.7z(?:\.\d{3})?$", str(archive_info.path or ""), re.IGNORECASE)
                         or self._archive_uses_zstd_7z_method(archive_info)
                     )
                 ):
@@ -10744,6 +10731,7 @@ class ExtractService:
         slot_wait_timeout: Optional[float] = None,
         update_task_progress: bool = True,
         progress_label: Optional[str] = None,
+        extract_output: Optional[Tuple[str, str, str, Optional[List[Dict]]]] = None,
     ) -> subprocess.CompletedProcess:
         """运行7z命令。传入 task 后会把子进程登记到 task 上，cancel/pause 能立刻 kill。"""
         cmd = self._apply_cached_zip_password_argv_encoding(cmd)
@@ -10829,7 +10817,29 @@ class ExtractService:
                 stdout_data = bytearray()
                 stderr_data = bytearray()
                 io_monitor = None
-                if task is not None and is_extract_command and getattr(process, "pid", None):
+                if task is not None and is_extract_command and extract_output is not None:
+                    from .task_io_runtime import monitor_extract_output
+
+                    archive_path, output_path, password, file_list = extract_output
+                    total_bytes = self._summarize_archive_file_list(ArchiveInfo(archive_path, file_list or []))["total_bytes"]
+
+                    async def read_total():
+                        # 只用正在解压的密码读取清单，与解压并行，不改变候选顺序。
+                        try:
+                            entries = await self._list_archive_contents(
+                                archive_path, password or "", task=task,
+                                command_timeout=self.PRECHECK_LIST_TIMEOUT_SECONDS,
+                                update_task_progress=False,
+                            )
+                        except (ArchiveInspectSlotTimeout, ArchiveMissingVolumeError):
+                            return 0
+                        return self._summarize_archive_file_list(ArchiveInfo(archive_path, entries or []))["total_bytes"]
+
+                    io_monitor = asyncio.create_task(monitor_extract_output(
+                        task, os.path.basename(archive_path),
+                        lambda: self._summarize_extracted_payload(output_path), total_bytes, read_total,
+                    ))
+                elif task is not None and is_extract_command and getattr(process, "pid", None):
                     from .task_io_runtime import monitor_extract_reads
                     io_monitor = asyncio.create_task(monitor_extract_reads(process, task))
                 progress_encoding = next(
@@ -13152,7 +13162,7 @@ class ExtractService:
         if os.path.islink(source) or os.path.islink(target):
             return False
         if not os.path.lexists(target):
-            move_path_sync(source, target)
+            rename_entry_noreplace(source, target)
             return True
         if not os.path.isdir(source) or not os.path.isdir(target):
             return False

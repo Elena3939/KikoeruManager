@@ -208,11 +208,13 @@ class InputScanService:
                         logger.warning("扫描任务派发失败，将重试: %s", event["id"], exc_info=True)
                     else:
                         await finish_thread(self.repository.acknowledge, event["id"])
-                watching = await finish_thread(self.repository.unsettled_runs)
-                for scan_id in watching:
-                    await self._publish(scan_id)
+                watching = await finish_thread(self.repository.outcome_work)
+                for scan_id, revision, version, applied_version in watching:
+                    if version is None or version != applied_version or self._revisions.get(scan_id) != revision:
+                        await self._publish(scan_id)
+                active_ids = {row[0] for row in watching}
                 self._revisions = {
-                    key: value for key, value in self._revisions.items() if key in watching
+                    key: value for key, value in self._revisions.items() if key in active_ids
                 }
             except asyncio.CancelledError:
                 raise
