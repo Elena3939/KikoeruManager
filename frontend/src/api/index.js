@@ -195,8 +195,8 @@ export const taskCenterApi = {
     return response.data
   },
 
-  getItemFiles: async (params = {}) => {
-    const response = await apiClient.get('/task-center/item-files', { params })
+  getItemFiles: async (params = {}, { signal } = {}) => {
+    const response = await apiClient.get('/task-center/item-files', { params, signal })
     return response.data
   },
 
@@ -208,7 +208,8 @@ export const taskCenterApi = {
   restoreFilteredItem: async (itemId, recoveryId, relativePath = '') => {
     const response = await apiClient.post(
       `/task-center/${encodeURIComponent(itemId)}/filtered-items/${encodeURIComponent(recoveryId)}/restore`,
-      relativePath ? { relative_path: relativePath } : {}
+      relativePath ? { relative_path: relativePath } : {},
+      { timeout: 0 }
     )
     return response.data
   }
@@ -1744,7 +1745,8 @@ export const kikoeruApi = {
     const response = await apiClient.get(`/linked-works/${rjcode}`, {
       params: {
         include_full_linkage: options.includeFullLinkage ?? true,
-        cue_languages: options.cueLanguages ?? 'CHI_HANS,CHI_HANT,ENG'
+        cue_languages: options.cueLanguages ?? 'CHI_HANS,CHI_HANT,ENG',
+        include_cover: options.includeCover || undefined
       }
     })
     return response.data

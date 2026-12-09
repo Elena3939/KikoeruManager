@@ -25,6 +25,29 @@ from .ttl_cache import TTLCache
 logger = logging.getLogger(__name__)
 
 
+async def _run_download_file_workers(resources, limit, handle_resource):
+    """固定数量的协程消费文件清单，按原顺序返回结果。"""
+    pending = iter(enumerate(resources, start=1))
+    results = [None] * len(resources)
+
+    async def worker():
+        for index, resource in pending:
+            try:
+                results[index - 1] = await handle_resource(index, resource)
+            except Exception as exc:
+                results[index - 1] = exc
+
+    workers = [asyncio.create_task(worker()) for _ in range(min(limit, len(resources)))]
+    try:
+        await asyncio.gather(*workers)
+    finally:
+        for worker_task in workers:
+            if not worker_task.done():
+                worker_task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+    return results
+
+
 class ASMRSourceUnavailableError(RuntimeError):
     """ASMR 源站网络不可用，不能当成作品不存在。"""
 
@@ -3198,6 +3221,12 @@ class ASMRResourceService:
             int(getattr(config.asmr_sync, "max_concurrent_downloads", 3) or 3),
         )
         file_processing_concurrency = global_download_concurrency
+        budget = getattr(config, "resource_budget", None)
+        network_limit = int(getattr(budget, "network_download", 0) or 0)
+        if getattr(budget, "enabled", False) and network_limit > 0:
+            global_download_concurrency = min(global_download_concurrency, network_limit)
+        if not upload_options["enabled"] and not verify_md5:
+            file_processing_concurrency = global_download_concurrency
 
         task.task_metadata["download_files"] = []
         task.task_metadata["download_runtime"] = {}
@@ -3216,7 +3245,6 @@ class ASMRResourceService:
             self._append_task_log(task, f"已准备群晖即时上传目录: {metadata.get('final_output_path')}")
 
         temp_root = os.path.join(config.storage.temp_path, "asmr_enhanced")
-        os.makedirs(temp_root, exist_ok=True)
         download_base_path = str(metadata.get("download_base_path") or "").strip()
         download_root = str(metadata.get("download_root") or "").strip()
         if is_retry_download and (not download_root or not os.path.isdir(download_root)):
@@ -3228,7 +3256,13 @@ class ASMRResourceService:
                 download_root = os.path.join(download_base_path, f"{rjcode}_{task.id[:8]}")
             else:
                 download_root = os.path.join(temp_root, f"{rjcode}_{task.id[:8]}")
-        os.makedirs(download_root, exist_ok=True)
+        created_download_root = False
+        try:
+            os.makedirs(download_root)
+            created_download_root = True
+        except FileExistsError:
+            if not os.path.isdir(download_root):
+                raise
         task.task_metadata["download_root"] = download_root
 
         started_at = datetime.now()
@@ -3238,14 +3272,12 @@ class ASMRResourceService:
         verification_failures: List[Dict[str, Any]] = []
         progress_state: Dict[str, Dict[str, Any]] = {}
         upload_progress_state: Dict[str, Dict[str, Any]] = {}
-        semaphore = asyncio.Semaphore(file_processing_concurrency)
         state_lock = asyncio.Lock()
         session_result_persisted = False
         completed_count = 0
         task._download_file_changes = {}
         task._download_runtime_emitted_at = None
         total_files = max(len(selected_resources), 1)
-        network_download_indices: set[int] = set()
         expected_download_total_bytes = sum(
             max(0, int(resource.get("size_bytes") or resource.get("size") or 0))
             for resource in selected_resources
@@ -3269,19 +3301,6 @@ class ASMRResourceService:
                 "speed_bytes_per_sec": 0,
                 "eta_seconds": 0,
             }
-            destination = os.path.join(download_root, self._sanitize_relative_path(resource_path))
-            file_exists = os.path.exists(destination) and os.path.getsize(destination) > 0
-            existing_size = os.path.getsize(destination) if file_exists else 0
-            reuse_existing = bool(
-                file_exists
-                and (
-                    source_action in {"reimport_local_download_root", "reimport_downloaded_session"}
-                    or resource_total <= 0
-                    or existing_size == resource_total
-                )
-            )
-            if not reuse_existing and str(resource.get("remote_url") or "").strip():
-                network_download_indices.add(resource_index)
         task.task_metadata["download_files"] = sorted(
             progress_state.values(),
             key=lambda item: item.get("index") or 0,
@@ -3297,6 +3316,26 @@ class ASMRResourceService:
                 "eta_seconds": 0,
             }
         reimport_only = source_action in {"reimport_local_download_root", "reimport_downloaded_session"}
+
+        def count_network_downloads():
+            count = 0
+            for index, resource in enumerate(selected_resources, start=1):
+                if not str(resource.get("remote_url") or "").strip():
+                    continue
+                if created_download_root:
+                    count += 1
+                    continue
+                path = str(resource.get("relative_path") or resource.get("file_name") or f"file_{index:03d}.bin")
+                destination = os.path.join(download_root, self._sanitize_relative_path(path))
+                try:
+                    existing_size = os.path.getsize(destination)
+                except FileNotFoundError:
+                    existing_size = 0
+                expected_size = max(0, int(resource.get("size_bytes") or resource.get("size") or 0))
+                if not (existing_size > 0 and (reimport_only or expected_size <= 0 or existing_size == expected_size)):
+                    count += 1
+            return count
+
         if reimport_only:
             verify_md5 = bool(metadata.get("verify_md5_after_download", False))
         start_summary = (
@@ -3339,304 +3378,300 @@ class ASMRResourceService:
             expected_size = max(0, int(resource.get("size_bytes") or resource.get("size") or 0))
             last_download_error = ""
 
-            async with semaphore:
-                try:
-                    def file_progress_callback(downloaded_bytes: int, total_bytes: int, name=display_name, file_index=index):
-                        self._update_download_runtime(
-                            task,
-                            progress_state,
-                            file_key=relative_path or name,
-                            file_name=name,
-                            relative_path=relative_path,
-                            downloaded_bytes=downloaded_bytes,
-                            total_bytes=max(expected_size, int(total_bytes or 0)),
-                            index=file_index,
-                            total_files=total_files,
-                            stage="download",
-                        )
-
-                    file_exists = os.path.exists(destination) and os.path.getsize(destination) > 0
-                    existing_size = os.path.getsize(destination) if file_exists else 0
-                    reuse_existing = bool(
-                        file_exists
-                        and (
-                            reimport_only
-                            or expected_size <= 0
-                            or existing_size == expected_size
-                        )
+            try:
+                def file_progress_callback(downloaded_bytes: int, total_bytes: int, name=display_name, file_index=index):
+                    self._update_download_runtime(
+                        task,
+                        progress_state,
+                        file_key=relative_path or name,
+                        file_name=name,
+                        relative_path=relative_path,
+                        downloaded_bytes=downloaded_bytes,
+                        total_bytes=max(expected_size, int(total_bytes or 0)),
+                        index=file_index,
+                        total_files=total_files,
+                        stage="download",
                     )
-                    if reuse_existing:
+
+                file_exists = os.path.exists(destination) and os.path.getsize(destination) > 0
+                existing_size = os.path.getsize(destination) if file_exists else 0
+                reuse_existing = bool(
+                    file_exists
+                    and (
+                        reimport_only
+                        or expected_size <= 0
+                        or existing_size == expected_size
+                    )
+                )
+                if reuse_existing:
+                    self._update_download_runtime(
+                        task,
+                        progress_state,
+                        file_key=relative_path or display_name,
+                        file_name=display_name,
+                        relative_path=relative_path,
+                        downloaded_bytes=existing_size,
+                        total_bytes=max(expected_size, existing_size),
+                        index=index,
+                        total_files=total_files,
+                        stage="download_reused" if not reimport_only else "ready_for_upload",
+                    )
+                    task.current_step = f"{'准备入库' if reimport_only else '复用已下载文件'} {index}/{total_files}: {display_name}"
+                    self._append_task_log(task, f"{display_name} {'准备直接入库' if reimport_only else '复用已下载文件'}")
+                else:
+                    if file_exists and expected_size > 0 and existing_size != expected_size:
+                        self._append_task_log(
+                            task,
+                            f"{display_name} 已存在文件大小异常"
+                            f"({existing_size}/{expected_size})，重新校验下载",
+                            "warning",
+                        )
+                    if not remote_url:
+                        return {"name": display_name, "relative_path": relative_path, "reason": "缺少下载地址", "resource": resource, "stage": "download"}
+                    self._append_task_log(task, f"{display_name} 开始请求资源 {index}/{total_files}")
+
+                    def download_log_callback(message: str, level: str = "info", current_task=task):
+                        nonlocal last_download_error
+                        text = str(message or "").strip()
+                        normalized_level = str(level or "info").lower()
+                        self._append_task_log(current_task, text, normalized_level)
+                        if (
+                            normalized_level == "error"
+                            and text
+                            and "下载失败，已尝试" not in text
+                        ):
+                            last_download_error = text
+
+                    self._update_download_runtime(
+                        task,
+                        progress_state,
+                        file_key=relative_path or display_name,
+                        file_name=display_name,
+                        relative_path=relative_path,
+                        downloaded_bytes=existing_size,
+                        total_bytes=expected_size or existing_size,
+                        index=index,
+                        total_files=total_files,
+                        stage="queued",
+                    )
+                    waited_for_slot = await self._file_download_scheduler.acquire(task.id)
+                    try:
+                        if waited_for_slot:
+                            self._append_task_log(task, f"{display_name} 已获得全局下载槽位")
+                        ok = await self.asmr_service.download_file(
+                            remote_url,
+                            destination,
+                            progress_callback=file_progress_callback,
+                            log_callback=download_log_callback,
+                            max_retries=max_retries,
+                            timeout=timeout,
+                            cancel_check=task.is_cancelled,
+                            pause_wait=task.wait_if_paused,
+                        )
+                    finally:
+                        await self._file_download_scheduler.release(task.id)
+                    if not ok:
+                        if task.is_cancelled():
+                            raise RuntimeError("用户取消")
+                        partial_path = destination + ".downloading"
+                        partial_size = 0
+                        for candidate_path in (partial_path, destination):
+                            if os.path.exists(candidate_path):
+                                partial_size = max(partial_size, os.path.getsize(candidate_path))
                         self._update_download_runtime(
                             task,
                             progress_state,
                             file_key=relative_path or display_name,
                             file_name=display_name,
                             relative_path=relative_path,
-                            downloaded_bytes=existing_size,
-                            total_bytes=max(expected_size, existing_size),
+                            downloaded_bytes=partial_size,
+                            total_bytes=expected_size or partial_size,
                             index=index,
                             total_files=total_files,
-                            stage="download_reused" if not reimport_only else "ready_for_upload",
+                            stage="download_failed",
                         )
-                        task.current_step = f"{'准备入库' if reimport_only else '复用已下载文件'} {index}/{total_files}: {display_name}"
-                        self._append_task_log(task, f"{display_name} {'准备直接入库' if reimport_only else '复用已下载文件'}")
-                    else:
-                        if file_exists and expected_size > 0 and existing_size != expected_size:
-                            self._append_task_log(
-                                task,
-                                f"{display_name} 已存在文件大小异常"
-                                f"({existing_size}/{expected_size})，重新校验下载",
-                                "warning",
-                            )
-                        if not remote_url:
-                            return {"name": display_name, "relative_path": relative_path, "reason": "缺少下载地址", "resource": resource, "stage": "download"}
-                        self._append_task_log(task, f"{display_name} 开始请求资源 {index}/{total_files}")
+                        return {
+                            "name": display_name,
+                            "relative_path": relative_path,
+                            "reason": last_download_error or "下载失败",
+                            "resource": resource,
+                            "stage": "download",
+                            "local_path": destination if os.path.exists(destination) else "",
+                        }
+                    completed_size = os.path.getsize(destination) if os.path.exists(destination) else expected_size
+                    self._update_download_runtime(
+                        task,
+                        progress_state,
+                        file_key=relative_path or display_name,
+                        file_name=display_name,
+                        relative_path=relative_path,
+                        downloaded_bytes=completed_size,
+                        total_bytes=max(expected_size, completed_size),
+                        index=index,
+                        total_files=total_files,
+                        stage="downloaded",
+                    )
+                    self._append_task_log(task, f"{display_name} 下载完成")
 
-                        def download_log_callback(message: str, level: str = "info", current_task=task):
-                            nonlocal last_download_error
-                            text = str(message or "").strip()
-                            normalized_level = str(level or "info").lower()
-                            self._append_task_log(current_task, text, normalized_level)
-                            if (
-                                normalized_level == "error"
-                                and text
-                                and "下载失败，已尝试" not in text
-                            ):
-                                last_download_error = text
-
-                        self._update_download_runtime(
-                            task,
-                            progress_state,
-                            file_key=relative_path or display_name,
-                            file_name=display_name,
-                            relative_path=relative_path,
-                            downloaded_bytes=existing_size,
-                            total_bytes=expected_size or existing_size,
-                            index=index,
-                            total_files=total_files,
-                            stage="queued",
-                        )
-                        waited_for_slot = await self._file_download_scheduler.acquire(task.id)
-                        try:
-                            if waited_for_slot:
-                                self._append_task_log(task, f"{display_name} 已获得全局下载槽位")
-                            ok = await self.asmr_service.download_file(
-                                remote_url,
-                                destination,
-                                progress_callback=file_progress_callback,
-                                log_callback=download_log_callback,
-                                max_retries=max_retries,
-                                timeout=timeout,
-                                cancel_check=task.is_cancelled,
-                                pause_wait=task.wait_if_paused,
-                            )
-                        finally:
-                            await self._file_download_scheduler.release(task.id)
-                        if not ok:
-                            if task.is_cancelled():
-                                raise RuntimeError("用户取消")
-                            partial_path = destination + ".downloading"
-                            partial_size = 0
-                            for candidate_path in (partial_path, destination):
-                                if os.path.exists(candidate_path):
-                                    partial_size = max(partial_size, os.path.getsize(candidate_path))
-                            self._update_download_runtime(
-                                task,
-                                progress_state,
-                                file_key=relative_path or display_name,
-                                file_name=display_name,
-                                relative_path=relative_path,
-                                downloaded_bytes=partial_size,
-                                total_bytes=expected_size or partial_size,
-                                index=index,
-                                total_files=total_files,
-                                stage="download_failed",
-                            )
-                            return {
+                checksum_md5 = ""
+                expected_md5 = str(resource.get("checksum_md5") or "").strip().lower()
+                verify_status = "skipped"
+                verify_ok = True
+                if verify_md5 and expected_md5:
+                    task.current_step = f"校验中 {index}/{total_files}: {display_name}"
+                    checksum_md5 = await asyncio.to_thread(self._compute_md5, destination)
+                    verify_ok = checksum_md5.lower() == expected_md5
+                    verify_status = "passed" if verify_ok else "failed"
+                    if not verify_ok:
+                        verification_failures.append(
+                            {
                                 "name": display_name,
                                 "relative_path": relative_path,
-                                "reason": last_download_error or "下载失败",
-                                "resource": resource,
-                                "stage": "download",
-                                "local_path": destination if os.path.exists(destination) else "",
+                                "expected_md5": expected_md5,
+                                "actual_md5": checksum_md5,
                             }
-                        completed_size = os.path.getsize(destination) if os.path.exists(destination) else expected_size
-                        self._update_download_runtime(
-                            task,
-                            progress_state,
-                            file_key=relative_path or display_name,
-                            file_name=display_name,
-                            relative_path=relative_path,
-                            downloaded_bytes=completed_size,
-                            total_bytes=max(expected_size, completed_size),
-                            index=index,
-                            total_files=total_files,
-                            stage="downloaded",
                         )
-                        self._append_task_log(task, f"{display_name} 下载完成")
-
-                    checksum_md5 = ""
-                    expected_md5 = str(resource.get("checksum_md5") or "").strip().lower()
-                    verify_status = "skipped"
-                    verify_ok = True
-                    if verify_md5 and expected_md5:
-                        task.current_step = f"校验中 {index}/{total_files}: {display_name}"
-                        checksum_md5 = await asyncio.to_thread(self._compute_md5, destination)
-                        verify_ok = checksum_md5.lower() == expected_md5
-                        verify_status = "passed" if verify_ok else "failed"
-                        if not verify_ok:
-                            verification_failures.append(
-                                {
-                                    "name": display_name,
-                                    "relative_path": relative_path,
-                                    "expected_md5": expected_md5,
-                                    "actual_md5": checksum_md5,
-                                }
-                            )
-                            if session_id:
-                                await asyncio.to_thread(log_asmr_sync_event,
-                                    "resource_verify_failed",
-                                    status="failed",
-                                    summary=f"{rjcode} / {display_name} MD5 校验失败",
-                                    session_id=session_id,
-                                    rjcode=rjcode,
-                                    task_id=task.id,
-                                    task_metadata=task.task_metadata,
-                                    detail={"target_path": upload_options["target_path"], "exception_type": "md5_mismatch", "expected_md5": expected_md5, "actual_md5": checksum_md5},
-                                )
-
-                    uploaded_path = ""
-                    upload_status = "skipped" if not upload_options["enabled"] else "pending"
-                    # 上传前再次检查暂停/取消信号
-                    await task.wait_if_paused()
-                    if task.is_cancelled():
-                        raise RuntimeError("用户取消")
-                    if direct_folder_completion:
-                        if not verify_ok:
-                            return {"name": display_name, "relative_path": relative_path,
-                                    "reason": "MD5 校验失败", "resource": resource,
-                                    "stage": "verify", "local_path": destination}
-                        uploaded_path = await self._upload_to_local(
-                            destination, upload_options["target_path"], relative_path,
-                            cancel_check=task.is_cancelled, pause_wait=task.wait_if_paused,
-                            move_source=True,
-                        )
-                        if not uploaded_path:
-                            raise RuntimeError("用户取消")
-                        destination = uploaded_path
-                        upload_status = "uploaded"
                         if session_id:
                             await asyncio.to_thread(log_asmr_sync_event,
-                                "resource_uploaded", summary=f"{rjcode} / {display_name} 已入库",
-                                session_id=session_id, rjcode=rjcode, task_id=task.id,
-                                task_metadata=task.task_metadata,
-                                detail={"target_path": uploaded_path, "upload_mode": "local",
-                                        "resource_path": relative_path, "resource_name": display_name,
-                                        "size_bytes": os.path.getsize(destination)},
-                            )
-                    elif upload_options["enabled"]:
-                        self._mark_upload_waiting(
-                            task,
-                            file_name=display_name,
-                            relative_path=relative_path,
-                            index=index,
-                            total_files=total_files,
-                            phase="waiting_local_import" if upload_options["mode"] == "local" else "waiting_upload_turn",
-                        )
-                        async with self._global_upload_lock:
-                            if session_id:
-                                await asyncio.to_thread(self._update_session, session_id, status="uploading")
-
-                            def upload_progress_callback(uploaded_bytes: int, total_bytes: int, name=display_name, file_index=index):
-                                self._update_upload_runtime(
-                                    task,
-                                    upload_progress_state,
-                                    file_key=relative_path or name,
-                                    file_name=name,
-                                    relative_path=relative_path,
-                                    uploaded_bytes=uploaded_bytes,
-                                    total_bytes=total_bytes,
-                                    index=file_index,
-                                    total_files=total_files,
-                                    stage="upload",
-                                    phase="local_import" if upload_options["mode"] == "local" else "upload",
-                                    target_path=uploaded_path or upload_options["target_path"],
-                                )
-                                runtime = dict(task.task_metadata.get("upload_runtime") or {})
-                                completed_files = int(runtime.get("completed_files") or 0)
-                                task.current_step = f"{upload_label}中 {completed_files}/{total_files}: {name}"
-
-                            if upload_options["mode"] == "synology" and upload_options["library_id"] and upload_options["target_path"]:
-                                uploaded_path = await self._upload_to_synology(
-                                    destination,
-                                    upload_options["library_id"],
-                                    upload_options["target_path"],
-                                    relative_path,
-                                    progress_callback=upload_progress_callback,
-                                )
-                            elif upload_options["target_path"]:
-                                uploaded_path = await self._upload_to_local(
-                                    destination,
-                                    upload_options["target_path"],
-                                    relative_path,
-                                    progress_callback=upload_progress_callback,
-                                    cancel_check=task.is_cancelled,
-                                    pause_wait=task.wait_if_paused,
-                                )
-                        upload_status = "uploaded" if uploaded_path else "failed"
-                        if uploaded_path and session_id:
-                            await asyncio.to_thread(log_asmr_sync_event,
-                                "resource_uploaded",
-                                summary=f"{rjcode} / {display_name} 已{upload_label}",
+                                "resource_verify_failed",
+                                status="failed",
+                                summary=f"{rjcode} / {display_name} MD5 校验失败",
                                 session_id=session_id,
                                 rjcode=rjcode,
                                 task_id=task.id,
                                 task_metadata=task.task_metadata,
-                                detail={"target_path": uploaded_path, "upload_mode": upload_options["mode"],
-                                        "resource_path": relative_path, "resource_name": display_name,
-                                        "size_bytes": os.path.getsize(destination)},
+                                detail={"target_path": upload_options["target_path"], "exception_type": "md5_mismatch", "expected_md5": expected_md5, "actual_md5": checksum_md5},
                             )
-                        if uploaded_path:
-                            self._append_task_log(task, f"{display_name} {upload_label}完成 -> {uploaded_path}")
-                except Exception as exc:
-                    return {
-                        "name": display_name,
-                        "relative_path": relative_path,
-                        "reason": str(exc),
-                        "exception_type": exc.__class__.__name__,
-                        "resource": resource,
-                        "stage": "upload" if upload_options["enabled"] else "download",
-                        "local_path": destination if os.path.exists(destination) else "",
-                    }
 
-                result = {
+                uploaded_path = ""
+                upload_status = "skipped" if not upload_options["enabled"] else "pending"
+                # 上传前再次检查暂停/取消信号
+                await task.wait_if_paused()
+                if task.is_cancelled():
+                    raise RuntimeError("用户取消")
+                if direct_folder_completion:
+                    if not verify_ok:
+                        return {"name": display_name, "relative_path": relative_path,
+                                "reason": "MD5 校验失败", "resource": resource,
+                                "stage": "verify", "local_path": destination}
+                    uploaded_path = await self._upload_to_local(
+                        destination, upload_options["target_path"], relative_path,
+                        cancel_check=task.is_cancelled, pause_wait=task.wait_if_paused,
+                        move_source=True,
+                    )
+                    if not uploaded_path:
+                        raise RuntimeError("用户取消")
+                    destination = uploaded_path
+                    upload_status = "uploaded"
+                    if session_id:
+                        await asyncio.to_thread(log_asmr_sync_event,
+                            "resource_uploaded", summary=f"{rjcode} / {display_name} 已入库",
+                            session_id=session_id, rjcode=rjcode, task_id=task.id,
+                            task_metadata=task.task_metadata,
+                            detail={"target_path": uploaded_path, "upload_mode": "local",
+                                    "resource_path": relative_path, "resource_name": display_name,
+                                    "size_bytes": os.path.getsize(destination)},
+                        )
+                elif upload_options["enabled"]:
+                    self._mark_upload_waiting(
+                        task,
+                        file_name=display_name,
+                        relative_path=relative_path,
+                        index=index,
+                        total_files=total_files,
+                        phase="waiting_local_import" if upload_options["mode"] == "local" else "waiting_upload_turn",
+                    )
+                    async with self._global_upload_lock:
+                        if session_id:
+                            await asyncio.to_thread(self._update_session, session_id, status="uploading")
+
+                        def upload_progress_callback(uploaded_bytes: int, total_bytes: int, name=display_name, file_index=index):
+                            self._update_upload_runtime(
+                                task,
+                                upload_progress_state,
+                                file_key=relative_path or name,
+                                file_name=name,
+                                relative_path=relative_path,
+                                uploaded_bytes=uploaded_bytes,
+                                total_bytes=total_bytes,
+                                index=file_index,
+                                total_files=total_files,
+                                stage="upload",
+                                phase="local_import" if upload_options["mode"] == "local" else "upload",
+                                target_path=uploaded_path or upload_options["target_path"],
+                            )
+                            runtime = dict(task.task_metadata.get("upload_runtime") or {})
+                            completed_files = int(runtime.get("completed_files") or 0)
+                            task.current_step = f"{upload_label}中 {completed_files}/{total_files}: {name}"
+
+                        if upload_options["mode"] == "synology" and upload_options["library_id"] and upload_options["target_path"]:
+                            uploaded_path = await self._upload_to_synology(
+                                destination,
+                                upload_options["library_id"],
+                                upload_options["target_path"],
+                                relative_path,
+                                progress_callback=upload_progress_callback,
+                            )
+                        elif upload_options["target_path"]:
+                            uploaded_path = await self._upload_to_local(
+                                destination,
+                                upload_options["target_path"],
+                                relative_path,
+                                progress_callback=upload_progress_callback,
+                                cancel_check=task.is_cancelled,
+                                pause_wait=task.wait_if_paused,
+                            )
+                    upload_status = "uploaded" if uploaded_path else "failed"
+                    if uploaded_path and session_id:
+                        await asyncio.to_thread(log_asmr_sync_event,
+                            "resource_uploaded",
+                            summary=f"{rjcode} / {display_name} 已{upload_label}",
+                            session_id=session_id,
+                            rjcode=rjcode,
+                            task_id=task.id,
+                            task_metadata=task.task_metadata,
+                            detail={"target_path": uploaded_path, "upload_mode": upload_options["mode"],
+                                    "resource_path": relative_path, "resource_name": display_name,
+                                    "size_bytes": os.path.getsize(destination)},
+                        )
+                    if uploaded_path:
+                        self._append_task_log(task, f"{display_name} {upload_label}完成 -> {uploaded_path}")
+            except Exception as exc:
+                return {
                     "name": display_name,
                     "relative_path": relative_path,
-                    "local_path": destination,
-                    "size_bytes": os.path.getsize(destination) if os.path.exists(destination) else 0,
-                    "checksum_md5": checksum_md5,
-                    "verify_ok": verify_ok,
-                    "verify_status": verify_status,
-                    "upload_path": uploaded_path,
-                    "upload_status": upload_status,
-                    "resource_type": resource.get("resource_type"),
+                    "reason": str(exc),
+                    "exception_type": exc.__class__.__name__,
                     "resource": resource,
+                    "stage": "upload" if upload_options["enabled"] else "download",
+                    "local_path": destination if os.path.exists(destination) else "",
                 }
-                async with state_lock:
-                    completed_count += 1
-                    task.update_progress(task.progress, f"已完成 {completed_count}/{total_files} 个文件")
-                return result
+
+            result = {
+                "name": display_name,
+                "relative_path": relative_path,
+                "local_path": destination,
+                "size_bytes": os.path.getsize(destination) if os.path.exists(destination) else 0,
+                "checksum_md5": checksum_md5,
+                "verify_ok": verify_ok,
+                "verify_status": verify_status,
+                "upload_path": uploaded_path,
+                "upload_status": upload_status,
+                "resource_type": resource.get("resource_type"),
+                "resource": resource,
+            }
+            async with state_lock:
+                completed_count += 1
+                task.update_progress(task.progress, f"已完成 {completed_count}/{total_files} 个文件")
+            return result
 
         try:
             await self._file_download_scheduler.register(
                 task.id,
-                len(network_download_indices),
+                await asyncio.to_thread(count_network_downloads),
                 global_download_concurrency,
             )
-            results = await asyncio.gather(
-                *[handle_resource(index, resource) for index, resource in enumerate(selected_resources, start=1)],
-                return_exceptions=True,
-            )
+            results = await _run_download_file_workers(selected_resources, file_processing_concurrency, handle_resource)
 
             for result in results:
                 if isinstance(result, Exception):

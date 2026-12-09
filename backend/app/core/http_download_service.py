@@ -1,8 +1,9 @@
 import asyncio
 import base64
-from .fs_utils import copy_file_publish_sync
+from .fs_utils import copy_file_publish_sync, rename_entry_noreplace
 
 import contextlib
+import errno
 import hashlib
 import html
 import inspect
@@ -21,6 +22,7 @@ import threading
 import time
 from weakref import WeakValueDictionary
 from collections import deque
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
@@ -52,6 +54,7 @@ _MEGA_SERVER_USED = False
 _MEGA_SPEED_SAMPLE_SECONDS = 2.0
 _MEGA_CHECKPOINT_BYTES = 64 * 1024 * 1024
 _MEGA_PATH_LOCKS = WeakValueDictionary()
+_GOOGLE_DRIVE_PATH_LOCKS = WeakValueDictionary()
 
 
 def _mega_file_stamp(path: Path) -> list[int]:
@@ -187,6 +190,7 @@ _GOFILE_DEFAULT_ARIA2_MAX_ACTIVE_FILES = 2
 _HEALTH_CACHE_TTL_SECONDS = 30.0
 GOOGLE_DRIVE_PROBE_BYTES = 1024
 GOOGLE_DRIVE_STREAM_CHUNK_BYTES = 1024 * 1024
+GOOGLE_DRIVE_PUBLIC_RANGE_BYTES = 4 * 1024 * 1024
 HTTP_DOWNLOAD_PLATFORM_LABELS = {
     "imoutoheaven": "YAAS",
     "http": "HTTP",
@@ -1067,6 +1071,11 @@ class HttpDownloadService:
             for item in (selected_items or [])
             if isinstance(item, dict) and self._preview_item_selection_key(item)
         }
+        google_drive_selected = {
+            str(item["file_id"]): self._http_selected_item_overrides(item)
+            for item in selected_items or []
+            if isinstance(item, dict) and item.get("source") == "google_drive" and item.get("file_id")
+        }
         selected_transferit_items = [
             item for item in (selected_items or [])
             if isinstance(item, dict) and str(item.get("source") or "").strip().lower() == "transferit"
@@ -1098,6 +1107,10 @@ class HttpDownloadService:
             if not isinstance(item, dict):
                 continue
             key = self._preview_item_selection_key(item)
+            drive_id = str(item.get("file_id") or "") if item.get("source") == "google_drive" else ""
+            if drive_id in google_drive_selected:
+                items.append({**item, **google_drive_selected[drive_id]})
+                continue
             # 分享文件 ID 稳定；目录信息或旧 selection_key 不应导致续传选择失配。
             pikpak_selection = selected_pikpak.get(str(item.get("file_id") or "")) if item.get("source") == "pikpak" else None
             if pikpak_selection is not None:
@@ -2150,6 +2163,7 @@ class HttpDownloadService:
 
     async def _download_mega_chunks(
         self, downloader, info, destination: Path, *, progress=None, replace_existing=False, cleanup_row=None,
+        refresh_url=None,
     ) -> bool:
         """返回是否实际写入成品；同一路径的断点和发布操作串行。"""
         lock_key = os.path.normcase(os.path.realpath(destination))
@@ -2158,11 +2172,12 @@ class HttpDownloadService:
             lock = _MEGA_PATH_LOCKS[lock_key] = asyncio.Lock()
         async with lock:
             return await self._download_mega_chunks_locked(
-                downloader, info, destination, progress, replace_existing, cleanup_row,
+                downloader, info, destination, progress, replace_existing, cleanup_row, refresh_url,
             )
 
     async def _download_mega_chunks_locked(
         self, downloader, info, destination: Path, progress, replace_existing: bool, cleanup_row,
+        refresh_url,
     ) -> bool:
         from mega_client.exceptions import MegaDownloadError
         from mega_client.progress import emit_async_progress
@@ -2192,13 +2207,59 @@ class HttpDownloadService:
         ranges = iter((start, min(info.size, start + chunk_size))
                       for start in range(existing, info.size, chunk_size))
         pending = deque()
+        current_info = info
+        refresh_task = None
+        recovery_chunk_size = 4 * 1024 * 1024
+
+        async def renew_download_url(previous_info):
+            nonlocal current_info
+            url = await refresh_url()
+            if url and url != previous_info.download_url:
+                # 保留原节点、密钥和长度，避免影响正在请求旧地址的分片。
+                refreshed_info = copy(previous_info)
+                refreshed_info.download_url = url
+                current_info = refreshed_info
+
+        async def fetch_chunk(start, end):
+            nonlocal refresh_task
+            previous_info = current_info
+            try:
+                return await downloader._fetch_decrypted_range(previous_info, start, end)
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status not in {403, 502}:
+                    raise
+                if refresh_url is not None and current_info is previous_info:
+                    # 同一代地址失效时，同一文件的所有分片共用一次刷新。
+                    if refresh_task is None or refresh_task[0] is not previous_info:
+                        refresh_task = (previous_info, asyncio.create_task(renew_download_url(previous_info)))
+                    await refresh_task[1]
+                if current_info is previous_info and (status == 403 or end - start <= recovery_chunk_size):
+                    raise
+            if current_info is not previous_info:
+                try:
+                    return await downloader._fetch_decrypted_range(current_info, start, end)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 502 or end - start <= recovery_chunk_size:
+                        raise
+            # 大范围持续返回 502 时，在同一个 worker 内顺序请求更小的范围。
+            # 所有子分片完整后才交给写入端，避免推进不完整的断点。
+            chunk = bytearray()
+            recovery_info = current_info
+            for offset in range(start, end, recovery_chunk_size):
+                limit = min(end, offset + recovery_chunk_size)
+                data = await downloader._fetch_decrypted_range(recovery_info, offset, limit)
+                if len(data) != limit - offset:
+                    raise MegaDownloadError(f"Mega 分片大小校验失败：实际 {len(data)}，预期 {limit - offset}")
+                chunk.extend(data)
+            return chunk
 
         def submit() -> None:
             bounds = next(ranges, None)
             if bounds is not None:
                 start, end = bounds
                 pending.append((start, end, asyncio.create_task(
-                    downloader._fetch_decrypted_range(info, start, end),
+                    fetch_chunk(start, end),
                     name="mega-download-chunk",
                 )))
 
@@ -2325,14 +2386,19 @@ class HttpDownloadService:
                     ):
                         completed_bytes += expected_size
                         continue
-                    download_response = (await client._api(
-                        [{"a": "g", "g": 1, "n": str(node["handle"])}],
-                        folder_handle=str(folder["handle"]),
-                    ))[0]
-                    download_url = str(download_response.get("g") or "")
-                    if not download_url:
-                        raise HttpDownloadError(f"Mega 文件缺少下载地址：{node.get('name')}")
-                    file_info.download_url = download_url
+                    async def get_node_download_url():
+                        response = (await client._api(
+                            [{"a": "g", "g": 1, "n": file_info.handle}],
+                            folder_handle=str(folder["handle"]),
+                        ))[0]
+                        if response.get("s") is not None and int(response["s"]) != file_info.size:
+                            raise HttpDownloadError("Mega 文件大小发生变化，请重新解析链接")
+                        url = str(response.get("g") or "")
+                        if not url:
+                            raise HttpDownloadError(f"Mega 文件缺少下载地址：{file_info.name}")
+                        return url
+
+                    file_info.download_url = await get_node_download_url()
 
                     speed_sample = _MegaSpeedSample()
 
@@ -2365,6 +2431,7 @@ class HttpDownloadService:
                         progress=on_progress,
                         replace_existing=True,
                         cleanup_row=item.get("_cleanup_row"),
+                        refresh_url=get_node_download_url,
                     )
                     if not wrote_file:
                         await on_progress(expected_size, expected_size)
@@ -2416,6 +2483,12 @@ class HttpDownloadService:
                 if expected > 0 and info.size != expected:
                     raise HttpDownloadError("Mega 文件大小在下载前发生变化，请重新解析链接")
 
+                async def refresh_download_url():
+                    fresh = await client.get_file_info(raw_url)
+                    if (fresh.handle, fresh.size, fresh.key) != (info.handle, info.size, info.key):
+                        raise HttpDownloadError("Mega 文件身份发生变化，请重新解析链接")
+                    return fresh.download_url
+
                 async def on_progress(done: int, size: int):
                     if task is not None:
                         await task.wait_if_paused()
@@ -2451,6 +2524,7 @@ class HttpDownloadService:
                     downloader, info, final_path, progress=on_progress,
                     replace_existing=bool(item.get("mega_managed_target")),
                     cleanup_row=item.get("_cleanup_row"),
+                    refresh_url=refresh_download_url,
                 )
         downloaded = final_path.stat().st_size if final_path.is_file() else 0
         if expected > 0 and downloaded != expected:
@@ -3414,10 +3488,11 @@ class HttpDownloadService:
                     raise HttpDownloadError(f"分享页返回 HTTP {response.status}")
                 return body
 
-    async def _google_drive_probe_download(self, url: str) -> Dict[str, Any]:
+    async def _google_drive_probe_download(self, url: str, request_headers=None) -> Dict[str, Any]:
         timeout = aiohttp.ClientTimeout(total=30, connect=10)
         proxy = self._proxy_url("google_drive") or None
-        headers = {"User-Agent": _GOFILE_USER_AGENT, "Range": f"bytes=0-{GOOGLE_DRIVE_PROBE_BYTES - 1}"}
+        headers = {"User-Agent": _GOFILE_USER_AGENT, **(request_headers or {}),
+                   "Range": f"bytes=0-{GOOGLE_DRIVE_PROBE_BYTES - 1}"}
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url, headers=headers, allow_redirects=True, proxy=proxy) as response:
                 chunk = await response.content.read(GOOGLE_DRIVE_PROBE_BYTES)
@@ -3612,7 +3687,6 @@ class HttpDownloadService:
         headers = {"User-Agent": _GOFILE_USER_AGENT}
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url, headers=headers, allow_redirects=True, proxy=proxy) as response:
-                body = await response.text(errors="ignore")
                 response_headers = {k.lower(): v for k, v in response.headers.items()}
                 content_type = str(response_headers.get("content-type") or "")
                 if response.status >= 400:
@@ -3627,6 +3701,7 @@ class HttpDownloadService:
                         "headers": {"Cookie": cookie_header} if cookie_header else {},
                         "aria2_header": [f"Cookie: {cookie_header}"] if cookie_header else [],
                     }
+                body = await response.text(errors="ignore")
         confirm_url = self._google_drive_confirm_url_from_warning_html(body, url)
         cookie_header = self._google_drive_cookie_header_from_session(session, confirm_url or url)
         if not confirm_url:
@@ -3867,6 +3942,13 @@ class HttpDownloadService:
         final = Path(final_path)
         self._validate_transferit_download_size(source, expected_size)
         final.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(source, final)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+        else:
+            return str(final)
         part = final.with_name(final.name + ".part")
         try:
             if source.resolve() != part.resolve():
@@ -5771,7 +5853,11 @@ class HttpDownloadService:
         raw_url = str(source_item.get("url") or source_item.get("original_url") or "").strip()
         if not raw_url:
             raise HttpDownloadError("Google Drive 下载缺少直链")
-        probe = await self._google_drive_probe_download(raw_url)
+        request_headers = source_item.get("headers")
+        if request_headers:
+            probe = await self._google_drive_probe_download(raw_url, request_headers)
+        else:
+            probe = await self._google_drive_probe_download(raw_url)
         status = int(probe.get("status") or 0)
         if status >= 400:
             raise HttpDownloadError(f"Google Drive 返回 HTTP {status}")
@@ -5893,13 +5979,15 @@ class HttpDownloadService:
                             target_subdir=target_subdir,
                             conflict_policy=conflict_policy,
                         )
-                    except Exception:
-                        item = await self.preview_url(
-                            preview_url,
-                            target_subdir=target_subdir,
-                            conflict_policy=conflict_policy,
-                            headers=dict(source_item.get("headers") or {}) if isinstance(source_item, dict) else None,
-                        )
+                    except Exception as exc:
+                        item = {
+                            "ok": False,
+                            "source": "google_drive",
+                            "file_id": source_item.get("file_id"),
+                            "share_url": source_item.get("share_url"),
+                            "masked_url": self._mask_url(preview_url),
+                            "reason": self._sanitize_error(exc) or type(exc).__name__,
+                        }
             elif isinstance(source_item, dict) and source_item.get("source") == "gofile":
                 try:
                     item = self._preview_gofile_download_item(
@@ -6539,8 +6627,23 @@ class HttpDownloadService:
         return max(0, min(downloaded, int(item.get("size_bytes") or 0), os.path.getsize(path)))
 
     async def _download_google_drive_item(self, item: Dict[str, Any], task=None, progress_callback=None) -> Dict[str, Any]:
+        final_path = str(item.get("final_path") or os.path.join(
+            item.get("target_dir") or self._download_root(), item.get("filename") or "google-drive-file",
+        ))
+        key = os.path.normcase(os.path.realpath(final_path))
+        lock = _GOOGLE_DRIVE_PATH_LOCKS.get(key)
+        if lock is None:
+            lock = _GOOGLE_DRIVE_PATH_LOCKS[key] = asyncio.Lock()
         async with get_resource_budget_service().acquire("network_download", reason="http.google_drive"):
-            return await self._download_google_drive_item_inner(item, task=task, progress_callback=progress_callback)
+            async with lock:
+                return await self._download_google_drive_item_inner(item, task=task, progress_callback=progress_callback)
+
+    def _google_drive_partial_path(self, final_path: str, item: Dict[str, Any]) -> str:
+        url = str(item.get("original_url") or item.get("url") or "")
+        file_id = str(item.get("file_id") or self._google_drive_file_id_from_url(url) or url)
+        identity = f"{os.path.normcase(os.path.basename(final_path))}\n{file_id}\n{item.get('size_bytes') or item.get('size') or 0}"
+        filename = hashlib.sha256(identity.encode()).hexdigest() + ".part"
+        return os.path.join(os.path.dirname(final_path), ".google-drive-staging", filename)
 
     async def _download_google_drive_item_inner(self, item: Dict[str, Any], task=None, progress_callback=None) -> Dict[str, Any]:
         raw_url = str(item.get("original_url") or item.get("url") or "").strip()
@@ -6552,6 +6655,7 @@ class HttpDownloadService:
         filename = self._sanitize_filename(item.get("filename") or os.path.basename(final_path) or "google-drive-file")
         relative_path = str(item.get("relative_path") or os.path.relpath(final_path, self._download_root()).replace("\\", "/"))
         expected_total = int(item.get("size_bytes") or item.get("size") or 0)
+        part_path = self._google_drive_partial_path(final_path, item)
         headers = {
             "User-Agent": _GOFILE_USER_AGENT,
             "Accept": "application/octet-stream,application/zip,*/*",
@@ -6570,7 +6674,7 @@ class HttpDownloadService:
                     break
 
         existing_size = os.path.getsize(final_path) if os.path.exists(final_path) else 0
-        if existing_size and expected_total and existing_size >= expected_total:
+        if existing_size and expected_total and existing_size == expected_total:
             if task:
                 await task.wait_if_paused()
                 if task.is_cancelled():
@@ -6591,8 +6695,28 @@ class HttpDownloadService:
                 "file_id": item.get("file_id", ""),
                 "existing_file_reused": True,
             }
-        if (cleanup_row := item.get("_cleanup_row")) is not None:
-            cleanup_row["cleanup_owned"] = True
+        if os.path.lexists(part_path) and os.path.islink(part_path):
+            raise HttpDownloadError("Google Drive 下载暂存文件不能是链接")
+        if os.path.islink(os.path.dirname(part_path)):
+            raise HttpDownloadError("Google Drive 下载暂存目录不能是链接")
+        os.makedirs(os.path.dirname(part_path), exist_ok=True)
+        if os.path.lexists(final_path):
+            old_attempts = (getattr(task, "task_metadata", None) or {}).get("download_attempt_history") or []
+            legacy_partial = not os.path.lexists(part_path) and 0 < existing_size < expected_total and any(
+                row.get("source") == "google_drive" and row.get("local_path") == final_path
+                and row.get("status") == "failed" and row.get("downloaded") == existing_size
+                and row.get("file_id") and row.get("file_id") == item.get("file_id")
+                for row in old_attempts if isinstance(row, dict)
+            )
+            if not legacy_partial or os.path.islink(final_path):
+                raise HttpDownloadError("Google Drive 目标已存在且无法确认是当前文件的下载断点")
+            rename_entry_noreplace(final_path, part_path)
+        existing_size = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+        if expected_total and existing_size > expected_total:
+            raise HttpDownloadError("Google Drive 下载断点超过文件大小")
+        cleanup_row = item.get("_cleanup_row")
+        if cleanup_row is not None:
+            cleanup_row["cleanup_paths"] = [part_path]
         cfg = self._config()
         connect_timeout = max(10, int(getattr(cfg, "connect_timeout_seconds", 15) or 15))
         read_timeout = max(30, int(getattr(cfg, "timeout_seconds", 60) or 60))
@@ -6601,6 +6725,7 @@ class HttpDownloadService:
         timeout = aiohttp.ClientTimeout(total=None, connect=connect_timeout, sock_read=read_timeout)
         proxy = self._proxy_url("google_drive") or None
         google_drive_api = bool(item.get("google_drive_api"))
+        bounded_ranges = not google_drive_api and expected_total > GOOGLE_DRIVE_PUBLIC_RANGE_BYTES
         file_id = str(item.get("file_id") or "").strip()
         resource_key = str(item.get("resource_key") or "").strip()
         downloaded = existing_size
@@ -6625,7 +6750,7 @@ class HttpDownloadService:
 
         def current_file_size() -> int:
             try:
-                return os.path.getsize(final_path)
+                return os.path.getsize(final_path if row["status"] == "completed" else part_path)
             except OSError:
                 return int(downloaded or 0)
 
@@ -6668,46 +6793,46 @@ class HttpDownloadService:
 
         last_error: Optional[BaseException] = None
         tried_warning_confirm_urls: set[str] = set()
-        for attempt_index in range(retry_count):
-            if task:
-                await task.wait_if_paused()
-                if task.is_cancelled():
-                    raise asyncio.CancelledError()
-
-            existing_size = current_file_size()
-            downloaded = existing_size
-            if existing_size and expected_total and existing_size >= expected_total:
+        refreshed_after_html = False
+        attempt_index = 0
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            while attempt_index < retry_count:
                 if task:
                     await task.wait_if_paused()
                     if task.is_cancelled():
                         raise asyncio.CancelledError()
-                row.update({"status": "completed", "progress": 100, "downloaded": existing_size, "size": existing_size})
-                await emit_progress(force=True)
-                return row
 
-            request_headers = dict(headers)
-            if google_drive_api:
-                token = await self._google_drive_access_token(force_refresh=attempt_index > 0)
-                request_headers.update(self._google_drive_api_headers(
-                    token,
-                    resource_keys={file_id: resource_key} if file_id and resource_key else None,
-                ))
-            mode = "ab" if existing_size > 0 else "wb"
-            if existing_size > 0:
-                request_headers["Range"] = f"bytes={existing_size}-"
+                existing_size = current_file_size()
+                downloaded = existing_size
+                if expected_total and existing_size == expected_total:
+                    break
 
-            try:
-                async with aiohttp.ClientSession(timeout=timeout) as session:
+                request_headers = dict(headers)
+                if google_drive_api:
+                    token = await self._google_drive_access_token(force_refresh=attempt_index > 0)
+                    request_headers.update(self._google_drive_api_headers(
+                        token,
+                        resource_keys={file_id: resource_key} if file_id and resource_key else None,
+                    ))
+                mode = "ab" if existing_size > 0 else "wb"
+                range_end = None
+                if bounded_ranges:
+                    range_end = min(existing_size + GOOGLE_DRIVE_PUBLIC_RANGE_BYTES, expected_total) - 1
+                    request_headers["Range"] = f"bytes={existing_size}-{range_end}"
+                    request_headers["Accept-Encoding"] = "identity"
+                elif existing_size > 0:
+                    request_headers["Range"] = f"bytes={existing_size}-"
+
+                try:
                     async with session.get(raw_url, headers=request_headers, allow_redirects=True, proxy=proxy) as response:
                         if response.status == 401 and google_drive_api and attempt_index < retry_count - 1:
                             self._google_drive_access_token_cache = ("", 0.0)
                             last_error = HttpDownloadError("Google Drive OAuth access token 已失效，已刷新后重试")
+                            attempt_index += 1
                             continue
-                        if response.status == 416 and expected_total and existing_size >= expected_total:
-                            row.update({"status": "completed", "progress": 100, "downloaded": existing_size, "size": existing_size})
-                            await emit_progress(force=True)
-                            return row
                         if response.status >= 400:
+                            if bounded_ranges and (response.status == 429 or response.status >= 500):
+                                raise aiohttp.ClientError(f"Google Drive 下载返回 HTTP {response.status}")
                             raise HttpDownloadError(f"Google Drive 下载返回 HTTP {response.status}")
                         response_headers = {k.lower(): v for k, v in response.headers.items()}
                         content_type = str(response_headers.get("content-type") or "")
@@ -6723,9 +6848,50 @@ class HttpDownloadService:
                                     raw_url = confirm_url
                                     row["url"] = item.get("masked_url") or self._mask_url(raw_url)
                                     last_error = HttpDownloadError("Google Drive 大文件已自动附加确认下载参数，重试下载")
+                                    attempt_index += 1
                                     continue
-                            raise HttpDownloadError(self._google_drive_html_error_message(body))
+                            reason = self._google_drive_html_error_message(body)
+                            if bounded_ranges and "Quota exceeded" in reason:
+                                raise aiohttp.ClientError(reason)
+                            if (
+                                bounded_ranges and existing_size > 0 and not refreshed_after_html
+                                and attempt_index < retry_count - 1
+                                and reason == "Google Drive 返回 HTML 页面，确认参数或访问权限已失效"
+                                and (refresh_file_id := file_id or self._google_drive_file_id_from_url(raw_url))
+                            ):
+                                refreshed_after_html = True
+                                response.release()
+                                refresh_url = self._google_drive_direct_url_from_id(refresh_file_id)
+                                if resource_key:
+                                    refresh_url += "&" + urlencode({"resourcekey": resource_key})
+                                try:
+                                    refreshed = await self._google_drive_resolve_confirm_url(refresh_url)
+                                except (HttpDownloadError, aiohttp.ClientError, TimeoutError) as exc:
+                                    raise HttpDownloadError(f"{reason}，重新获取下载地址失败：{self._sanitize_error(exc)}") from exc
+                                new_url = str(refreshed.get("url") or "")
+                                parsed_url = urlparse(new_url)
+                                if (
+                                    parsed_url.scheme != "https"
+                                    or parsed_url.hostname != "drive.usercontent.google.com"
+                                    or self._google_drive_file_id_from_url(new_url) != refresh_file_id
+                                ):
+                                    raise HttpDownloadError(f"{reason}，刷新后的地址与原文件不匹配")
+                                refreshed_size = int(refreshed.get("size_bytes") or 0)
+                                if refreshed_size and refreshed_size != expected_total:
+                                    raise HttpDownloadError("Google Drive 刷新后的文件大小已变化，已保留原断点")
+                                headers.pop("Cookie", None)
+                                session.cookie_jar.clear()
+                                headers.update(refreshed.get("headers") or {})
+                                raw_url = new_url
+                                attempt_index += 1
+                                continue
+                            raise HttpDownloadError(reason)
                         content_range = str(response_headers.get("content-range") or "")
+                        if range_end is not None and (
+                            response.status != 206
+                            or content_range != f"bytes {existing_size}-{range_end}/{expected_total}"
+                        ):
+                            raise HttpDownloadError("Google Drive 返回的分段范围或文件大小不匹配，已停止续传")
                         content_total = self._content_length_from_headers(response_headers)
                         if response.status != 206 and existing_size > 0:
                             existing_size = 0
@@ -6739,7 +6905,7 @@ class HttpDownloadService:
                         if total > 0:
                             row["total"] = total
                             row["size"] = total
-                        with open(final_path, mode + ("" if "b" in mode else "b")) as target:
+                        with open(part_path, mode) as target:
                             downloaded = target.tell()
                             async for chunk in response.content.iter_chunked(GOOGLE_DRIVE_STREAM_CHUNK_BYTES):
                                 if not chunk:
@@ -6748,6 +6914,8 @@ class HttpDownloadService:
                                     await task.wait_if_paused()
                                     if task.is_cancelled():
                                         raise asyncio.CancelledError()
+                                if range_end is not None and downloaded + len(chunk) > range_end + 1:
+                                    raise HttpDownloadError("Google Drive 返回的分段数据超出请求范围")
                                 target.write(chunk)
                                 downloaded = target.tell()
                                 if should_flush_download_file():
@@ -6756,39 +6924,50 @@ class HttpDownloadService:
                                 await emit_progress()
                             target.flush()
                             mark_download_file_flushed()
-            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as exc:
-                last_error = exc
-                downloaded = current_file_size()
-                await emit_progress(force=True)
-                if attempt_index < retry_count - 1:
-                    if retry_wait:
-                        await asyncio.sleep(retry_wait)
-                    continue
-                partial = f"，已保留 {downloaded} bytes" if downloaded else ""
-                raise HttpDownloadError(f"Google Drive 下载中断{partial}，可重试续传: {self._sanitize_error(exc)}") from exc
+                except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as exc:
+                    last_error = exc
+                    downloaded = current_file_size()
+                    await emit_progress(force=True)
+                    if attempt_index < retry_count - 1:
+                        attempt_index += 1
+                        if retry_wait:
+                            await asyncio.sleep(retry_wait)
+                        continue
+                    partial = f"，已保留 {downloaded} bytes" if downloaded else ""
+                    raise HttpDownloadError(f"Google Drive 下载中断{partial}，可重试续传: {self._sanitize_error(exc)}") from exc
 
-            final_size = current_file_size()
-            downloaded = final_size
-            if expected_total and final_size < expected_total:
-                last_error = HttpDownloadError(f"Google Drive 下载不完整: {final_size}/{expected_total} bytes")
-                await emit_progress(force=True)
-                if attempt_index < retry_count - 1:
-                    if retry_wait:
-                        await asyncio.sleep(retry_wait)
+                final_size = current_file_size()
+                downloaded = final_size
+                expected_end = range_end + 1 if range_end is not None else expected_total
+                if expected_end and final_size < expected_end:
+                    last_error = HttpDownloadError(f"Google Drive 下载不完整: {final_size}/{expected_end} bytes")
+                    await emit_progress(force=True)
+                    if attempt_index < retry_count - 1:
+                        attempt_index += 1
+                        if retry_wait:
+                            await asyncio.sleep(retry_wait)
+                        continue
+                    raise last_error
+                if range_end is not None and final_size < expected_total:
+                    attempt_index = 0
+                    refreshed_after_html = False
                     continue
-                raise last_error
-            break
-        else:
-            if last_error:
-                raise HttpDownloadError(f"Google Drive 下载失败: {self._sanitize_error(last_error)}") from last_error
+                break
+            else:
+                if last_error:
+                    raise HttpDownloadError(f"Google Drive 下载失败: {self._sanitize_error(last_error)}") from last_error
 
-        final_size = os.path.getsize(final_path) if os.path.exists(final_path) else downloaded
+        final_size = current_file_size()
         if task:
             await task.wait_if_paused()
             if task.is_cancelled():
                 raise asyncio.CancelledError()
-        if expected_total and final_size < expected_total:
-            raise HttpDownloadError(f"Google Drive 下载不完整: {final_size}/{expected_total} bytes")
+        verified_total = expected_total or int(row.get("total") or 0)
+        if not os.path.isfile(part_path) or (verified_total and final_size != verified_total):
+            raise HttpDownloadError(f"Google Drive 下载不完整: {final_size}/{verified_total} bytes")
+        rename_entry_noreplace(part_path, final_path)
+        if cleanup_row is not None:
+            cleanup_row["cleanup_owned"] = True
         row.update({
             "name": os.path.basename(final_path) or filename,
             "status": "completed",
@@ -6901,9 +7080,9 @@ class HttpDownloadService:
             if not hasattr(client, "api") or not hasattr(getattr(client, "api", None), "fetch_transfer") or not hasattr(getattr(client, "api", None), "get_download_url"):
                 password = self._transferit_password(raw_url)
                 try:
-                    fallback_root = Path(self._storage_temp_root()) / "transferit_fallback"
-                    fallback_root.mkdir(parents=True, exist_ok=True)
-                    with tempfile.TemporaryDirectory(prefix="download_", dir=fallback_root) as staging_dir:
+                    staging_parent = Path(target_dir) if item.get("metadata_fallback") else Path(final_path).parent
+                    staging_parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(prefix=".kikoerumanager-transferit-", dir=staging_parent) as staging_dir:
                         if password:
                             result = client.download(raw_url, staging_dir, password=password)
                         else:
@@ -7761,7 +7940,7 @@ class HttpDownloadService:
                     partial_path = str(item.get("final_path") or "")
                     if partial_path:
                         with contextlib.suppress(OSError):
-                            partial_downloaded = os.path.getsize(partial_path)
+                            partial_downloaded = os.path.getsize(self._google_drive_partial_path(partial_path, item))
                     expected_size = int(item.get("size_bytes") or 0)
                     failed_row = {
                         "gid": str(item.get("gid") or f"google_drive:{item.get('file_id') or item.get('filename')}"),
@@ -7888,15 +8067,20 @@ class HttpDownloadService:
                 except Exception as exc:
                     partial_downloaded = int(mega_rows[item["gid"]].get("downloaded") or 0)
                     expected_size = int(item.get("size_bytes") or 0)
+                    # 临时 CDN 地址的路径本身包含下载凭据，失败记录只保留状态码。
+                    failure_reason = (
+                        f"Mega 下载请求失败（HTTP {exc.response.status_code}）"
+                        if isinstance(exc, httpx.HTTPStatusError) else self._sanitize_error(exc)
+                    )
                     failed_row = {
                         "gid": str(item.get("gid") or f"mega:{item.get('filename') or item.get('url')}"),
                         "name": item.get("filename") or "mega-download",
                         "relative_path": item.get("relative_path") or "",
-                        "local_path": partial_path,
+                        "local_path": str(item.get("final_path") or ""),
                         "url": item.get("masked_url") or self._mask_url(str(item.get("url") or "")),
                         "source": "mega",
                         "status": "failed",
-                        "failure_reason": self._sanitize_error(exc),
+                        "failure_reason": failure_reason,
                         "progress": min(99, int(partial_downloaded / expected_size * 100)) if expected_size else 0,
                         "downloaded": partial_downloaded,
                         "total": expected_size,

@@ -17,7 +17,6 @@ from datetime import datetime
 from yarl import URL
 
 from ..config.settings import get_config
-from .fs_utils import move_path_efficient
 from .log_sanitizer import mask_url_for_log, sanitize_for_log, sanitize_text_for_log
 from .resource_budget_service import get_resource_budget_service
 from .ttl_cache import TTLCache
@@ -857,6 +856,7 @@ class ASMRDownloadService:
         )
         failed_attempts = 0
         request_attempt = 0
+        retry_delay = 0
         known_total_size = 0
         temp_path = dest_path + '.downloading'
 
@@ -903,6 +903,9 @@ class ASMRDownloadService:
             return True
 
         while failed_attempts < max_failures and request_attempt < max_request_attempts:
+            if retry_delay:
+                await asyncio.sleep(retry_delay)
+                retry_delay = 0
             request_attempt += 1
             request_start_offset = 0
             try:
@@ -922,7 +925,7 @@ class ASMRDownloadService:
                     request_start_offset = existing_size
                     # 先获取远程文件大小
                     push_log(f"{os.path.basename(dest_path)} 检查已存在文件完整性")
-                    async with session.head(
+                    async with get_resource_budget_service().acquire("network_download", reason="asmr.check_existing_file"), session.head(
                         request_url,
                         headers=request_headers,
                         timeout=aiohttp.ClientTimeout(total=30),
@@ -952,7 +955,7 @@ class ASMRDownloadService:
                                     progress_callback(0, remote_size)
                             elif existing_size > 0:
                                 # 文件存在但不完整，重命名并续传
-                                await move_path_efficient(dest_path, temp_path)
+                                await asyncio.to_thread(os.replace, dest_path, temp_path)
                                 resume_offset = existing_size
                                 logger.debug(f"[下载] 文件不完整({existing_size}/{remote_size})，续传: {os.path.basename(dest_path)}")
                                 push_log(f"{os.path.basename(dest_path)} 文件不完整，准备续传 {existing_size}/{remote_size}")
@@ -985,7 +988,7 @@ class ASMRDownloadService:
                             push_log(f"{os.path.basename(dest_path)} 续传响应无效，回退全量重下", "warning")
                             if os.path.exists(temp_path):
                                 await asyncio.to_thread(os.remove, temp_path)
-                            await asyncio.sleep(1)
+                            retry_delay = 1
                             continue
 
                         range_start = int(range_match.group(1))
@@ -1006,7 +1009,7 @@ class ASMRDownloadService:
                             )
                             if os.path.exists(temp_path):
                                 await asyncio.to_thread(os.remove, temp_path)
-                            await asyncio.sleep(1)
+                            retry_delay = 1
                             continue
 
                         if total_size > 0 and resume_offset >= total_size:
@@ -1022,7 +1025,7 @@ class ASMRDownloadService:
                             )
                             if os.path.exists(temp_path):
                                 await asyncio.to_thread(os.remove, temp_path)
-                            await asyncio.sleep(1)
+                            retry_delay = 1
                             continue
 
                         downloaded = resume_offset
@@ -1045,9 +1048,7 @@ class ASMRDownloadService:
                         remote_total = int(total_match.group(1)) if total_match else 0
                         known_total_size = max(known_total_size, remote_total)
                         if remote_total > 0 and resume_offset == remote_total and os.path.exists(temp_path):
-                            if os.path.exists(dest_path):
-                                await asyncio.to_thread(os.remove, dest_path)
-                            await move_path_efficient(temp_path, dest_path)
+                            await asyncio.to_thread(os.replace, temp_path, dest_path)
                             if progress_callback:
                                 progress_callback(remote_total, remote_total)
                             push_log(f"{os.path.basename(dest_path)} 断点片段已完整，直接完成下载", "success")
@@ -1069,7 +1070,7 @@ class ASMRDownloadService:
                             await asyncio.to_thread(os.remove, temp_path)
                         if progress_callback and remote_total > 0:
                             progress_callback(0, remote_total)
-                        await asyncio.sleep(1)
+                        retry_delay = 1
                         continue
                     elif response.status != 200:
                         failed_attempts += 1
@@ -1085,7 +1086,7 @@ class ASMRDownloadService:
                             wait_time = min(5 * failed_attempts, 30)
                             logger.debug(f"[下载] 等待 {wait_time} 秒后重试...")
                             push_log(f"{os.path.basename(dest_path)} 源站返回 HTTP {response.status}，{wait_time} 秒后重试", "warning")
-                            await asyncio.sleep(wait_time)
+                            retry_delay = wait_time
                             continue
                         push_log(f"{os.path.basename(dest_path)} 源站返回 HTTP {response.status}，重试已耗尽", "error")
                         return False
@@ -1153,12 +1154,11 @@ class ASMRDownloadService:
                                 await asyncio.to_thread(os.remove, temp_path)
                                 if progress_callback:
                                     progress_callback(0, total_size)
-                            await asyncio.sleep(1)
+                            retry_delay = 1
                             continue
 
-                        if os.path.exists(dest_path):
-                            await asyncio.to_thread(os.remove, dest_path)
-                        await move_path_efficient(temp_path, dest_path)
+                        # 临时文件和目标同目录，直接原子发布，保留失败时的旧文件。
+                        await asyncio.to_thread(os.replace, temp_path, dest_path)
 
                     logger.debug(f"下载完成: {dest_path} ({downloaded} bytes)")
                     push_log(f"{os.path.basename(dest_path)} 下载完成", "success")

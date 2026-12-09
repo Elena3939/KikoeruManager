@@ -151,7 +151,6 @@
       @resume-task="resumeHttpDownloadTask"
       @cancel-task="cancelHttpDownloadTask"
       @dismiss-task="dismissHttpWorkbenchTask"
-      @load-files="task => loadFullWorkbenchTaskFiles(task, httpDownloadWorkbenchTasks)"
     />
 
     <DownloadTaskWorkbenchDialog
@@ -175,7 +174,6 @@
       @resume-task="resumeBaiduNetdiskTask"
       @cancel-task="cancelBaiduNetdiskTask"
       @dismiss-task="dismissBaiduWorkbenchTask"
-      @load-files="task => loadFullWorkbenchTaskFiles(task, baiduNetdiskWorkbenchTasks)"
     />
 
     <!-- Enhanced Download Workbench Dialog -->
@@ -198,7 +196,6 @@
       @cancel-task="handleCancelEnhancedDownloadTask"
       @dismiss-task="dismissEnhancedWorkbenchTask"
       :cleanup-failed-task="dismissEnhancedWorkbenchTask"
-      @load-files="task => loadFullWorkbenchTaskFiles(task, enhancedDownloadWorkbenchTasks)"
     />
 
     <!-- Enhanced Download Preview Dialog -->
@@ -1419,40 +1416,6 @@ async function refreshEnhancedDownloadWorkbench(options = {}) {
   }
 }
 
-async function loadFullWorkbenchTaskFiles(task, targetRef) {
-  const taskId = String(task?.active_task_id || task?.id || '').trim()
-  if (!taskId || !task?.download_files_truncated || !targetRef) return
-  const rows = Array.isArray(task.download_files) ? task.download_files : []
-  const total = Number(task.download_files_total || rows.length) || rows.length
-  if (rows.length >= total) return
-  try {
-    // 实时变化可能先送达第 120 行之后的文件，不能拿数组长度当分页偏移。
-    let offset = 0
-    const mergedRows = []
-    let result = null
-    while (offset < total) {
-      result = await taskCenterApi.getItemFiles({ engine_task_id: taskId, offset, limit: 500 })
-      const nextRows = Array.isArray(result?.items) ? result.items : []
-      if (!nextRows.length) break
-      mergedRows.push(...nextRows)
-      offset += nextRows.length
-      if (!result?.has_more) break
-    }
-    if (mergedRows.length <= rows.length) return
-    const merged = {
-      ...task,
-      download_files: mergedRows,
-      download_files_total: Number(result?.total || total),
-      download_files_truncated: Boolean(result?.has_more && offset < total),
-    }
-    targetRef.value = targetRef.value.map(item => (
-      item.id === task.id || item.active_task_id === taskId ? mergeTransferTaskSnapshot(item, merged) : item
-    ))
-  } catch (error) {
-    console.error('加载下载文件明细失败:', error)
-  }
-}
-
 function mergeWorkbenchTaskRows(previousRows = [], nextRows = []) {
   const previousMap = new Map((previousRows || []).map(task => [String(task?.id || ''), task]))
   return (nextRows || []).map(next => {
@@ -2505,7 +2468,7 @@ const refreshStatus = async () => {
   if (refreshing.value) return true
   refreshing.value = true
   try {
-    const result = await asmrSyncApi.status()
+    const result = await asmrSyncApi.status([], { compact: true })
     tasks.value = result.tasks
     result.tasks.forEach(task => {
       const item = scanResults.value.find(i => i.rjcode === task.rjcode)

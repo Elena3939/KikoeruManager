@@ -74,6 +74,7 @@
               :card-index="idx"
               :selected="selectedSet.has(plan.rjcode)"
               image-field="cover_url"
+              explicit-cover-only
               code-field="rjcode"
               size="default"
               :show-release-badge="false"

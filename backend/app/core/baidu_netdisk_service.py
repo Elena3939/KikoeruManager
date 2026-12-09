@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import errno
 import hashlib
 import json
 import logging
@@ -28,7 +29,7 @@ import aiohttp
 import requests
 
 from ..config.settings import get_config, save_config
-from .fs_utils import move_path_replacing_sync, move_path_efficient, move_path_sync
+from .fs_utils import move_path_replacing_sync, move_path_efficient, move_path_sync, rename_entry_noreplace
 from .http_download_service import sanitize_http_download_item
 from .resource_budget_service import get_resource_budget_service
 from .baidu_upload_progress import BaiduUploadProgress, PCS_USER_AGENT
@@ -6229,12 +6230,19 @@ class BaiduNetdiskService:
             with contextlib.suppress(OSError):
                 os.rmdir(final_dir)
             raise BaiduNetdiskError("百度网盘下载记录完成，但本地没有可落地文件")
-        if len(entries) == 1 and os.path.isdir(entries[0]) and not os.listdir(final_dir):
+        if len(entries) == 1 and os.path.isdir(entries[0]) and (
+            not os.path.exists(final_dir) or not os.listdir(final_dir)
+        ):
             if os.path.exists(final_dir):
                 with contextlib.suppress(OSError):
                     os.rmdir(final_dir)
             try:
-                move_path_sync(entries[0], final_dir)
+                try:
+                    rename_entry_noreplace(entries[0], final_dir)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    move_path_sync(entries[0], final_dir)
                 if item_count > 0 and not self._directory_has_files(final_dir):
                     with contextlib.suppress(OSError):
                         shutil.rmtree(final_dir)
@@ -6248,7 +6256,14 @@ class BaiduNetdiskService:
         for entry in entries:
             name = os.path.basename(entry.rstrip("\\/"))
             target = os.path.join(final_dir, name)
-            move_path_replacing_sync(entry, target)
+            try:
+                rename_entry_noreplace(entry, target)
+            except FileExistsError:
+                move_path_replacing_sync(entry, target)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                move_path_sync(entry, target)
         if item_count > 0 and not self._directory_has_files(final_dir):
             with contextlib.suppress(OSError):
                 shutil.rmtree(final_dir)

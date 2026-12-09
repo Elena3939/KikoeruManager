@@ -2191,7 +2191,7 @@ function baiduPreviewFileKey(file) {
 function normalizeBaiduPreviewTreeEntries(item, files) {
   const entries = files.map(file => ({
     file,
-    parts: collapseDuplicateLeadingPathParts(baiduPreviewPathParts(file)),
+    parts: baiduPreviewPathParts(file),
     isDir: Boolean(file?.is_dir),
   }))
   if (item?.preview_root_is_folder) {
@@ -2221,7 +2221,7 @@ function stripBaiduPreviewRootFromEntries(entries, rootName) {
   if (!withParts.every(entry => entry.parts[0] === root)) return entries
   if (!withParts.some(entry => entry.parts.length > 1)) return entries
   return entries.map(entry => {
-    if (!entry.parts.length || entry.parts[0] !== root) return entry
+    if (entry.parts.length <= 1 || entry.parts[0] !== root) return entry
     return { ...entry, parts: entry.parts.slice(1) }
   })
 }
