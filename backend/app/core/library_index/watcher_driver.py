@@ -30,6 +30,7 @@ from .mutation_service import get_library_index_mutation_service
 logger = logging.getLogger(__name__)
 
 QUIET_SECONDS = 0.75
+COMPLETED_QUIET_SECONDS = 0.1
 MAX_WAIT_SECONDS = 5.0
 MAX_DIRTY_PATHS = 20000
 SCRUB_INTERVAL_SECONDS = 300.0
@@ -56,19 +57,26 @@ _INOTIFY_LIMIT_PATHS = {
 class _DirtyPath:
     first_at: float
     last_at: float
+    completed: bool = False
 
 
 def _compress_paths(paths: list[str]) -> list[str]:
+    candidates = {os.path.normpath(path) for path in paths}
+    keys = {os.path.normcase(path) for path in candidates}
     result: list[str] = []
-    for path in sorted(set(paths), key=lambda value: (len(value), value.casefold())):
-        normalized = path.rstrip("\\/")
-        if any(
-            normalized == parent
-            or normalized.startswith(parent + os.sep)
-            for parent in result
-        ):
+    emitted: set[str] = set()
+    for path in sorted(candidates, key=lambda value: (len(value), value.casefold(), value)):
+        key = os.path.normcase(path)
+        if key in emitted:
             continue
-        result.append(normalized)
+        ancestor = os.path.dirname(key)
+        while ancestor and ancestor != key:
+            if ancestor in keys:
+                break
+            key, ancestor = ancestor, os.path.dirname(ancestor)
+        else:
+            result.append(path)
+            emitted.add(os.path.normcase(path))
     return result
 
 
@@ -109,7 +117,8 @@ class _InventoryEventHandler(FileSystemEventHandler):
         self.root_path = root_path
 
     def on_any_event(self, event) -> None:
-        if getattr(event, "event_type", "") in {"opened", "closed_no_write"}:
+        event_type = getattr(event, "event_type", "")
+        if event_type in {"opened", "closed_no_write"}:
             return
         # watchdog 为目录创建/移动合成后代事件；父目录事件已覆盖整棵子树。
         if getattr(event, "is_synthetic", False) and getattr(event, "event_type", "") in {
@@ -131,6 +140,9 @@ class _InventoryEventHandler(FileSystemEventHandler):
                     self.root_path,
                     str(path),
                     coalesce=not getattr(event, "is_directory", False),
+                    completed=event_type == "closed" or (
+                        event_type == "moved" and bool(paths[0] and paths[1])
+                    ),
                 )
 
     def on_error(self, _event) -> None:
@@ -395,6 +407,7 @@ class LibraryIndexWatcherDriver:
         absolute_path: str,
         *,
         coalesce: bool = False,
+        completed: bool = False,
     ) -> None:
         """watchdog 回调入口：不 stat、不扫盘、不触碰数据库。"""
         relative_path = ""
@@ -440,9 +453,10 @@ class LibraryIndexWatcherDriver:
             else:
                 row = bucket.get(normalized)
                 if row is None:
-                    bucket[normalized] = _DirtyPath(first_at=now, last_at=now)
+                    bucket[normalized] = _DirtyPath(first_at=now, last_at=now, completed=completed)
                 else:
                     row.last_at = now
+                    row.completed = completed
             self._roots[library_id] = root_path
         try:
             redis = get_redis_service()
@@ -572,6 +586,7 @@ class LibraryIndexWatcherDriver:
                     bucket[absolute_path] = _DirtyPath(first_at=now, last_at=now)
                 else:
                     row.last_at = now
+                    row.completed = False
         if root_path:
             relative_paths = []
             for absolute_path in absolute_paths:
@@ -599,7 +614,9 @@ class LibraryIndexWatcherDriver:
                 selected = [
                     path
                     for path, row in bucket.items()
-                    if now - row.last_at >= QUIET_SECONDS or now - row.first_at >= MAX_WAIT_SECONDS
+                    if now - row.last_at >= (
+                        COMPLETED_QUIET_SECONDS if row.completed else QUIET_SECONDS
+                    ) or now - row.first_at >= MAX_WAIT_SECONDS
                 ]
                 if not selected:
                     continue
@@ -607,11 +624,26 @@ class LibraryIndexWatcherDriver:
                     bucket.pop(path, None)
                 if not bucket:
                     self._dirty.pop(library_id, None)
-                due[library_id] = _compress_paths(selected)
-        return due
+                due[library_id] = selected
+        return {library_id: _compress_paths(paths) for library_id, paths in due.items()}
 
-    def _dispatch(self, library_id: str, absolute_paths: list[str]) -> None:
-        dispatch_cutoff_ms = time.time() * 1000
+    def _next_flush_delay(self) -> float:
+        now = time.monotonic()
+        with self._lock:
+            deadline = min((
+                min(
+                    row.first_at + MAX_WAIT_SECONDS,
+                    row.last_at + (COMPLETED_QUIET_SECONDS if row.completed else QUIET_SECONDS),
+                )
+                for bucket in self._dirty.values() for row in bucket.values()
+            ), default=now + 0.25)
+        return max(0.0, min(0.25, deadline - now))
+
+    def _dispatch(
+        self, library_id: str, absolute_paths: list[str], *, dispatch_cutoff_ms: Optional[float] = None,
+    ) -> None:
+        if dispatch_cutoff_ms is None:
+            dispatch_cutoff_ms = time.time() * 1000
         root_path = self._roots.get(library_id)
         if not root_path:
             return
@@ -675,13 +707,14 @@ class LibraryIndexWatcherDriver:
     def _run(self) -> None:
         next_scrub_at = time.monotonic() + SCRUB_INTERVAL_SECONDS
         while not self._stop_event.is_set():
-            self._wake_event.wait(0.25)
+            self._wake_event.wait(self._next_flush_delay())
             self._wake_event.clear()
             for library_id, root_path, reason in self._take_generation_recoveries():
                 self._start_generation_recovery(library_id, root_path, reason)
+            dispatch_cutoff_ms = time.time() * 1000
             for library_id, paths in self._take_due().items():
                 try:
-                    self._dispatch(library_id, paths)
+                    self._dispatch(library_id, paths, dispatch_cutoff_ms=dispatch_cutoff_ms)
                 except Exception:
                     logger.exception("[索引 watcher] reconcile 入账失败 library=%s", library_id)
                     self._requeue(library_id, paths)

@@ -39,6 +39,7 @@ from ..resource_budget_service import get_resource_budget_service
 from ..ttl_cache import TTLCache
 from ._helpers import extract_rjcode as _extract_rjcode
 from ._helpers import RJ_PATTERN_SOURCE
+from .live_paths import affects_directory, pending_changes, projected_entries
 from .types import (
     IndexEntry,
     IndexStatus,
@@ -1627,6 +1628,87 @@ class SnapshotStore:
             "merged": max(0, merged),
             "deleted": max(0, int(delete_result.rowcount or 0)),
         }
+
+    def reconcile_exact_batch_in_session(
+        self,
+        db: Session,
+        library_id: str,
+        snapshots: Sequence[tuple[str, Sequence[IndexEntry]]],
+        *,
+        generation: int,
+        materialized_seq: int,
+    ) -> None:
+        """批量比较精确路径，并对共有祖先只写一次。"""
+        paths = {path for path, _ in snapshots}
+        before = {
+            row.relative_path: row for row in db.query(LibraryIndexEntry).filter(
+                LibraryIndexEntry.library_id == library_id,
+                LibraryIndexEntry.generation == generation,
+                LibraryIndexEntry.relative_path.in_(paths),
+            )
+        }
+        changed: list[IndexEntry] = []
+        deleted: list[str] = []
+        ancestor_deltas: dict[str, tuple[int, int]] = {}
+        size_delta = folder_delta = entry_delta = 0
+        for path, entries in snapshots:
+            old = before.get(path)
+            new = _database_safe_entry(entries[0]) if entries else None
+            if new is not None and (new.relative_path != path or new.library_id != library_id):
+                raise ValueError("精确路径核对结果与请求路径不一致")
+            if new is not None:
+                if old is not None and not self._row_differs_from_entry(old, new):
+                    continue
+                changed.append(new)
+            elif old is not None:
+                deleted.append(path)
+            else:
+                continue
+            old_file = old is not None and old.entry_type == "file"
+            new_file = new is not None and new.entry_type == "file"
+            bytes_delta = (int(new.size or 0) if new_file else 0) - (int(old.size or 0) if old_file else 0)
+            count_delta = int(new_file) - int(old_file)
+            size_delta += bytes_delta
+            entry_delta += int(new is not None) - int(old is not None)
+            if "/" not in path:
+                folder_delta += int(new is not None and new.entry_type == "dir") - int(
+                    old is not None and old.entry_type == "dir"
+                )
+            if bytes_delta or count_delta:
+                for ancestor in self._ancestor_relative_paths(path):
+                    size, count = ancestor_deltas.get(ancestor, (0, 0))
+                    ancestor_deltas[ancestor] = size + bytes_delta, count + count_delta
+        if changed:
+            db.execute(text(_BULK_UPSERT_UNNEST_SQL), self._chunk_to_unnest_params(changed))
+        if deleted:
+            db.query(LibraryIndexEntry).filter(
+                LibraryIndexEntry.library_id == library_id,
+                LibraryIndexEntry.generation == generation,
+                LibraryIndexEntry.relative_path.in_(deleted),
+            ).delete(synchronize_session=False)
+        if ancestor_deltas:
+            db.execute(text("""
+                UPDATE library_index_entries AS e
+                   SET size = greatest(0, e.size + d.size_delta),
+                       file_count = greatest(0, e.file_count + d.file_delta),
+                       indexed_at = :indexed_at, materialized_seq = :seq
+                  FROM unnest(CAST(:paths AS text[]), CAST(:sizes AS bigint[]),
+                              CAST(:counts AS bigint[])) AS d(path, size_delta, file_delta)
+                 WHERE e.library_id = :library_id AND e.generation = :generation
+                   AND e.entry_type = 'dir' AND e.relative_path = d.path
+                   AND (d.size_delta <> 0 OR d.file_delta <> 0)
+            """), {
+                "library_id": library_id, "generation": generation,
+                "seq": materialized_seq, "indexed_at": _now_ms(),
+                "paths": list(ancestor_deltas),
+                "sizes": [delta[0] for delta in ancestor_deltas.values()],
+                "counts": [delta[1] for delta in ancestor_deltas.values()],
+            })
+        if size_delta or folder_delta or entry_delta:
+            self._apply_status_delta(
+                db, library_id, size_delta=size_delta, folder_delta=folder_delta,
+                entry_delta=entry_delta,
+            )
 
     def reconcile_entries_with_deltas_in_session(
         self,
@@ -3588,6 +3670,7 @@ class SnapshotStore:
                         continue
                     status.state_revision = int(status.state_revision or 0) + 1
                     status.view_revision = int(status.view_revision or 0) + 1
+                    status.unscoped_view_revision = status.view_revision
                     status.updated_at = _now_ms()
                     self._queue_status_broadcast(
                         db,
@@ -3714,6 +3797,7 @@ class SnapshotStore:
                     continue
                 status.state_revision = int(status.state_revision or 0) + 1
                 status.view_revision = int(status.view_revision or 0) + 1
+                status.unscoped_view_revision = status.view_revision
                 status.updated_at = _now_ms()
                 self._queue_status_broadcast(db, self._row_to_status(status),
                                              reason="library_index_rjcode_backfill")
@@ -4000,6 +4084,55 @@ class SnapshotStore:
                 "next_page_cursor": next_page_cursor,
                 "used_page_cursor": bool(cursor_key),
             }
+
+    def has_live_directory_change(self, library_id: str, parent: str) -> bool:
+        with self._read_session() as db:
+            return affects_directory(pending_changes(db, library_id), library_id, parent)
+
+    def search_live_entries(
+        self, library_id: str, root: str, search_parent: str, keyword: str, *,
+        exact: bool, entry_type: Optional[str],
+    ) -> Optional[list[IndexEntry]]:
+        """只在有未物化路径变更时合并索引候选，截断和分页由调用者完成。"""
+        with self._read_session() as db:
+            db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            changes = pending_changes(db, library_id)
+            if not changes:
+                return None
+            entry = LibraryIndexEntry
+            query = self._active_view_query(db, db.query(entry), library_ids=[library_id])
+            prefix = search_parent + "/" if search_parent else ""
+            relative = func.substr(entry.relative_path, len(prefix) + 1)
+            if prefix:
+                query = query.filter(entry.relative_path >= prefix, entry.relative_path < search_parent + "0")
+            needle = keyword.lower()
+            fields = (entry.name, relative, entry.rjcode)
+            if exact:
+                query = query.filter(or_(*(func.lower(field) == needle for field in fields)))
+            else:
+                pattern = "%" + keyword.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+                query = query.filter(text("""
+                    (COALESCE(name, '') || ' ' || COALESCE(relative_path, '') || ' ' ||
+                     COALESCE(rjcode, '') || ' ' || COALESCE(parent_path, ''))
+                    ILIKE :live_search_pattern ESCAPE '!'
+                """).bindparams(live_search_pattern=pattern))
+                query = query.filter(or_(*(field.ilike(pattern, escape="!") for field in fields)))
+            if entry_type:
+                query = query.filter(entry.entry_type == entry_type)
+            base = {
+                row.relative_path: self._row_to_entry(row)
+                for row in query
+            }
+            for path, projected in projected_entries(db, library_id, root, changes, self._row_to_entry).items():
+                if not path.startswith(prefix) or (entry_type and projected.entry_type != entry_type):
+                    continue
+                values = (projected.name, path[len(prefix):], projected.rjcode or "")
+                if not any((value.lower() == needle if exact else needle in value.lower()) for value in values):
+                    continue
+                current = base.get(path)
+                if current is None or current.materialized_seq < projected.materialized_seq:
+                    base[path] = projected
+            return [base[path] for path in sorted(base)]
 
     def list_subtree_entries(
         self,
@@ -4605,7 +4738,7 @@ class SnapshotStore:
             building_generation=(
                 int(row.building_generation) if row.building_generation is not None else None
             ),
-            catchup_state=str(row.catchup_state or "idle"),
+            catchup_state="blocked" if row.blocked_seq is not None else str(row.catchup_state or "idle"),
             last_operation_id=row.last_operation_id,
             materializer_owner=row.materializer_owner,
             materializer_lease_until=(

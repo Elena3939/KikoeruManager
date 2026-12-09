@@ -465,7 +465,20 @@ function handleDocumentMousedown (event) {
 
 onMounted(() => {
   document.addEventListener('mousedown', handleDocumentMousedown, true)
+  window.addEventListener('kikoerumanager:events:message', handleCommittedPaths)
 })
+
+function handleCommittedPaths (event) {
+  const detail = event?.detail
+  if (!props.visible || detail?.type !== 'library.index.paths.committed') return
+  const changes = detail.payload?.path_changes || []
+  if (scopedLibraryIds.value?.length && !changes.some(change =>
+    scopedLibraryIds.value.includes(change.source_library_id) ||
+    scopedLibraryIds.value.includes(change.target_library_id))) return
+  ++activeRequestId
+  activeAbort?.abort()
+  scheduleSearch(true)
+}
 
 // filter menu 打开期间跟踪窗口变化，确保 Teleport 后的 fixed 菜单位置
 // 在 viewport 变化（滚动 / 缩放 / DPR 变化）时保持跟 filter 按钮对齐。
@@ -722,6 +735,7 @@ function cleanupRequests () {
 
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', handleDocumentMousedown, true)
+  window.removeEventListener('kikoerumanager:events:message', handleCommittedPaths)
   cleanupRequests()
 })
 </script>

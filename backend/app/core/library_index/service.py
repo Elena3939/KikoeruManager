@@ -1990,6 +1990,14 @@ class LibraryIndexService:
             library_id, parent_path, entry_type=entry_type,
         )
 
+    def has_live_directory_change(self, library_id: str, parent: str) -> bool:
+        return self._store.has_live_directory_change(library_id, parent)
+
+    def search_live_entries(self, library_id, root, search_parent, keyword, *, exact, entry_type):
+        return self._store.search_live_entries(
+            library_id, root, search_parent, keyword, exact=exact, entry_type=entry_type,
+        )
+
     def list_children_page(
         self,
         library_id: str,

@@ -16,6 +16,11 @@ RJ_PATTERN_SOURCE = r"[RVB]J(?:\d{6}|\d{8})(?!\d)"
 _RJ_PATTERN = re.compile(RJ_PATTERN_SOURCE, re.IGNORECASE)
 # 跳过的目录 / 文件名（小写）：群晖回收站、索引目录等
 _SKIP_LOWER = {"#recycle", "@eadir", "__macosx"}
+_MOVE_TOKEN = r"(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+_INTERNAL_MOVE_SUFFIX = re.compile(
+    rf"[.]kikoerumanager-(?:(?:copy|move)-{_MOVE_TOKEN}[.]part|backup-{_MOVE_TOKEN})\Z",
+    re.IGNORECASE,
+)
 
 
 def should_skip_name(name: str) -> bool:
@@ -31,6 +36,8 @@ def should_skip_name(name: str) -> bool:
     if not name:
         return True
     if name.startswith("."):
+        return True
+    if _INTERNAL_MOVE_SUFFIX.search(name):
         return True
     return name.lower() in _SKIP_LOWER
 

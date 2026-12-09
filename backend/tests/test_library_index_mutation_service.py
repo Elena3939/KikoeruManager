@@ -174,6 +174,47 @@ def _prepare_and_finalize(
     return prepared, result
 
 
+def test_committed_move_search_projects_cross_library_chain_without_materializing(mutation_env):
+    env = mutation_env
+    _seed_entry(env, "a", "old/RJ00000001", entry_type="dir")
+    _seed_entry(env, "a", "old/RJ00000001/track.wav")
+    _seed_entry(env, "c", "ready/other.wav")
+
+    def move(source, source_path, target, target_path):
+        effects = {
+            source: [{
+                "kind": "move", "relative_path": source_path, "scope": "subtree",
+                "target_library_id": target, "target_path": target_path,
+            }],
+            target: [{"kind": "reconcile", "relative_path": target_path, "scope": "subtree"}],
+        }
+        prepared = env.service.prepare(
+            kind="move", effects_by_library=effects, idempotency_key=f"{source}:{source_path}",
+        )
+        return env.service.finalize(prepared.operation_id, actual_effects_by_library=effects, actual_result={
+            "path_changes": [{
+                "source_library_id": source, "source_path": source_path,
+                "target_library_id": target, "target_path": target_path, "scope": "subtree",
+            }],
+        })
+
+    def search(library_id, parent, keyword):
+        return env.store.search_live_entries(
+            library_id, f"/library/{library_id}", parent, keyword, exact=False, entry_type="file",
+        )
+
+    first = move("a", "old/RJ00000001", "b", "new/RJ00000002")
+    assert first["path_changes"][0]["source_seq"] == first["path_changes"][0]["target_seq"] == 1
+    assert env.store.has_live_directory_change("b", "new/RJ00000002")
+    assert not search("a", "", "track.wav")
+    assert [row.relative_path for row in search("b", "new", "RJ00000002")] == ["new/RJ00000002/track.wav"]
+    move("b", "new/RJ00000002", "c", "ready/RJ00000003")
+    assert not search("b", "", "track.wav")
+    assert [row.relative_path for row in search("c", "ready", ".wav")] == [
+        "ready/RJ00000003/track.wav", "ready/other.wav",
+    ]
+
+
 def test_prepare_creates_immediate_mask_and_enforces_idempotency(mutation_env):
     env = mutation_env
     library_id = "prepare-lib"
@@ -848,6 +889,57 @@ def test_fast_path_timeout_rolls_back_and_persists_backoff(mutation_env, monkeyp
     with env.Session() as db:
         assert db.query(LibraryIndexEntry).filter_by(library_id=library_id).count() == 0
         assert db.query(LibraryIndexPendingMask).filter_by(library_id=library_id).count() == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_api_subtree_rename_reconciles_on_first_attempt(
+    mutation_env, monkeypatch, tmp_path, legacy,
+):
+    env = mutation_env
+    env.service._fast_path_enabled = True
+    library_id = "rename-reconcile"
+    target = tmp_path / "RJ01688618"
+    target.mkdir()
+    (target / "new.txt").write_bytes(b"published")
+    (target / "later.txt").write_bytes(b"later")
+    monkeypatch.setattr(library_manager_module, "get_library_manager", lambda: SimpleNamespace(
+        get_library_definition=lambda _: SimpleNamespace(type="local", root_path=str(tmp_path)),
+    ))
+    _seed_entry(env, library_id, "RJ01688618[]", entry_type="dir")
+    _seed_entry(env, library_id, "RJ01688618[]/old.txt")
+    _seed_entry(env, library_id, "RJ01688618[]-sibling.txt")
+    source_effect = (
+        {"kind": "move", "relative_path": "RJ01688618[]", "scope": "subtree",
+         "target_library_id": library_id, "target_path": "RJ01688618"}
+        if legacy else
+        {"kind": "reconcile", "relative_path": "RJ01688618[]", "scope": "subtree",
+         "payload": {"rename_source": True}}
+    )
+    effects = {library_id: [
+        source_effect,
+        {"kind": "reconcile", "relative_path": "RJ01688618", "scope": "subtree"},
+    ]}
+    prepared = env.service.prepare(kind="batch_api_rename", effects_by_library=effects,
+                                   idempotency_key="rename-reconcile")
+    env.service.finalize(prepared.operation_id, actual_effects_by_library=effects)
+    _prepare_and_finalize(env.service, library_id=library_id, idempotency_key="after-move",
+                          effect={"kind": "delete", "relative_path": "RJ01688618/later.txt", "scope": "exact"})
+    def reject_fast_path(*args, **kwargs):
+        pytest.fail("目录改名第一次物化就应核对路径，不应调用批量改名 SQL")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.service, "_apply_fast_path_batch", reject_fast_path)
+        assert env.service._process_next(library_id) is True
+        assert env.service._fast_path_timeout_count == 0
+    assert env.service._process_next(library_id) is True
+    with env.Session() as db:
+        status = db.query(LibraryIndexStatus).filter_by(library_id=library_id).one()
+        assert status.materialized_seq == status.accepted_seq == 2
+        assert status.blocked_seq is None
+        paths = {row.relative_path for row in db.query(LibraryIndexEntry).filter_by(library_id=library_id)}
+        assert paths == {"RJ01688618", "RJ01688618/new.txt", "RJ01688618[]-sibling.txt"}
+        ledger = db.query(LibraryIndexMutationLedger).filter_by(library_id=library_id, seq=1).one()
+        assert ledger.attempt_count == 0
 
 
 def test_temporary_database_timeout_does_not_increment_ledger_attempt(

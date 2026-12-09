@@ -8929,7 +8929,8 @@ function handleLibraryIndexStatusChange (status, source = 'store') {
 
   const acceptedSeq = Math.max(0, Number(durableStatus?.accepted_seq || 0))
   const materializedSeq = Math.max(0, Number(durableStatus?.materialized_seq || 0))
-  const rawStatus = durableStatus?.building_generation
+  const blockedSeq = durableStatus?.blocked_seq
+  const rawStatus = blockedSeq != null ? 'error' : durableStatus?.building_generation
     ? 'rebuilding'
     : acceptedSeq > materializedSeq
       ? 'catching_up'
@@ -8971,9 +8972,10 @@ function handleLibraryIndexStatusChange (status, source = 'store') {
 
     updated_at: statusTimestampToSeconds(durableStatus?.updated_at) || (Date.now() / 1000),
 
-    last_error: durableStatus?.error || null,
+    last_error: blockedSeq != null ? `索引追赶阻塞于 #${blockedSeq}` : (durableStatus?.error || null),
 
-    warning: rawStatus === 'idle' ? '索引未就绪，请先重建索引' : (durableStatus?.error || null),
+    warning: blockedSeq != null ? `索引追赶阻塞于 #${blockedSeq}`
+      : rawStatus === 'idle' ? '索引未就绪，请先重建索引' : (durableStatus?.error || null),
 
     state_revision: durableStatus?.state_revision,
 
@@ -22703,6 +22705,11 @@ function handleFolderCompletionRealtimeEvent (event) {
 
   const detail = event?.detail || {}
 
+  if (detail.type === 'library.index.paths.committed') {
+    applyCommittedLibraryPaths(detail.payload)
+    return
+  }
+
   const payload = normalizeFolderCompletionRealtimePayload(detail)
 
   let handledUpload = false
@@ -22881,7 +22888,7 @@ function notifyMoveResult (result) {
 
 async function refreshAfterMove (sourceLibraryId, targetLibraryId) {
 
-  const refreshJobs = [refreshLibrary({ silent: true, forceRefresh: true })]
+  const refreshJobs = [refreshLibraryAfterIndexMutation()]
 
   refreshJobs.push(refreshStats(false, { silent: true, refreshLibraryId: sourceLibraryId }))
 
@@ -22951,6 +22958,50 @@ function pruneMovedRowsFromCurrentView (result) {
 
 }
 
+const seenLibraryPathOperations = new Set()
+let liveLibraryPathRefreshQueued = false
+
+function applyCommittedLibraryPaths (result) {
+  const changes = result?.path_changes
+  if (!Array.isArray(changes) || !changes.length) return false
+  const operationId = String(result.operation_id || '')
+  if (operationId && seenLibraryPathOperations.has(operationId)) return true
+  if (operationId) {
+    seenLibraryPathOperations.add(operationId)
+    if (seenLibraryPathOperations.size > 256) {
+      seenLibraryPathOperations.delete(seenLibraryPathOperations.values().next().value)
+    }
+  }
+  const libraryId = String(selectedLibraryId.value || '')
+  if (!changes.some(change => [change.source_library_id, change.target_library_id].includes(libraryId))) return true
+  const root = String(libraryIndexStateStore.libraryRootById?.[libraryId] || currentLibrary.value?.root_path || '')
+  const separator = root.includes('\\') ? '\\' : '/'
+  const toAbsolute = relative => root.replace(/[\\/]+$/, '') + separator + String(relative).split('/').join(separator)
+  let nextDirectory = currentPath.value
+  for (const change of changes) {
+    if (!root || change.source_library_id !== libraryId) continue
+    const source = toAbsolute(change.source_path)
+    if (change.target_library_id === libraryId && change.target_path &&
+        libraryIndexPathMatches(nextDirectory, source, change.scope)) {
+      nextDirectory = toAbsolute(change.target_path) + nextDirectory.slice(source.length)
+    }
+  }
+  const movedPaths = root ? changes
+    .filter(change => change.source_library_id === libraryId && change.source_path)
+    .map(change => toAbsolute(change.source_path)) : []
+  pruneRowsFromCurrentViewByPaths(movedPaths, libraryId)
+  if (nextDirectory !== currentPath.value) currentPath.value = nextDirectory
+  invalidateDirectoryViewRequests()
+  if (!liveLibraryPathRefreshQueued) {
+    liveLibraryPathRefreshQueued = true
+    queueMicrotask(() => {
+      liveLibraryPathRefreshQueued = false
+      refreshLibrary({ silent: true, forceRefresh: true })
+    })
+  }
+  return true
+}
+
 
 
 function replaceRowPathInCurrentView (oldPath, newPath, nextName = '', libraryId = selectedLibraryId.value) {
@@ -23010,7 +23061,7 @@ let pendingFenceRefreshNeedsFlush = false
 
 function refreshMaterializedLibraryViews (messagePrefix = '操作已完成') {
   pendingFenceRefreshInFlight = true
-  const jobs = [refreshLibrary({ silent: true, forceRefresh: true })]
+  const jobs = [refreshLibraryAfterIndexMutation()]
   if (folderDialogVisible.value && folderDialogRef.value?.reload) {
     jobs.push(folderDialogRef.value.reload())
   }
@@ -23225,11 +23276,8 @@ function registerAutoCircleGroupIndexMutation (data, row) {
 
 function refreshCurrentLibraryAndStatsInBackground (messagePrefix = '操作已完成', options = {}) {
 
-  const forceRefresh = options.forceRefresh ?? true
-  if (libraryViewMode.value === 'circle') clearCircleViewRequestCache()
-
   Promise.all([
-    refreshLibrary({ silent: true, forceRefresh }),
+    refreshLibraryAfterIndexMutation(options),
     isRemoteCurrentLibrary.value ? Promise.resolve() : refreshStats(false, { silent: true, refreshLibraryId: selectedLibraryId.value })
   ]).catch((error) => {
     ElMessage.warning(`${messagePrefix}，但刷新列表失败：` + (error?.response?.data?.detail || error?.message || '未知错误'))
@@ -23239,12 +23287,17 @@ function refreshCurrentLibraryAndStatsInBackground (messagePrefix = '操作已�
 
 
 
+function refreshLibraryAfterIndexMutation ({ forceRefresh = true } = {}) {
+  // 重新取服务端视图，索引版本相同就复用聚合快照。
+  const circle = libraryViewMode.value === 'circle'
+  if (circle) clearCircleViewRequestCache()
+  return refreshLibrary({ silent: true, forceRefresh: !circle && forceRefresh })
+}
+
 function refreshAfterMutationInBackground ({ deletedBytes = 0, deletedFolderCount = 0, libraryId = selectedLibraryId.value, messagePrefix = '操作已完成' } = {}) {
 
-  if (libraryViewMode.value === 'circle') clearCircleViewRequestCache()
-
   Promise.all([
-    refreshLibrary({ silent: true, forceRefresh: true }),
+    refreshLibraryAfterIndexMutation(),
     refreshStatsAfterMutation({ deletedBytes, deletedFolderCount, libraryId })
   ]).catch((error) => {
     ElMessage.warning(`${messagePrefix}，但刷新列表失败：` + (error?.response?.data?.detail || error?.message || '未知错误'))
@@ -23271,6 +23324,8 @@ async function executeLibraryMove ({ sourceLibraryId, targetLibraryId, targetPat
   )
 
   notifyMoveResult(result)
+
+  if (applyCommittedLibraryPaths(result)) return result
 
   const movedPaths = (Array.isArray(result?.moved) ? result.moved : [])
     .map(item => item?.source)

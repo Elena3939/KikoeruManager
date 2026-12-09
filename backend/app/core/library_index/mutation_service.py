@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable, Optional
@@ -485,11 +485,13 @@ class LibraryIndexMutationService:
                 for scope in (operation.planned_scopes or [])
                 if scope.get("library_id")
             } | set(normalized))
-            for library_id in planned_library_ids:
-                self._ensure_status(db, library_id, for_update=True)
+            statuses = {
+                library_id: self._ensure_status(db, library_id, for_update=True)
+                for library_id in planned_library_ids
+            }
 
             for library_id, effects in normalized.items():
-                status = self._ensure_status(db, library_id, for_update=True)
+                status = statuses[library_id]
                 seq = int(status.accepted_seq or 0) + 1
                 ledger = LibraryIndexMutationLedger(
                     operation_id=operation_id,
@@ -526,8 +528,9 @@ class LibraryIndexMutationService:
             db.query(LibraryIndexPendingMask).filter(
                 LibraryIndexPendingMask.operation_id == operation_id
             ).delete(synchronize_session=False)
+            seq_by_library = dict(hints)
             for library_id, effects in normalized.items():
-                seq = next(seq for lid, seq in hints if lid == library_id)
+                seq = seq_by_library[library_id]
                 for effect_no, effect in enumerate(effects):
                     db.add(LibraryIndexPendingMask(
                         operation_id=operation_id,
@@ -541,7 +544,7 @@ class LibraryIndexMutationService:
             for library_id in planned_library_ids:
                 if library_id in normalized:
                     continue
-                status = self._ensure_status(db, library_id, for_update=True)
+                status = statuses[library_id]
                 status.view_revision = int(status.view_revision or 0) + 1
                 status.state_revision = int(status.state_revision or 0) + 1
                 status.catchup_state = (
@@ -557,6 +560,30 @@ class LibraryIndexMutationService:
                 "operation_state": "committed",
                 "index_fences": fences,
             }
+            if operation.kind == "rename" and "path_changes" not in response:
+                response["path_changes"] = [
+                    {
+                        "source_library_id": library_id, "source_path": effect["relative_path"],
+                        "target_library_id": effect["target_library_id"] or library_id,
+                        "target_path": effect["target_path"], "scope": effect["scope"],
+                    }
+                    for library_id, effects in normalized.items()
+                    for effect in effects
+                    if effect["kind"] == "move" and effect["target_path"] is not None
+                ]
+            if "path_changes" in response:
+                response["path_changes"] = [
+                    {
+                        **change,
+                        "operation_id": operation_id,
+                        "source_seq": seq_by_library[change["source_library_id"]],
+                        **(
+                            {"target_seq": seq_by_library[change["target_library_id"]]}
+                            if change.get("target_library_id") else {}
+                        ),
+                    }
+                    for change in response["path_changes"]
+                ]
             operation.state = "committed"
             operation.actual_result = response
             operation.error = None
@@ -568,6 +595,18 @@ class LibraryIndexMutationService:
         finally:
             db.close()
 
+        if response.get("path_changes"):
+            from ..realtime_event_service import broadcast_event
+            broadcast_event({
+                "type": "library.index.paths.committed",
+                "domain": "library_index",
+                "id": operation_id,
+                "payload": {
+                    "operation_id": operation_id,
+                    "path_changes": response["path_changes"],
+                    "index_fences": fences,
+                },
+            })
         self._broadcast_libraries(set(planned_library_ids), "mutation_committed")
         with self._prepared_scopes_lock:
             self._prepared_scopes.pop(operation_id, None)
@@ -1109,7 +1148,13 @@ class LibraryIndexMutationService:
         effects: list[LibraryIndexMutationEffect],
     ) -> bool:
         """小批量核对按实际路径计算差量，扫描期间不持有数据库状态行锁。"""
-        if not self._fast_path_enabled or not effects or len(effects) > FAST_PATH_MAX_EFFECTS:
+        if not self._fast_path_enabled or not effects:
+            return False
+        max_effects = (
+            TARGETED_RECONCILE_MAX_ROWS if all(effect.scope == "exact" for effect in effects)
+            else FAST_PATH_MAX_EFFECTS
+        )
+        if len(effects) > max_effects:
             return False
         if any(
             effect.kind not in {"reconcile", "upsert", "replace"}
@@ -1124,8 +1169,9 @@ class LibraryIndexMutationService:
             return False
         root = os.path.abspath(library.root_path or "")
         snapshots: list[tuple[LibraryIndexMutationEffect, list[IndexEntry]]] = []
+        spilled = {}
         total_rows = 0
-        with self._materializer_heartbeat(
+        with ExitStack() as scan_files, self._materializer_heartbeat(
             library_id, epoch=epoch, generation=generation, expected_seq=expected_seq,
         ) as assert_fence:
             with get_resource_budget_service().acquire_sync(
@@ -1136,6 +1182,7 @@ class LibraryIndexMutationService:
                     if os.path.normcase(os.path.commonpath([root, target])) != os.path.normcase(root):
                         raise ValueError("reconcile 路径越出库存根")
                     entries: list[IndexEntry] = []
+                    scan_buffer = None
                     if not should_skip_relative_path(effect.relative_path) and os.path.exists(target):
                         for entry in LocalScanner().scan_subtree(library_id, root, target):
                             assert_fence()
@@ -1143,12 +1190,54 @@ class LibraryIndexMutationService:
                                 continue
                             entry.materialized_seq = expected_seq
                             entry.generation = generation
-                            entries.append(entry)
-                            total_rows += 1
-                            if total_rows > TARGETED_RECONCILE_MAX_ROWS:
-                                return False
+                            if scan_buffer is None:
+                                entries.append(entry)
+                                total_rows += 1
+                                if total_rows > TARGETED_RECONCILE_MAX_ROWS:
+                                    scan_buffer = scan_files.enter_context(tempfile.TemporaryFile(
+                                        prefix="kikoerumanager_index_scan_",
+                                    ))
+                                    spilled[len(snapshots)] = scan_buffer
+                                    for buffered_entry in entries:
+                                        pickle.dump(buffered_entry, scan_buffer, protocol=pickle.HIGHEST_PROTOCOL)
+                                    total_rows -= len(entries)
+                                    entries.clear()
+                            else:
+                                pickle.dump(entry, scan_buffer, protocol=pickle.HIGHEST_PROTOCOL)
                     snapshots.append((effect, entries))
             assert_fence()
+            if spilled:
+                store = self._materializer_store()
+                for index, (effect, entries) in enumerate(snapshots):
+                    assert_fence()
+                    is_last = index == len(snapshots) - 1
+
+                    def check_or_complete(conn):
+                        if is_last:
+                            self._complete_seq_on_connection(
+                                conn, library_id, expected_seq, ledger_id, epoch, generation, effects,
+                            )
+                        else:
+                            with Session(bind=conn, join_transaction_mode="rollback_only") as db:
+                                self._validate_chunk_fence(
+                                    db, library_id, owner=self._consumer_name, epoch=epoch,
+                                    generation=generation, materialized_seq=expected_seq,
+                                )
+
+                    scan_buffer = spilled.get(index)
+                    if scan_buffer is None:
+                        store.reconcile_entries(
+                            library_id, entries, generation=generation,
+                            relative_path=effect.relative_path, scope=effect.scope,
+                            before_commit=check_or_complete,
+                        )
+                    else:
+                        self._write_spilled_reconcile(
+                            store, library_id, effect.relative_path, effect.scope,
+                            generation, scan_buffer, check_or_complete,
+                        )
+                self._broadcast_libraries({library_id}, "mutation_materialized_reconcile")
+                return True
             with get_resource_budget_service().acquire_sync(
                 "library_index_write", reason="library_index.materialize.reconcile_delta",
             ):
@@ -1159,12 +1248,25 @@ class LibraryIndexMutationService:
                         generation=generation, materialized_seq=expected_seq,
                     )
                     store = self._materializer_store()
-                    for effect, entries in snapshots:
-                        store.reconcile_entries_with_deltas_in_session(
-                            db, library_id, entries, generation=generation,
-                            relative_path=effect.relative_path, scope=effect.scope,
-                            materialized_seq=expected_seq,
+                    paths = {effect.relative_path for effect, _ in snapshots}
+                    disjoint_exact = len(paths) == len(snapshots) and all(
+                        effect.scope == "exact"
+                        and not paths.intersection(store._ancestor_relative_paths(effect.relative_path))
+                        for effect, _ in snapshots
+                    )
+                    if disjoint_exact:
+                        store.reconcile_exact_batch_in_session(
+                            db, library_id,
+                            [(effect.relative_path, entries) for effect, entries in snapshots],
+                            generation=generation, materialized_seq=expected_seq,
                         )
+                    else:
+                        for effect, entries in snapshots:
+                            store.reconcile_entries_with_deltas_in_session(
+                                db, library_id, entries, generation=generation,
+                                relative_path=effect.relative_path, scope=effect.scope,
+                                materialized_seq=expected_seq,
+                            )
                     self._complete_seq_without_recompute(
                         db, library_id, expected_seq, ledger_id, epoch, generation, effects,
                     )
@@ -1417,6 +1519,9 @@ class LibraryIndexMutationService:
                     return False
                 status_by_library = {str(row.library_id): row for row in statuses}
                 ledger_by_library = {str(row.library_id): row for row in ledgers}
+                if any(ledger.applied_at is not None for ledger in ledgers):
+                    db.rollback()
+                    return False
                 now = get_local_now()
                 for library_id in library_ids:
                     status = status_by_library[library_id]
@@ -1830,29 +1935,36 @@ class LibraryIndexMutationService:
                 )
                 return complete_callback is not None
 
-            scan_buffer.seek(0)
-            with store.create_rebuild_writer(library_id) as writer:
-                batch: list[IndexEntry] = []
-                while True:
-                    try:
-                        batch.append(pickle.load(scan_buffer))
-                    except EOFError:
-                        break
-                    if len(batch) >= DEFAULT_BULK_UPSERT_CHUNK_SIZE:
-                        writer.stage(batch)
-                        batch.clear()
-                if batch:
-                    writer.stage(batch)
-                writer.finish_subtree_atomic(
-                    generation=generation,
-                    relative_path=relative_path,
-                    scope=scope,
-                    before_commit=complete_callback or validate_connection,
-                )
+            self._write_spilled_reconcile(
+                store, library_id, relative_path, scope, generation, scan_buffer,
+                complete_callback or validate_connection,
+            )
             return complete_callback is not None
         finally:
             if scan_buffer is not None:
                 scan_buffer.close()
+
+    @staticmethod
+    def _write_spilled_reconcile(
+        store, library_id, relative_path, scope, generation, scan_buffer, before_commit,
+    ) -> None:
+        scan_buffer.seek(0)
+        with store.create_rebuild_writer(library_id) as writer:
+            batch: list[IndexEntry] = []
+            while True:
+                try:
+                    batch.append(pickle.load(scan_buffer))
+                except EOFError:
+                    break
+                if len(batch) >= DEFAULT_BULK_UPSERT_CHUNK_SIZE:
+                    writer.stage(batch)
+                    batch.clear()
+            if batch:
+                writer.stage(batch)
+            writer.finish_subtree_atomic(
+                generation=generation, relative_path=relative_path, scope=scope,
+                before_commit=before_commit,
+            )
 
     def _claim_next(self, library_id: str) -> Optional[tuple[int, int]]:
         db = self._materializer_session()
@@ -2001,6 +2113,38 @@ class LibraryIndexMutationService:
             stop_event.set()
             heartbeat.join(timeout=max(1.0, float(HEARTBEAT_SECONDS) + 1.0))
 
+    @staticmethod
+    def _plan_api_rename_reconcile(
+        kind: str, library_id: str, effects: list[LibraryIndexMutationEffect],
+    ) -> Optional[list[LibraryIndexMutationEffect]]:
+        if kind not in {"api_rename", "batch_api_rename"}:
+            return None
+        if not any(
+            effect.scope == "subtree" and effect.kind in {"move", "reconcile"}
+            for effect in effects
+        ):
+            return None
+        # 旧账本用 move + reconcile；目录批次统一核对最终路径，避免先改写整棵子树。
+        targets = {(effect.relative_path, effect.scope) for effect in effects if effect.kind == "reconcile"}
+        reconciles: dict[tuple[str, str], LibraryIndexMutationEffect] = {}
+        for effect in effects:
+            if not effect.relative_path:
+                return None
+            if effect.kind == "move":
+                if (
+                    (effect.target_library_id or library_id) != library_id
+                    or (effect.target_path, effect.scope) not in targets
+                ):
+                    return None
+                effect = LibraryIndexMutationEffect(
+                    library_id=library_id, relative_path=effect.relative_path,
+                    scope=effect.scope, kind="reconcile",
+                )
+            elif effect.kind != "reconcile" or effect.target_path is not None:
+                return None
+            reconciles.setdefault((effect.relative_path, effect.scope), effect)
+        return list(reconciles.values())
+
     def _process_next(self, library_id: str) -> bool:
         operation_id = self._peek_next_operation_id(library_id)
         if operation_id and self._operation_has_cross_library_move(operation_id):
@@ -2027,11 +2171,26 @@ class LibraryIndexMutationService:
                 LibraryIndexMutationEffect.ledger_id == ledger.id
             ).order_by(LibraryIndexMutationEffect.effect_no.asc()).all()
             ledger_id = int(ledger.id)
+            # 跨库整树 SQL 不适用时，目标核对先提交；源影子在这之前必须保留。
+            target_ids = {
+                effect.target_library_id for effect in effects
+                if effect.kind == "move" and effect.target_library_id
+                and effect.target_library_id != library_id
+            }
+            if target_ids and db.query(LibraryIndexMutationLedger.id).filter(
+                LibraryIndexMutationLedger.operation_id == ledger.operation_id,
+                LibraryIndexMutationLedger.library_id.in_(target_ids),
+                LibraryIndexMutationLedger.applied_at.is_(None),
+            ).first() is not None:
+                return False
         finally:
             db.close()
+        rename_reconciles = self._plan_api_rename_reconcile(ledger.kind, library_id, effects)
+        if rename_reconciles is not None:
+            effects = rename_reconciles
         try:
             try:
-                fast_path_applied = self._apply_fast_path_batch(
+                fast_path_applied = False if rename_reconciles is not None else self._apply_fast_path_batch(
                     library_id,
                     epoch=epoch,
                     generation=generation,
@@ -2717,6 +2876,7 @@ class LibraryIndexMutationService:
             logger.exception("[索引追赶] prepared 恢复失败")
         next_recovery_sweep_at = time.monotonic() + RECOVERY_SWEEP_SECONDS
         next_cleanup_at = time.monotonic() + LEDGER_CLEANUP_SWEEP_SECONDS
+        last_progressed_library = ""
         while not self._stop_event.is_set():
             if self._recovery_event.is_set() or time.monotonic() >= next_recovery_sweep_at:
                 self._recovery_event.clear()
@@ -2733,7 +2893,12 @@ class LibraryIndexMutationService:
                 next_cleanup_at = time.monotonic() + LEDGER_CLEANUP_SWEEP_SECONDS
             progressed = False
             if not self._should_pause_fast_path():
-                for library_id in self._pending_library_ids():
+                ready_libraries = self._pending_library_ids()
+                pivot = next(
+                    (i for i, lid in enumerate(ready_libraries) if lid > last_progressed_library),
+                    0,
+                )
+                for library_id in ready_libraries[pivot:] + ready_libraries[:pivot]:
                     if self._stop_event.is_set():
                         break
                     try:
@@ -2750,6 +2915,7 @@ class LibraryIndexMutationService:
                         item_progressed = False
                     if item_progressed:
                         progressed = True
+                        last_progressed_library = library_id
                         # 每轮只做一个 ledger，重新评估主池和业务写等待，禁止无限 drain。
                         break
             self._ack_listener_hints()

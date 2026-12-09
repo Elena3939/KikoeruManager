@@ -2791,6 +2791,9 @@ async def startup_event():
     email_watcher = get_email_watcher_service()
     await email_watcher.start()
 
+    from ..core.preorder_release_refresh_service import get_preorder_release_refresh_service
+    await get_preorder_release_refresh_service().start()
+
     # 启动通知中心 outbox 发件 worker
     from ..core.notification_template_service import ensure_default_email_templates
     ensure_default_email_templates()
@@ -2837,6 +2840,8 @@ async def shutdown_event():
     # 停止 DLsite 邮件监听服务
     from ..core.email_watcher_service import get_email_watcher_service
     await get_email_watcher_service().stop()
+    from ..core.preorder_release_refresh_service import get_preorder_release_refresh_service
+    await get_preorder_release_refresh_service().stop()
 
     # 先停止低优先级归档。它会在安全复制边界释放 lease，不能与后续 task engine
     # 关闭并发让出前台资源。
@@ -7516,8 +7521,11 @@ async def _resolve_conflict_skip(conflict_id: str, service) -> dict:
         mark_task_conflict_resolved_activity_log,
         snapshot_file_tree_for_activity,
     )
+    from ..core.input_scan_repository import source_lock
     from ..core.task_engine import TaskStatus, get_task_engine
-    from ..models.database import ConflictWork, ProcessedArchive, get_db
+    from ..models.database import (
+        ConflictWork, InputScanCandidate, InputSourceClaim, ProcessedArchive, Task as TaskRecord, get_db,
+    )
 
     def load_conflict():
         db = next(get_db())
@@ -7533,11 +7541,38 @@ async def _resolve_conflict_skip(conflict_id: str, service) -> dict:
     def finish_conflict(conflict):
         db = next(get_db())
         try:
+            task_id = str(conflict.task_id or "").strip()
+            if task_id:
+                source_lock(db)
             updated = db.query(ConflictWork).filter(ConflictWork.id == conflict_id).update(
                 {"status": "SKIP"}, synchronize_session=False,
             )
             if not updated:
                 raise HTTPException(status_code=404, detail="问题作品不存在")
+            task_finished = False
+            if task_id:
+                # 任务中心只是读模型。跳过必须在同一事务结束扫描使用的任务事实。
+                record = db.query(TaskRecord).filter_by(id=task_id).with_for_update().one_or_none()
+                unresolved = db.query(ConflictWork.id).filter(
+                    ConflictWork.task_id == task_id,
+                    ConflictWork.status.in_(["PENDING", "PROCESSING"]),
+                ).first()
+                if not unresolved and (record is None or record.status == "waiting_manual"):
+                    task_finished = True
+                    if record is not None:
+                        record.status = "completed"
+                        record.current_step = "已跳过"
+                        record.completed_at = datetime.now()
+                        record.error_message = None
+                        metadata = {**(record.task_metadata or {}), "conflict_resolution_action": "SKIP"}
+                        if metadata.get("scan_id"):
+                            # 拒绝在跳过前捕获、跳过后才到达数据库的旧进度快照。
+                            metadata["_input_snapshot_revision"] = int(metadata.get("_input_snapshot_revision", 0)) + 1
+                        record.task_metadata = metadata
+                        candidate = db.query(InputScanCandidate).filter_by(task_id=task_id).first()
+                        if not candidate or (candidate.preparation or {}).get("normalization", {}).get("status") != "prepared":
+                            # 已入队的延迟归档有独立占用，直到实际搬运完成才释放。
+                            db.query(InputSourceClaim).filter_by(owner_type="task", owner_id=task_id).delete()
             archive = None
             if conflict.new_path:
                 archive = db.query(ProcessedArchive).filter(
@@ -7550,7 +7585,7 @@ async def _resolve_conflict_skip(conflict_id: str, service) -> dict:
                     # 广播读取脱离会话的快照，避免 commit 过期属性触发隐式 SELECT。
                     db.expunge(archive)
             db.commit()
-            return archive
+            return archive, task_finished
         except Exception:
             db.rollback()
             raise
@@ -7559,6 +7594,17 @@ async def _resolve_conflict_skip(conflict_id: str, service) -> dict:
 
     try:
         conflict = await asyncio.to_thread(load_conflict)
+        if conflict.status == "SKIP":
+            # 老版本只把问题项改成 SKIP，可能遗漏原扫描任务的终态和 source claim。
+            # 幂等重试时只补齐数据库生命周期，不重复删除或归档来源文件。
+            _, task_finished = await asyncio.to_thread(finish_conflict, conflict)
+            task_id = str(conflict.task_id or "").strip()
+            if task_finished and task_id:
+                await asyncio.to_thread(
+                    get_task_engine().update_task_status, task_id, TaskStatus.COMPLETED, "已跳过",
+                    conflict_action="SKIP",
+                )
+            return {"success": True, "conflict_id": conflict.id, "action": "SKIP", "message": "已跳过"}
         available_actions = await asyncio.to_thread(service.get_available_actions, conflict)
         if "SKIP" not in available_actions:
             raise HTTPException(status_code=400, detail="当前问题项不支持该操作")
@@ -7566,11 +7612,11 @@ async def _resolve_conflict_skip(conflict_id: str, service) -> dict:
         source_path = str(conflict.new_path or "")
         skip_tree_items = await asyncio.to_thread(snapshot_file_tree_for_activity, source_path, 300)
         result = await service.resolve_skip(conflict)
-        archive = await asyncio.to_thread(finish_conflict, conflict)
+        archive, task_finished = await asyncio.to_thread(finish_conflict, conflict)
         if archive:
             await asyncio.to_thread(_broadcast_processed_archive_changed_safe, archive)
         task_id = str(conflict.task_id).strip() if conflict.task_id else None
-        if task_id:
+        if task_finished:
             await asyncio.to_thread(
                 get_task_engine().update_task_status, task_id, TaskStatus.COMPLETED, "已跳过",
                 conflict_action="SKIP",
@@ -9049,30 +9095,25 @@ async def browse_library_circle_files(
         from ..core.library_circle_aggregation_service import get_library_circle_aggregation_service
 
         service = get_library_circle_aggregation_service()
+        options = dict(
+            current_path=current_path, page=page, page_size=page_size,
+            keyword=keyword, sort_by=sort_by, sort_order=sort_order,
+        )
         if service.should_thread_browse(current_path):
-            payload = await asyncio.to_thread(
-                service.browse_circle_listing,
-                current_path=current_path,
-                page=page,
-                page_size=page_size,
-                keyword=keyword,
-                sort_by=sort_by,
-                sort_order=sort_order,
-                force_refresh=force_refresh,
+            def browse_listing():
+                snapshot = service._get_snapshot(force_refresh=force_refresh)
+                return service.browse_circle_listing(**options, _snapshot=snapshot), snapshot
+
+            payload, snapshot = await run_sync_stage(
+                "circle_snapshot_listing", browse_listing,
             )
         else:
-            payload = await service.browse_circle_path(
-                current_path=current_path,
-                page=page,
-                page_size=page_size,
-                keyword=keyword,
-                sort_by=sort_by,
-                sort_order=sort_order,
-                force_refresh=force_refresh,
+            snapshot = await run_sync_stage(
+                "circle_snapshot", service._get_snapshot, force_refresh=force_refresh,
             )
-        index_views, view_token = await run_sync_stage("index_views", service._load_index_views)
-        payload["index_views"] = index_views
-        payload["view_token"] = view_token
+            payload = await service.browse_circle_path(**options, _snapshot=snapshot)
+        payload["index_views"] = snapshot["index_views"]
+        payload["view_token"] = snapshot["view_token"]
         payload["libraries"] = await run_sync_stage("library_health", get_library_manager().list_libraries)
         return payload
     except Exception as e:
@@ -9091,7 +9132,8 @@ async def resolve_library_circle_action_targets(request: LibraryCircleActionTarg
     try:
         from ..core.library_circle_aggregation_service import get_library_circle_aggregation_service
 
-        return get_library_circle_aggregation_service().resolve_action_targets(
+        return await run_sync_stage(
+            "circle_action_targets", get_library_circle_aggregation_service().resolve_action_targets,
             current_path=request.current_path,
             paths=request.paths,
             max_targets=request.max_targets,
@@ -9135,11 +9177,18 @@ def _local_relative_path(library, absolute_path: str) -> str:
 
 def _local_rename_effects(library, source_path: str, target_path: str) -> List[Dict[str, Any]]:
     scope = "subtree" if os.path.isdir(source_path) else "exact"
+    relative_source = _local_relative_path(library, source_path)
     relative_target = _local_relative_path(library, target_path)
+    if scope == "subtree":
+        return [
+            {"kind": "reconcile", "relative_path": relative_source, "scope": scope,
+             "payload": {"rename_source": True}},
+            {"kind": "reconcile", "relative_path": relative_target, "scope": scope},
+        ]
     return [
         {
             "kind": "move",
-            "relative_path": _local_relative_path(library, source_path),
+            "relative_path": relative_source,
             "scope": scope,
             "target_library_id": library.id,
             "target_path": relative_target,
@@ -9176,7 +9225,10 @@ def _stored_mutation_replay_response(
         raise HTTPException(status_code=409, detail="Idempotency-Key 已用于不同操作")
     actual_sources: Dict[str, set[str]] = {}
     for scope in operation.get("planned_scopes") or []:
-        if str(scope.get("kind") or "") != "move":
+        kind = scope.get("kind")
+        if kind != "move" and not (
+            kind == "reconcile" and (scope.get("payload") or {}).get("rename_source") is True
+        ):
             continue
         library_id = str(scope.get("library_id") or "")
         relative_path = str(scope.get("relative_path") or "").strip("/")
@@ -9484,7 +9536,15 @@ async def search_library_index(
             return {"items": [], "count": 0}
         library_scope = local_library_ids
 
-    if rjcode_normalized:
+    scope_ids = [library_scope] if isinstance(library_scope, str) else list(library_scope or [])
+    entries = await asyncio.to_thread(
+        _search_live_index_scope, service, manager, scope_ids,
+        [rjcode_normalized] if rjcode_normalized else [name_normalized],
+        exact=bool(rjcode_normalized), entry_type=entry_type, limit=capped_limit,
+    )
+    if entries is not None:
+        entries = entries[:capped_limit]
+    elif rjcode_normalized:
         entries = service.find_by_rjcode(
             rjcode_normalized,
             library_scope,
@@ -9505,7 +9565,6 @@ async def search_library_index(
         "items": [_index_entry_to_dict(entry) for entry in entries],
         "count": len(entries),
     }
-    scope_ids = [library_scope] if isinstance(library_scope, str) else list(library_scope or [])
     if len(scope_ids) == 1:
         response["index_view"] = _library_index_view(scope_ids[0])
     else:
@@ -9513,6 +9572,34 @@ async def search_library_index(
         response["index_views"] = index_views
         response["view_token"] = view_token
     return response
+
+
+def _search_live_index_scope(service, manager, library_ids, keywords, *, exact, entry_type, limit):
+    search = getattr(service, "search_live_entries", None)
+    if not callable(search):
+        return None
+    entries = {}
+    normal_ids = []
+    for lid in library_ids:
+        library = manager.get_library_definition(lid)
+        if library.type != "local":
+            normal_ids.append(lid)
+            continue
+        for keyword in keywords:
+            hits = search(lid, library.root_path, "", keyword, exact=exact, entry_type=entry_type)
+            if hits is None:
+                normal_ids.append(lid)
+                break
+            for entry in hits:
+                entries[(lid, entry.relative_path)] = entry
+    if len(normal_ids) == len(library_ids):
+        return None
+    if normal_ids:
+        lookup = service.find_by_rjcode if exact else lambda keyword, scope, **kw: service.find_by_name(scope, keyword, **kw)
+        for keyword in keywords:
+            for entry in lookup(keyword, normal_ids, entry_type=entry_type, limit=limit):
+                entries[(entry.library_id, entry.relative_path)] = entry
+    return list(entries.values())
 
 
 _GLOBAL_INDEX_SEARCH_LIMIT_MAX = 500
@@ -10065,6 +10152,13 @@ async def global_search_library_index(
             return [], [], None
         scope_param: Any = ready_library_ids[0] if len(ready_library_ids) == 1 else ready_library_ids
         try:
+            live = _search_live_index_scope(
+                service, manager, ready_library_ids, search_rjcodes or [keyword_raw],
+                exact=bool(matched_rjcode), limit=fetch_limit,
+                entry_type="dir" if matched_rjcode and normalized_entry_type is None else normalized_entry_type,
+            )
+            if live is not None:
+                return (live, [], None) if matched_rjcode else ([], live, None)
             rj_entries: list[Any] = []
             name_entries: list[Any] = []
             if matched_rjcode:
@@ -10392,6 +10486,13 @@ async def global_search_library_index_stream(
                 return [], [], None
             scope_param: Any = ready_library_ids[0] if len(ready_library_ids) == 1 else ready_library_ids
             try:
+                live = _search_live_index_scope(
+                    service, manager, ready_library_ids, search_rjcodes or [keyword_raw],
+                    exact=bool(matched_rjcode), limit=fetch_limit,
+                    entry_type="dir" if matched_rjcode and normalized_entry_type is None else normalized_entry_type,
+                )
+                if live is not None:
+                    return (live, [], None) if matched_rjcode else ([], live, None)
                 rj_inner: list[Any] = []
                 name_inner: list[Any] = []
                 if matched_rjcode:
@@ -12482,34 +12583,67 @@ async def move_library_browser_items(request: LibraryBrowserMoveRequest, raw_req
         except Exception as exc:
             mutation_service.fail_prepared(prepared.operation_id, exc)
             raise
-        moved = list(result.get("moved") or [])
+        moved = result.pop("actual_moves", None)
+        if moved is None:
+            moved = [item for item in result.get("moved", []) if not item.get("merged")]
+        removed = result.pop("actual_removals", [])
+        changed_merges = result.pop("changed_merges", [])
         actual_by_library: dict[str, list[dict[str, Any]]] = {}
+        path_changes = []
         for item in moved:
             source_path = str(item.get("source") or "")
             destination = str(item.get("destination") or "")
             if not source_path or not destination:
                 continue
             source_relative = _local_relative_path(source_library, source_path)
-            source_scope = str(
+            source_scope = (
+                "subtree" if item["is_directory"] else "exact"
+            ) if "is_directory" in item else str(
                 planned_source_by_path.get(source_relative, {}).get("scope") or "exact"
             )
+            target_relative = _local_relative_path(target_library, destination)
+            path_changes.append({
+                "source_library_id": source_library.id, "source_path": source_relative,
+                "target_library_id": target_library.id, "target_path": target_relative,
+                "scope": source_scope,
+            })
             actual_by_library.setdefault(source_library.id, []).append({
                 "kind": "move",
                 "relative_path": source_relative,
                 "scope": source_scope,
                 "target_library_id": target_library.id,
-                "target_path": _local_relative_path(target_library, destination),
+                "target_path": target_relative,
             })
             actual_by_library.setdefault(target_library.id, []).append({
                 "kind": "reconcile",
-                "relative_path": _local_relative_path(target_library, destination),
+                "relative_path": target_relative,
                 "scope": source_scope,
             })
+        for path in removed:
+            relative = _local_relative_path(source_library, path)
+            actual_by_library.setdefault(source_library.id, []).append({
+                "kind": "delete", "relative_path": relative, "scope": "exact",
+            })
+            path_changes.append({
+                "source_library_id": source_library.id, "source_path": relative, "scope": "exact",
+            })
+        for merge in changed_merges:
+            actual_by_library.setdefault(target_library.id, []).append({
+                "kind": "reconcile",
+                "relative_path": _local_relative_path(target_library, merge["destination"]),
+                "scope": "subtree",
+            })
+            if merge["source"] not in removed:
+                actual_by_library.setdefault(source_library.id, []).append({
+                    "kind": "reconcile",
+                    "relative_path": _local_relative_path(source_library, merge["source"]),
+                    "scope": "subtree",
+                })
         try:
             return mutation_service.finalize(
                 prepared.operation_id,
                 actual_effects_by_library=actual_by_library,
-                actual_result=result,
+                actual_result={**result, "path_changes": path_changes},
             )
         except Exception as exc:
             mutation_service.mark_reconcile_required(prepared.operation_id, exc)
@@ -15830,7 +15964,8 @@ async def process_existing_folder_with_resolution(request: Request):
 async def get_linked_works(
     rjcode: str,
     include_full_linkage: bool = True,
-    cue_languages: str = "CHI_HANS,CHI_HANT,ENG"
+    cue_languages: str = "CHI_HANS,CHI_HANT,ENG",
+    include_cover: bool = False,
 ):
     """
     获取作品的关联作品链
@@ -15865,7 +16000,8 @@ async def get_linked_works(
                 "lang": trans_info.lang
             },
             "linked_works": {k: v.to_dict() for k, v in linked_works.items()},
-            "total_count": len(linked_works)
+            "total_count": len(linked_works),
+            **({"dlsite_cover_url": await service.get_official_cover_url(rjcode)} if include_cover else {}),
         }
         
     except Exception as e:
@@ -18517,7 +18653,14 @@ def _serialize_asmr_sync_task_status(task, session_map: Dict[str, dict], *, comp
         download_files = raw_download_files
         download_files_total = runtime_download_files_total
         download_files_truncated = runtime_download_files_truncated
-    failed_files = metadata.get("failed_files") if isinstance(metadata.get("failed_files"), list) else []
+    def status_rows(field: str) -> list:
+        rows = metadata.get(field)
+        if not isinstance(rows, list):
+            return []
+        return rows[:_TRANSFER_STATUS_PREVIEW_LIMIT] if compact else rows
+
+    failed_files = status_rows("failed_files")
+    selected_resources = status_rows("selected_resources")
     return {
         "session_state": session_state,
         "id": task.id,
@@ -18538,15 +18681,16 @@ def _serialize_asmr_sync_task_status(task, session_map: Dict[str, dict], *, comp
         "download_files_total": download_files_total,
         "download_files_truncated": download_files_truncated,
         "download_runtime": metadata.get("download_runtime", {}),
-        "upload_files": metadata.get("upload_files", []),
+        "upload_files": status_rows("upload_files"),
         "upload_runtime": metadata.get("upload_runtime", {}),
         "failed_files": failed_files,
+        "failed_files_total": len(metadata.get("failed_files") or []),
         "retry_available": bool(metadata.get("retry_available")),
         "retry_reason": metadata.get("retry_reason", ""),
         "retry_entry": metadata.get("retry_entry", {}),
         "staging_cleanup": metadata.get("staging_cleanup", {}),
-        "uploaded_files": metadata.get("uploaded_files", []),
-        "verification_failures": metadata.get("verification_failures", []),
+        "uploaded_files": status_rows("uploaded_files"),
+        "verification_failures": status_rows("verification_failures"),
         "progress_log": metadata.get("progress_log", []),
         "performance_metrics": metadata.get("performance_metrics", {}),
         "sync_result": metadata.get("sync_result", {}),
@@ -18561,8 +18705,8 @@ def _serialize_asmr_sync_task_status(task, session_map: Dict[str, dict], *, comp
             "retry_reason": metadata.get("retry_reason", ""),
             "retry_count": metadata.get("retry_count", 0),
             "retry_after": metadata.get("retry_after", ""),
-            "selected_resource_count": metadata.get("selected_resource_count", 0),
-            "selected_resources": metadata.get("selected_resources", []),
+            "selected_resource_count": metadata.get("selected_resource_count") or len(metadata.get("selected_resources") or []),
+            "selected_resources": selected_resources,
             "verify_summary": metadata.get("verify_summary", {}),
             "upload_summary": metadata.get("upload_summary", {}),
             "upload_options": metadata.get("upload_options") or {},
@@ -20228,6 +20372,7 @@ async def asmr_sync_start(request: ASMRSyncStartRequest):
 async def asmr_sync_enhanced_plan(request: ASMRSyncEnhancedPlanRequest):
     """为输入的 RJ 号构建增强下载计划。"""
     from ..core.asmr_resource_service import get_asmr_resource_service
+    from ..core.dlsite_service import get_dlsite_service
 
     if not request.rjcodes:
         raise HTTPException(status_code=400, detail="至少需要一个 RJ 号")
@@ -20264,13 +20409,20 @@ async def asmr_sync_enhanced_plan(request: ASMRSyncEnhancedPlanRequest):
                     filters=filters,
                     refresh=bool(request.refresh),
                 )
-            if request.include_resource_sources:
-                from ..core.resource_source_service import get_resource_source_service
-                plan = await get_resource_source_service().combine_plan(
-                    normalized_rjcode, asmr_builder, refresh=request.refresh,
-                    sheet_plans=sheet_plans)
-            else:
-                plan = await asmr_builder()
+            async def build_plan():
+                if request.include_resource_sources:
+                    from ..core.resource_source_service import get_resource_source_service
+                    return await get_resource_source_service().combine_plan(
+                        normalized_rjcode, asmr_builder, refresh=request.refresh,
+                        sheet_plans=sheet_plans)
+                return await asmr_builder()
+
+            plan, cover_url = await asyncio.gather(
+                build_plan(), get_dlsite_service().get_official_cover_url(normalized_rjcode)
+            )
+            plan["cover_url"] = cover_url
+            for option in plan.get("source_options", []):
+                option["cover_url"] = cover_url
             plans.append(plan)
         except Exception as exc:
             logger.warning("构建增强下载计划失败: %s (%s)", normalized_rjcode, exc)
@@ -22228,7 +22380,25 @@ async def asmr_sync_status(task_ids: str = "", compact: bool = False):
             if str(t.task_metadata.get("session_id") or "").strip()
         }
         session_map = {}
-        if session_ids:
+        if session_ids and compact:
+            def read_session_summaries():
+                with SessionLocal() as db:
+                    rows = db.query(
+                        ASMRDownloadSession.id,
+                        ASMRDownloadSession.local_download_ready,
+                        ASMRDownloadSession.local_download_root,
+                        ASMRDownloadSession.local_downloaded_count,
+                    ).filter(ASMRDownloadSession.id.in_(session_ids)).all()
+                    return {
+                        str(row.id): {
+                            "local_download_ready": bool(row.local_download_ready),
+                            "local_download_root": row.local_download_root or "",
+                            "local_downloaded_count": row.local_downloaded_count or 0,
+                        }
+                        for row in rows
+                    }
+            session_map = await asyncio.to_thread(read_session_summaries)
+        elif session_ids:
             db = SessionLocal()
             try:
                 rows = db.query(ASMRDownloadSession).filter(ASMRDownloadSession.id.in_(list(session_ids))).all()

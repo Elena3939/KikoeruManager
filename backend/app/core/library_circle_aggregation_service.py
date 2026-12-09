@@ -24,6 +24,8 @@ from ..models.database import (
     CircleCatalog,
     CircleWork,
     LibraryIndexEntry,
+    LibraryIndexMutationEffect,
+    LibraryIndexPendingMask,
     LibraryIndexStatus,
     SessionLocal,
     WorkCanonicalLink,
@@ -31,7 +33,7 @@ from ..models.database import (
 )
 from .library_manager import get_library_manager
 from .library_index.snapshot_store import get_snapshot_store
-from .request_performance import measure_stage, request_metrics, timed_stage
+from .request_performance import measure_stage, request_metrics, run_sync_stage, timed_stage
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,7 @@ _RJ_RE = re.compile(r"RJ\d{4,12}", re.IGNORECASE)
 _BRACKETS_RE = re.compile(r"\[([^\[\]]+)\]")
 _CIRCLE_ROOT_PATH = "circle:/"
 _SNAPSHOT_TTL_SECONDS = 300.0
+_MAX_INDEX_DELTA_PATHS = 128
 
 
 @dataclass(slots=True)
@@ -58,6 +61,13 @@ class _CircleVirtualPath:
     work_key: str = ""
     location_index: int = 0
     item_relative_path: str = ""
+
+
+@dataclass(slots=True)
+class _CircleIndexSlice:
+    view: dict[str, Any]
+    masks: frozenset[tuple[str, str]]
+    rows: list[dict[str, Any]]
 
 
 def _normalize_rjcode(value: Any) -> str:
@@ -303,12 +313,15 @@ class LibraryCircleAggregationService:
         sort_by: str = "name",
         sort_order: str = "asc",
         force_refresh: bool = False,
+        _snapshot: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         decoded = _decode_circle_virtual_path(current_path)
         if decoded.type == "unknown":
             return self._empty_browser_payload(current_path=_CIRCLE_ROOT_PATH, page=page, page_size=page_size)
 
-        snapshot = self._get_snapshot(force_refresh=force_refresh)
+        snapshot = _snapshot if _snapshot is not None else await run_sync_stage(
+            "circle_snapshot", self._get_snapshot, force_refresh=force_refresh,
+        )
         if decoded.type == "root":
             groups = self._filter_groups(snapshot["groups"], keyword)
             groups = self._sort_groups(groups, sort_by=sort_by, sort_order=sort_order)
@@ -354,7 +367,9 @@ class LibraryCircleAggregationService:
                 circle_summary=snapshot.get("summary") or {},
             )
 
-        work = self._find_group_work(snapshot, decoded.group_key, decoded.work_key)
+        work = await run_sync_stage(
+            "circle_work", self._find_group_work, snapshot, decoded.group_key, decoded.work_key,
+        )
         if not work:
             return self._empty_browser_payload(
                 current_path=_circle_group_path(decoded.group_key),
@@ -462,12 +477,13 @@ class LibraryCircleAggregationService:
         sort_by: str = "name",
         sort_order: str = "asc",
         force_refresh: bool = False,
+        _snapshot: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         decoded = _decode_circle_virtual_path(current_path)
         if decoded.type == "unknown":
             return self._empty_browser_payload(current_path=_CIRCLE_ROOT_PATH, page=page, page_size=page_size)
 
-        snapshot = self._get_snapshot(force_refresh=force_refresh)
+        snapshot = _snapshot if _snapshot is not None else self._get_snapshot(force_refresh=force_refresh)
         if decoded.type == "root":
             groups = self._filter_groups(snapshot["groups"], keyword)
             groups = self._sort_groups(groups, sort_by=sort_by, sort_order=sort_order)
@@ -532,23 +548,33 @@ class LibraryCircleAggregationService:
             if metrics is not None:
                 metrics["circle_lock_wait_ms"] = round((time.perf_counter() - wait_started) * 1000, 2)
             now = time.monotonic()
-            index_views, view_token = self._load_index_views()
-            cached_payload = self._get_cached_snapshot(
-                now=now,
-                force_refresh=force_refresh,
-                view_token=view_token,
-            )
-            if cached_payload is not None:
+            db = SessionLocal()
+            try:
+                # 版本、遮罩、变更流水和索引行必须来自同一个数据库快照。
+                db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+                index_views, view_token = self._load_index_views(db)
+                cached_payload = self._get_cached_snapshot(
+                    now=now, force_refresh=force_refresh, view_token=view_token,
+                )
+                if cached_payload is not None:
+                    if metrics is not None:
+                        metrics["circle_cache_hit"] = True
+                    return cached_payload
+                previous = self._snapshot_cache
+                reason = ("force" if force_refresh else "cold" if not previous else
+                          "index_version" if previous.get("view_token") != view_token else "ttl")
                 if metrics is not None:
-                    metrics["circle_cache_hit"] = True
-                return cached_payload
-            previous = self._snapshot_cache
-            reason = ("force" if force_refresh else "cold" if not previous else
-                      "index_version" if previous.get("view_token") != view_token else "ttl")
-            if metrics is not None:
-                metrics.update(circle_cache_hit=False, circle_cache_reason=reason, circle_view_token=view_token)
+                    metrics.update(circle_cache_hit=False, circle_cache_reason=reason, circle_view_token=view_token)
+                with measure_stage("circle_index_read_ms"):
+                    slices = self._load_index_slices(db, index_views, force_refresh=force_refresh)
+            finally:
+                db.close()
             with measure_stage("circle_build_ms"):
-                payload = self._build_snapshot(now=now, index_views=index_views, view_token=view_token)
+                payload = self._build_snapshot(
+                    now=now, index_views=index_views, view_token=view_token, slices=slices,
+                )
+            if metrics is not None:
+                metrics["circle_build_ms"] += metrics.get("circle_index_read_ms", 0)
             logger.info("[社团聚合] 快照重建 reason=%s view_token=%s locations=%s stages=%s",
                         reason, view_token, payload["summary"]["folder_count"], request_metrics.get())
             return payload
@@ -574,9 +600,9 @@ class LibraryCircleAggregationService:
         now: float,
         index_views: list[dict[str, Any]],
         view_token: str,
+        slices: dict[str, _CircleIndexSlice],
     ) -> dict[str, Any]:
-        with measure_stage("circle_index_read_ms"):
-            rows = self._load_index_work_rows()
+        rows = [row for item in slices.values() for row in item.rows]
         library_summary_items = self._load_active_library_summary_items()
         path_identities: dict[int, _CircleIdentity] = {}
         metadata_rjcodes: set[str] = set()
@@ -688,6 +714,7 @@ class LibraryCircleAggregationService:
             "expires_at": now + _SNAPSHOT_TTL_SECONDS,
             "view_token": view_token,
             "payload": payload,
+            "index_slices": slices,
         }
         if metrics is not None:
             metrics["circle_aggregate_ms"] = round((time.perf_counter() - aggregate_started) * 1000, 2)
@@ -695,17 +722,19 @@ class LibraryCircleAggregationService:
         return payload
 
     @staticmethod
-    def _load_index_views() -> tuple[list[dict[str, Any]], str]:
+    def _load_index_views(db=None) -> tuple[list[dict[str, Any]], str]:
         manager = get_library_manager()
         active_libraries = {
-            str(library.id): str(library.type or "")
+            str(library.id): (str(library.type or ""), str(library.name or ""))
             for library in manager._active_libraries()
             if str(library.id or "")
         }
         active_ids = sorted(active_libraries)
         if not active_ids:
             return [], ""
-        db = SessionLocal()
+        owns_session = db is None
+        if owns_session:
+            db = SessionLocal()
         try:
             rows = db.query(LibraryIndexStatus).filter(
                 LibraryIndexStatus.library_id.in_(active_ids)
@@ -714,20 +743,25 @@ class LibraryCircleAggregationService:
             views = []
             for library_id in active_ids:
                 row = by_id.get(library_id)
+                library_type, library_name = active_libraries[library_id]
                 views.append({
                     "library_id": library_id,
+                    "library_name": library_name,
+                    "library_type": library_type,
                     "index_generation": (
                         int(getattr(row, "active_generation", 1) or 1)
-                        if active_libraries[library_id] == "local"
+                        if library_type == "local"
                         else None
                     ),
                     "accepted_seq": int(getattr(row, "accepted_seq", 0) or 0),
                     "materialized_seq": int(getattr(row, "materialized_seq", 0) or 0),
                     "view_revision": int(getattr(row, "view_revision", 0) or 0),
+                    "unscoped_view_revision": int(getattr(row, "unscoped_view_revision", 0) or 0),
                     "state_revision": int(getattr(row, "state_revision", 0) or 0),
                 })
         finally:
-            db.close()
+            if owns_session:
+                db.close()
         token = "|".join(
             f"{item['library_id']}:{item['index_generation']}:{item['view_revision']}"
             for item in views
@@ -1294,16 +1328,105 @@ class LibraryCircleAggregationService:
             item["library_id"].casefold(),
         ))
 
-    def _load_index_work_rows(self) -> list[dict[str, Any]]:
+    def _load_index_slices(self, db, index_views, *, force_refresh):
+        previous = {} if force_refresh else self._snapshot_cache.get("index_slices", {})
+        slices = {}
+        full = []
+        scoped_reads = 0
+        reused = 0
+        for view in index_views:
+            library_id = view["library_id"]
+            old = previous.get(library_id)
+            if old and all(old.view[key] == view[key] for key in (
+                "view_revision", "index_generation", "library_name", "library_type",
+            )):
+                slices[library_id] = old
+                reused += 1
+                continue
+            mask = LibraryIndexPendingMask
+            masks = frozenset(db.query(mask.relative_path, mask.scope).filter(mask.library_id == library_id))
+            scopes = self._index_delta_paths(db, old, view, masks)
+            if scopes is None:
+                full.append((library_id, view, masks))
+                continue
+            if not scopes:
+                slices[library_id] = _CircleIndexSlice(view, masks, old.rows)
+                continue
+            roots, ancestors = scopes
+            replaced = [
+                row for row in old.rows
+                if (path := _normalize_path(row["relative_path"])) not in ancestors
+                and not any(path == root or path.startswith(root + "/") for root in roots)
+            ]
+            changed = self._load_index_work_rows(db=db, library_ids=[library_id], scopes=scopes)
+            slices[library_id] = _CircleIndexSlice(view, masks, replaced + changed)
+            scoped_reads += 1
+        if full:
+            rows_by_library = {library_id: [] for library_id, _, _ in full}
+            for row in self._load_index_work_rows(db=db, library_ids=list(rows_by_library)):
+                rows_by_library[row["library_id"]].append(row)
+            for library_id, view, masks in full:
+                slices[library_id] = _CircleIndexSlice(view, masks, rows_by_library[library_id])
+        metrics = request_metrics.get()
+        if metrics is not None:
+            metrics.update(circle_full_libraries=len(full), circle_scoped_libraries=scoped_reads,
+                           circle_reused_libraries=reused)
+        return {view["library_id"]: slices[view["library_id"]] for view in index_views}
+
+    @staticmethod
+    def _index_delta_paths(db, old, view, masks):
+        if old is None or any(old.view[key] != view[key] for key in (
+            "index_generation", "library_name", "library_type",
+        )) or (
+            view["unscoped_view_revision"] > old.view["view_revision"]
+        ) or view["view_revision"] <= old.view["view_revision"]:
+            return None
+
+        before, after = old.view["materialized_seq"], view["materialized_seq"]
+        if after < before or after - before > _MAX_INDEX_DELTA_PATHS:
+            return None
+
+        # 精确遮罩也可能让原本被作品根压住的同 RJ 子目录变成可见位置。
+        paths = {path for path, _ in old.masks.symmetric_difference(masks)}
+        if after > before:
+            effect = LibraryIndexMutationEffect
+            effects = db.query(effect.seq, effect.relative_path, effect.target_library_id, effect.target_path).filter(
+                effect.library_id == view["library_id"], effect.seq > before, effect.seq <= after,
+            ).limit(_MAX_INDEX_DELTA_PATHS + 1).all()
+            if len(effects) > _MAX_INDEX_DELTA_PATHS or len({row.seq for row in effects}) != after - before:
+                return None
+            for row in effects:
+                paths.add(row.relative_path)
+                if row.target_path is not None and row.target_library_id in (None, "", view["library_id"]):
+                    paths.add(row.target_path)
+        if not paths:
+            return ()
+        paths = {_normalize_path(path) for path in paths}
+        if "" in paths or len(paths) > _MAX_INDEX_DELTA_PATHS:
+            return None
+
+        roots = set()
+        ancestors = set()
+        for path in sorted(paths, key=lambda path: path.count("/")):
+            parts = path.split("/")
+            parents = {"/".join(parts[:depth]) for depth in range(len(parts))}
+            if not parents & roots:
+                roots.add(path)
+                ancestors.update(parents)
+        return (roots, ancestors) if len(ancestors | roots) <= _MAX_INDEX_DELTA_PATHS else None
+
+    def _load_index_work_rows(self, *, db=None, library_ids=None, scopes=None) -> list[dict[str, Any]]:
         manager = get_library_manager()
         active_libraries = manager._active_libraries()
         library_by_id = {library.id: library for library in active_libraries}
-        active_ids = list(library_by_id.keys())
+        active_ids = list(library_by_id) if library_ids is None else library_ids
         if not active_ids:
             return []
 
         rows: list[dict[str, Any]] = []
-        db = SessionLocal()
+        owns_session = db is None
+        if owns_session:
+            db = SessionLocal()
         try:
             store = get_snapshot_store()
             query = store.apply_active_view(
@@ -1320,6 +1443,13 @@ class LibraryCircleAggregationService:
                 ),
                 library_ids=active_ids,
             )
+            if scopes is not None:
+                roots, ancestors = scopes
+                path = LibraryIndexEntry.relative_path
+                query = query.filter(or_(
+                    path.in_(ancestors | roots),
+                    *(path.startswith(root + "/", autoescape=True) for root in sorted(roots)),
+                ))
             query = (
                 query
                 .filter(
@@ -1372,7 +1502,8 @@ class LibraryCircleAggregationService:
                     "modified_time": _safe_int(entry.mtime) or None,
                 })
         finally:
-            db.close()
+            if owns_session:
+                db.close()
         return rows
 
     def _load_circle_identities(self, rjcodes: Iterable[str]) -> dict[str, _CircleIdentity]:

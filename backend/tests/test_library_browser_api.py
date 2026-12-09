@@ -631,6 +631,7 @@ def test_local_inventory_reads_prefer_usable_index_snapshot(monkeypatch, tmp_pat
     ]
 
     ledger_effects.clear()
+    monkeypatch.setattr(manager, "_enqueue_index_delete_many", manager._flush_index_delete_many_now)
     delete_result = manager._local_delete(library, str(circle_dir / "cover.jpg"), confirmed=True)
     assert delete_result["message"] == "删除成功"
     assert ledger_effects == [{
@@ -1053,6 +1054,10 @@ def test_search_files_via_index_supports_name_search_and_current_scope(monkeypat
 
 
 def test_local_batch_rename_keeps_request_index_and_remaps_child_paths(monkeypatch, tmp_path):
+    def reject_snapshot(_path):
+        pytest.fail("本地目录改名不应扫描整棵目录")
+
+    monkeypatch.setattr("app.core.staged_file_move.snapshot", reject_snapshot)
     library_root = tmp_path / "library"
     parent = library_root / "old"
     parent.mkdir(parents=True)
@@ -1318,6 +1323,27 @@ def test_notify_index_move_batch_filters_workbench_subtitles_but_indexes_audio(m
             },
         },
     ]
+
+
+def test_partial_merge_records_only_moved_children(tmp_path):
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "conflict.wav").write_bytes(b"source")
+    (target / "conflict.wav").write_bytes(b"target")
+    (source / "track.wav").write_bytes(b"track")
+    manager = object.__new__(library_manager_module.LibraryManager)
+    result = manager._merge_local_directory_into(str(source), str(target), "skip")
+    assert result["moved"] == [{
+        "source": str(source / "track.wav"),
+        "destination": str(target / "track.wav"),
+        "is_directory": False,
+    }]
+    assert result["removed_dirs"] == []
+    assert (source / "conflict.wav").read_bytes() == b"source"
+    assert (target / "conflict.wav").read_bytes() == b"target"
+    assert (target / "track.wav").read_bytes() == b"track"
 
 
 def test_local_move_preview_allows_same_name_folder_merge(monkeypatch, tmp_path):
@@ -2412,11 +2438,10 @@ def test_local_api_rename_commits_mutation_fence(monkeypatch, tmp_path, api_rena
     }]
     assert captured["finalize"]["actual_effects_by_library"][library.id] == [
         {
-            "kind": "move",
+            "kind": "reconcile",
             "relative_path": source.name,
             "scope": "subtree",
-            "target_library_id": library.id,
-            "target_path": "[目标社团][RJ01572763]",
+            "payload": {"rename_source": True},
         },
         {
             "kind": "reconcile",
@@ -2804,9 +2829,17 @@ def test_local_batch_api_rename_fence_contains_only_successful_items(monkeypatch
     effects = captured["finalize"]["actual_effects_by_library"][library.id]
     assert len(effects) == 2
     assert effects[0]["relative_path"] == first.name
-    assert effects[0]["kind"] == "move"
+    assert effects[0]["kind"] == "reconcile"
+    assert effects[0]["payload"] == {"rename_source": True}
     assert effects[1]["kind"] == "reconcile"
     assert all(second.name not in str(effect) for effect in effects)
+    planned = captured["prepare"]["effects_by_library"][library.id]
+    assert routes_module._stored_mutation_replay_response(
+        {"kind": "batch_api_rename", "state": "committed", "actual_result": {"success_count": 1},
+         "planned_scopes": [{"library_id": library.id, **effect} for effect in planned]},
+        expected_kind="batch_api_rename",
+        expected_sources={library.id: {first.name, second.name}},
+    ) == {"success_count": 1}
     synced = api_rename_problem_sync.call_args.args[0]
     assert len(synced) == 1
     assert synced[0]["library_id"] == library.id
@@ -2814,13 +2847,13 @@ def test_local_batch_api_rename_fence_contains_only_successful_items(monkeypatch
     assert synced[0]["success"] is True
 
 
-def test_index_replace_many_records_one_ledger_envelope(monkeypatch):
+def test_index_replace_many_records_one_ledger_envelope(monkeypatch, tmp_path):
     manager = object.__new__(library_manager_module.LibraryManager)
     library = library_manager_module.LibraryDefinition(
         id="local-library",
         name="本地库存",
         type="local",
-        path="/library",
+        path=str(tmp_path),
     )
     captured = {}
 
@@ -2838,13 +2871,13 @@ def test_index_replace_many_records_one_ledger_envelope(monkeypatch):
 
     monkeypatch.setattr(library_index_module, "get_library_index_mutation_service", lambda: FakeMutationService())
 
-    assert manager._enqueue_index_replace_subtree_many(
-        library,
-        [f"/library/work-{index}" for index in range(200)],
-    ) is True
+    manager._run_index_replace_flush(None, {
+        "library": library,
+        "paths": [str(tmp_path / f"work-{index}") for index in range(200)],
+    })
 
     effects = captured["prepare"]["effects_by_library"]["local-library"]
     assert len(effects) == 200
-    assert all(effect["kind"] == "reconcile" for effect in effects)
+    assert all(effect["kind"] == "replace" and effect["scope"] == "subtree" for effect in effects)
     assert captured["filesystem_started"] == "replace-operation"
     assert captured["finalize"]["actual_result"]["path_count"] == 200

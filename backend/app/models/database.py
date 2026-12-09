@@ -175,6 +175,13 @@ class CircleCompletionWorkState(Base):
     fingerprint = Column(String(64), nullable=False)
 
 
+class CircleCompletionRetiredGeneration(Base):
+    """已退出当前代和上一代的发布快照。"""
+    __tablename__ = "circle_completion_retired_generations"
+    circle_id = Column(String(120), primary_key=True)
+    generation = Column(String(36), primary_key=True)
+
+
 class CircleCompletionWorkAlias(Base):
     __tablename__ = "circle_completion_work_aliases"
     circle_id = Column(String(120), primary_key=True)
@@ -310,6 +317,15 @@ class InputScanRun(Base):
     created_at = Column(DateTime, nullable=False, default=get_local_now)
     updated_at = Column(DateTime, nullable=False, default=get_local_now)
     __table_args__ = (Index("ix_input_scan_runs_status_updated", "scan_status", "updated_at"),)
+
+
+class InputScanOutcomeState(Base):
+    """任务树的失效序号和最近一次聚合结果。"""
+    __tablename__ = "input_scan_outcome_states"
+    scan_id = Column(String(36), ForeignKey("input_scan_runs.id", ondelete="CASCADE"), primary_key=True)
+    version = Column(BigInteger, nullable=False)
+    applied_version = Column(BigInteger)
+    outcomes = Column(JSON)
 
 
 class InputScanCandidate(Base):
@@ -2099,6 +2115,7 @@ class LibraryIndexStatus(Base):
     materialized_seq = Column(BigInteger, nullable=False, default=0)
     state_revision = Column(BigInteger, nullable=False, default=0)
     view_revision = Column(BigInteger, nullable=False, default=0)
+    unscoped_view_revision = Column(BigInteger, nullable=False, default=0, server_default=text("0"))
     active_generation = Column(Integer, nullable=False, default=1)
     building_generation = Column(Integer)
     catchup_state = Column(String(24), nullable=False, default='idle')
@@ -4722,6 +4739,8 @@ def _migrate_compat_schema(conn) -> None:
     conn.execute(text("ALTER TABLE dlsite_bonus_probe_dates ADD COLUMN IF NOT EXISTS edition_assignment JSON"))
     from ..core.circle_completion_changes import install_change_capture
     install_change_capture(conn)
+    from ..core.circle_completion_retirement import install_retirement_capture
+    install_retirement_capture(conn)
     # ``Base.metadata.create_all`` 只覆盖新部署。这里同时照顾没有先跑 Alembic
     # 的既有 PostgreSQL 部署，避免延后归档队列在重启后丢失恢复能力。
     conn.execute(text("""
@@ -4752,6 +4771,8 @@ def _migrate_compat_schema(conn) -> None:
         "CREATE INDEX IF NOT EXISTS idx_deferred_archive_jobs_task ON deferred_archive_jobs(task_id)",
     ):
         conn.execute(text(sql))
+    from ..core.input_scan_outcome_schema import install_outcome_capture
+    install_outcome_capture(conn)
     existing_tables = _existing_tables(conn, (
         "tasks",
         "processed_archives",
@@ -4769,6 +4790,11 @@ def _migrate_compat_schema(conn) -> None:
         "work_metadata",
         "task_center_items",
     ))
+    if "library_index_status" in existing_tables:
+        conn.execute(text(
+            "ALTER TABLE library_index_status "
+            "ADD COLUMN IF NOT EXISTS unscoped_view_revision BIGINT NOT NULL DEFAULT 0"
+        ))
     if "task_center_items" in existing_tables:
         conn.execute(text("ALTER TABLE task_center_items ADD COLUMN IF NOT EXISTS list_projection JSONB"))
         from ..core.task_center_list_projection import backfill_list_projections

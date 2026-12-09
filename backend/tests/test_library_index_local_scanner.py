@@ -31,3 +31,16 @@ def test_local_scanner_indexes_underscore_files_and_counts_their_size(tmp_path) 
     assert "RJ01476998/.DS_Store" not in by_path
     assert by_path["RJ01476998"].file_count == 2
     assert by_path["RJ01476998"].size == len(b"underscore-resource") + len(b"normal")
+
+
+def test_local_scanner_ignores_move_artifacts_but_keeps_similar_names(tmp_path) -> None:
+    token = "1234567890abcdef1234567890abcdef"
+    staged = tmp_path / f"RJ01476998.kikoerumanager-move-{token}.part"
+    backup = tmp_path / f"RJ01476998.kikoerumanager-backup-{token}"
+    for path in (staged, backup):
+        path.mkdir()
+        (path / "file.txt").touch()
+    legitimate = f"RJ01476998.kikoerumanager-move-{token}.part.txt"
+    (tmp_path / legitimate).touch()
+    entries = LocalScanner().scan("local-library", str(tmp_path))
+    assert {entry.relative_path for entry in entries if entry.relative_path} == {legitimate}

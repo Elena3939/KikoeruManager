@@ -71,6 +71,7 @@ const STATUS_LABELS = {
   idle: '索引未建',
   syncing: '正在同步',
   catching_up: '后台追赶',
+  blocked: '追赶阻塞',
   rebuilding: '正在重建',
   ready: '索引就绪',
   error: '索引出错',
@@ -80,6 +81,7 @@ const STATUS_CLASSES = {
   idle: 'lib-index-chip-idle',
   syncing: 'lib-index-chip-syncing',
   catching_up: 'lib-index-chip-syncing',
+  blocked: 'lib-index-chip-error',
   rebuilding: 'lib-index-chip-syncing',
   ready: 'lib-index-chip-ready',
   error: 'lib-index-chip-error',
@@ -89,6 +91,7 @@ const status = computed(() => indexStateStore.statusFor(libraryId.value))
 
 const statusName = computed(() => {
   const snapshot = status.value || {}
+  if (snapshot.blocked_seq != null) return 'blocked'
   const acceptedSeq = Number(snapshot.accepted_seq || 0)
   const materializedSeq = Number(snapshot.materialized_seq || 0)
   const raw = snapshot.building_generation
@@ -132,6 +135,7 @@ const tooltip = computed(() => {
   if (!raw) return '索引尚未建立，建议手动触发重建以获得 ms 级 RJ 搜索'
   const parts = []
   parts.push(`状态：${STATUS_LABELS[statusName.value]}`)
+  if (raw.blocked_seq != null) parts.push(`阻塞批次：#${raw.blocked_seq}`)
   if (raw.total_entries) parts.push(`已索引 ${raw.total_entries} 项`)
   if (raw.last_full_scan_at) {
     const scanned = new Date(Number(raw.last_full_scan_at))

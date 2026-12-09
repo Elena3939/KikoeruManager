@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import shutil
-from .fs_utils import move_path_replacing_sync, move_path_sync, run_file_operation_async
+from .fs_utils import move_path_replacing_sync, move_path_sync, rename_entry_noreplace, run_file_operation_async
 import stat
 import threading
 import time
@@ -3390,6 +3390,11 @@ class LibraryManager:
 
     def _run_index_replace_flush(self, service, entry: dict[str, Any]) -> None:
         library: LibraryDefinition = entry["library"]
+        if self._library_uses_inventory_index(library):
+            self._record_index_reconcile_many(
+                library, entry.get("paths") or [], kind="replace", source="self_mutation_replace",
+            )
+            return
         if not service.is_ready(library.id):
             return
         paths = self._compress_index_absolute_paths(library, entry.get("paths") or [])
@@ -4366,6 +4371,11 @@ class LibraryManager:
         }
         return data
 
+    @staticmethod
+    def _has_live_directory_change(service, library_id: str, parent: str) -> bool:
+        check = getattr(service, "has_live_directory_change", None)
+        return bool(check and check(library_id, parent))
+
     def _list_files_via_index(
         self,
         library: LibraryDefinition,
@@ -4387,6 +4397,11 @@ class LibraryManager:
 
             normalized_sort_by = self._normalize_library_sort_by(sort_by)
             service = get_library_index_service()
+            if library.type == "local" and self._has_live_directory_change(service, library.id, parent_path):
+                return self._list_local_files(
+                    library, page, page_size, "", current_path, sort_by, sort_order,
+                    force_refresh=True, publish_index_repairs=False,
+                )
             if not self._index_has_usable_snapshot(service, library.id):
                 if library.type == "local":
                     return None
@@ -4749,7 +4764,18 @@ class LibraryManager:
                 and not service.has_library_entries(library.id)
             ):
                 return None
-            if is_rj_keyword:
+            live_entries = None
+            live_search = getattr(service, "search_live_entries", None)
+            if library.type == "local" and live_search is not None:
+                relative_search = self._index_parent_path_for_target(library, search_root)
+                if relative_search is not None:
+                    live_entries = live_search(
+                        library.id, os.path.abspath(library.root_path), relative_search,
+                        normalized_keyword, exact=search_exact, entry_type=entry_type,
+                    )
+            if live_entries is not None:
+                entries = live_entries
+            elif is_rj_keyword:
                 entries = service.find_by_rjcode(
                     normalized_keyword.upper(),
                     library.id,
@@ -4813,6 +4839,8 @@ class LibraryManager:
                 items = self._sort_remote_page_items(items, sort_by, sort_order)
             else:
                 items = self._sort_local_items(items, sort_by, sort_order)
+            if live_entries is not None:
+                items = items[:LIBRARY_SEARCH_RESULT_LIMIT]
             total = len(items)
             start = max(0, (page - 1) * page_size)
             end = start + page_size
@@ -5393,6 +5421,7 @@ class LibraryManager:
         sort_order: str,
         force_refresh: bool = False,
         page_cursor: Optional[str] = None,
+        publish_index_repairs: bool = True,
     ) -> dict[str, Any]:
         browse_root = os.path.abspath(library.browse_root_path or library.root_path)
         target_path = os.path.abspath(current_path or browse_root)
@@ -5455,7 +5484,9 @@ class LibraryManager:
 
         # 列表行以磁盘当前层为事实源；索引只叠加目录大小/数量等摘要。
         # 索引缺失或旧了只排后台修补，绝不在列表请求里递归 os.walk。
-        index_service = self._index_service_for_local_size_overlay(library)
+        index_service = (
+            self._index_service_for_local_size_overlay(library) if publish_index_repairs else None
+        )
         repair_paths: list[str] = []
         entries_with_index: list[tuple[dict[str, Any], Optional[Any]]] = []
 
@@ -6436,8 +6467,9 @@ class LibraryManager:
     ) -> dict[str, Any]:
         self._assert_local_path_in_library(library, path)
         parent_dir = os.path.dirname(path)
+        new_name = self._validate_remote_new_name(new_name)
         new_path = os.path.join(parent_dir, new_name)
-        move_path_sync(path, new_path)
+        rename_entry_noreplace(path, new_path)
         # 文件夹改名后 keyword→matches 里旧 path 不再有效
         self._invalidate_local_browse_caches(library.id)
         index_mutation = None
@@ -6554,8 +6586,9 @@ class LibraryManager:
             try:
                 self._assert_local_path_in_library(library, path)
                 parent_dir = os.path.dirname(path)
+                new_name = self._validate_remote_new_name(new_name)
                 new_path = os.path.join(parent_dir, new_name)
-                move_path_sync(path, new_path)
+                rename_entry_noreplace(path, new_path)
                 results.append({"index": request_index, "path": path, "source_path": source_path, "new_name": new_name, "new_path": new_path})
                 success_count += 1
                 moved_index_items.append({"source": path, "destination": new_path})
@@ -6940,7 +6973,11 @@ class LibraryManager:
         if target_relative is None:
             raise PermissionError("只能浏览当前库存根目录内的文件夹")
         browse_relative = self._index_parent_path_for_target(library, browse_root) or ""
-        if target_relative:
+        target_live = self._has_live_directory_change(service, library.id, target_relative)
+        if target_live:
+            if not os.path.isdir(target_path):
+                raise FileNotFoundError("目标文件夹不存在")
+        elif target_relative:
             target_entry = service.get_entry(library.id, target_relative)
             if not target_entry or target_entry.entry_type != "dir":
                 return None
@@ -7007,6 +7044,21 @@ class LibraryManager:
         current_folders: list[dict[str, Any]] = []
         for relative_parent in relative_parents:
             is_current = relative_parent == target_relative
+            if (is_current and target_live) or (
+                not is_current and self._has_live_directory_change(service, library.id, relative_parent)
+            ):
+                parent_absolute = absolute_parent(relative_parent)
+                mapped = self._list_local_folders_only(
+                    library, parent_absolute, include_files=is_current and include_files,
+                    publish_index_repairs=False,
+                )["folders"]
+                if is_current:
+                    current_folders = mapped
+                tree_children.append({
+                    "path": parent_absolute, "relative_path": relative_parent,
+                    "folders": [item for item in mapped if item.get("is_directory")],
+                })
+                continue
             payload = service.list_children_page(
                 library.id,
                 relative_parent,
@@ -7072,6 +7124,7 @@ class LibraryManager:
         compute_size: bool = False,
         compute_size_cap: int = 256,
         include_files: bool = False,
+        publish_index_repairs: bool = True,
     ) -> dict[str, Any]:
         browse_root = os.path.abspath(library.browse_root_path or library.root_path)
         target_path = os.path.abspath(path) if path else browse_root
@@ -7095,7 +7148,9 @@ class LibraryManager:
             empty_payload["current_path"] = target_path
             return empty_payload
 
-        index_service = self._index_service_for_local_size_overlay(library)
+        index_service = (
+            self._index_service_for_local_size_overlay(library) if publish_index_repairs else None
+        )
         repair_paths: list[str] = []
         folders: list[dict[str, Any]] = []
         try:
@@ -7472,6 +7527,12 @@ class LibraryManager:
         target_parent_relative = self._index_parent_path_for_target(target_library, target_dir)
         if target_parent_relative is None:
             return None
+        if self._has_live_directory_change(target_service, target_library.id, target_parent_relative):
+            return None
+        for path in paths:
+            relative = self._index_parent_path_for_target(source_library, os.path.abspath(path))
+            if relative is not None and self._has_live_directory_change(source_service, source_library.id, relative):
+                return None
         if target_parent_relative:
             target_parent_entry = target_service.get_entry(target_library.id, target_parent_relative)
             if not target_parent_entry or target_parent_entry.entry_type != "dir":
@@ -7773,12 +7834,16 @@ class LibraryManager:
     ) -> dict[str, Any]:
         skipped: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
+        moved: list[dict[str, Any]] = []
+        removed_dirs: list[str] = []
 
         try:
             names = os.listdir(source_dir)
         except OSError as exc:
             return {
                 "removed_source": False,
+                "moved": moved,
+                "removed_dirs": removed_dirs,
                 "skipped": skipped,
                 "failed": [{"path": source_dir, "name": os.path.basename(source_dir), "error": str(exc)}],
             }
@@ -7797,6 +7862,8 @@ class LibraryManager:
                         )
                         skipped.extend(child_result.get("skipped") or [])
                         failed.extend(child_result.get("failed") or [])
+                        moved.extend(child_result.get("moved") or [])
+                        removed_dirs.extend(child_result.get("removed_dirs") or [])
                         continue
                     if conflict_strategy == "skip":
                         skipped.append({
@@ -7807,11 +7874,12 @@ class LibraryManager:
                         continue
                     if conflict_strategy == "overwrite":
                         move_path_replacing_sync(source_child, dest_child)
-                        continue
                     else:
                         dest_child = self._unique_local_destination_path(dest_dir, name, source_is_dir)
-
-                move_path_sync(source_child, dest_child)
+                        move_path_sync(source_child, dest_child)
+                else:
+                    move_path_sync(source_child, dest_child)
+                moved.append({"source": source_child, "destination": dest_child, "is_directory": source_is_dir})
             except Exception as exc:
                 failed.append({"path": source_child, "name": name, "error": str(exc)})
 
@@ -7820,11 +7888,14 @@ class LibraryManager:
             if not os.listdir(source_dir):
                 os.rmdir(source_dir)
                 removed_source = True
+                removed_dirs.append(source_dir)
         except OSError:
             removed_source = False
 
         return {
             "removed_source": removed_source,
+            "moved": moved,
+            "removed_dirs": removed_dirs,
             "skipped": skipped,
             "failed": failed,
         }
@@ -7860,6 +7931,9 @@ class LibraryManager:
         failed: list[dict[str, Any]] = []
         moved_index_items: list[dict[str, str]] = []
         deleted_index_paths: list[str] = []
+        actual_moves: list[dict[str, Any]] = []
+        actual_removals: list[str] = []
+        changed_merges: list[dict[str, str]] = []
         replace_index_paths: dict[str, tuple[LibraryDefinition, set[str]]] = {}
         index_mutations: list[dict[str, Any]] = []
 
@@ -7897,6 +7971,10 @@ class LibraryManager:
                         merge_result = self._merge_local_directory_into(path, dest_path, conflict_strategy)
                         skipped.extend(merge_result.get("skipped") or [])
                         failed.extend(merge_result.get("failed") or [])
+                        actual_moves.extend(merge_result["moved"])
+                        actual_removals.extend(merge_result["removed_dirs"])
+                        if merge_result["moved"] or merge_result["removed_dirs"]:
+                            changed_merges.append({"source": path, "destination": dest_path})
                         queue_replace_index(target_library, dest_path)
                         if merge_result.get("removed_source"):
                             record_delta(source_library, path, -1)
@@ -7925,6 +8003,7 @@ class LibraryManager:
                     record_delta(source_library, path, -1)
                     record_delta(target_library, dest_path, 1)
                 moved_index_items.append({"source": path, "destination": dest_path})
+                actual_moves.append({"source": path, "destination": dest_path, "is_directory": is_dir})
                 success.append({
                     "source": path,
                     "destination": dest_path,
@@ -7987,6 +8066,10 @@ class LibraryManager:
             "target_path": target_dir,
             "target_library_id": target_library.id,
         }
+        if skip_index_mutation:
+            result["actual_moves"] = actual_moves
+            result["actual_removals"] = actual_removals
+            result["changed_merges"] = changed_merges
         if index_mutations:
             all_fences = [
                 fence
@@ -8608,47 +8691,32 @@ class LibraryManager:
             for relative_path, action in (decisions or {}).items()
         }
 
-        await self._upload_directory_to_synology(client, source_dir, stage_path)
+        from .merge_plan import safe_relative
 
-        for item in compare_items:
-            relative_path = str(item.get("relative_path") or "")
-            if not relative_path:
-                continue
-            decision = normalized_decisions.get(relative_path)
-            item_type = str(item.get("type") or "")
-            if item_type == "dir":
+        try:
+            await self._ensure_remote_directory(client, stage_path)
+            created = {stage_path}
+            for item in compare_items:
+                if item.get("type") != "file":
+                    continue
+                relative = safe_relative(item["relative_path"])
+                decision = normalized_decisions[relative]
                 if decision == "delete":
                     continue
-                if str(item.get("status") or "") == "old_only":
-                    await self._ensure_remote_directory(client, str(PurePosixPath(stage_path) / relative_path))
-                continue
+                remote_dir = str(PurePosixPath(stage_path) / PurePosixPath(relative).parent)
+                if remote_dir not in created:
+                    await self._ensure_remote_directory(client, remote_dir)
+                    created.add(remote_dir)
+                if decision == "use_old":
+                    await client.copy(item["old_path"], remote_dir, overwrite=False)
+                else:
+                    source_relative = safe_relative(item.get("new_relative_path", relative))
+                    local_path = os.path.join(source_dir, *source_relative.split("/"))
+                    if not os.path.isfile(local_path):
+                        raise ValueError("选中的新包文件已不存在，请刷新差异")
+                    await client.upload_file(remote_dir, local_path, remote_name=PurePosixPath(relative).name)
 
-            if item_type != "file":
-                continue
-
-            old_path = str(item.get("old_path") or "")
-            new_path = str(item.get("new_path") or "")
-            if decision == "delete":
-                stage_file = self._normalize_remote_path(str(PurePosixPath(stage_path) / relative_path))
-                try:
-                    await client.delete(stage_file)
-                except Exception:
-                    pass
-                continue
-            if decision == "use_old" and old_path:
-                remote_dir = self._normalize_remote_path(str(PurePosixPath(stage_path) / PurePosixPath(relative_path).parent))
-                await self._ensure_remote_directory(client, remote_dir)
-                await client.copy(old_path, remote_dir, overwrite=True)
-                continue
-            if decision == "use_new" and not new_path:
-                stage_file = self._normalize_remote_path(str(PurePosixPath(stage_path) / relative_path))
-                try:
-                    await client.delete(stage_file)
-                except Exception:
-                    pass
-
-        target_exists = await self._remote_path_exists(client, target)
-        try:
+            target_exists = await self._remote_path_exists(client, target)
             if target_exists:
                 await self._retry_remote_rename(client, target, backup_name)
             try:
@@ -10514,6 +10582,13 @@ class LibraryManager:
         target_path = path
         if not target_path:
             target_path = library.browse_root_path or library.root_path or ("/" if library.type == "synology_filestation" else "")
+        if library.type == "local":
+            service = self._index_service_if_ready(library)
+            parent = self._index_parent_path_for_target(library, os.path.abspath(target_path))
+            if parent is not None and self._has_live_directory_change(service, library.id, parent):
+                return self._list_local_folders_only(
+                    library, target_path, include_files=include_files, publish_index_repairs=False,
+                )
         indexed = self._folder_contents_via_index(library, target_path, recursive=False)
         if indexed is None:
             return None
