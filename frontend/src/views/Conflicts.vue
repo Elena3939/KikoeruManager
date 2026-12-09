@@ -867,7 +867,6 @@ const mergeConflictId = ref('')
 const mergePreview = ref(null)
 const mergeTargetCandidates = ref([])
 const mergeDecisions = ref({})
-const mergePreviewCache = reactive({})
 const mergeDecisionCache = reactive({})
 // 合并预览异步 job 实时进度：来自 GET /api/conflicts/{id}/preview-job/{job_id}，
 // loading 卡片直接渲染 stage_label / message / percent，不再靠前端计时器估算。
@@ -2178,8 +2177,6 @@ async function restoreBackgroundMergePreview() {
 }
 
 async function getMergePreview(conflict, forceRefresh = false, onProgress = null, runToken = mergePreviewRunToken, mergeTarget = null) {
-  let preview = mergePreviewCache[conflict.id]
-  if (preview && !forceRefresh) return preview
   // 后端 POST /preview 在 action=MERGE 时立即返回 {async: true, job_id, status: 'running', ...}，
   // KEEP_NEW 仍然同步返回 preview。这里兼容两种返回：
   // - 老 sync 路径：直接拿 preview 缓存
@@ -2197,10 +2194,9 @@ async function getMergePreview(conflict, forceRefresh = false, onProgress = null
   }
   if (!initial?.async || !initial?.job_id) {
     // 兼容老接口（或后端未启用 async）：当成完整 preview 处理
-    preview = initial
-    mergePreviewCache[conflict.id] = preview
-    return preview
+    return initial
   }
+  if (initial.status === 'completed' && initial.result) return initial.result
   // 先把首帧 progress 推给 caller，让弹窗的 loading 卡立刻有内容
   if (runToken !== mergePreviewRunToken) {
     const err = new Error('合并预览已取消')
@@ -2269,11 +2265,9 @@ async function getMergePreview(conflict, forceRefresh = false, onProgress = null
       throw err
     }
     if (snapshot.status === 'completed' && snapshot.result) {
-      preview = snapshot.result
-      mergePreviewCache[conflict.id] = preview
       mergePreviewPollingAbort = null
       mergePreviewJobId.value = ''
-      return preview
+      return snapshot.result
     }
     if (snapshot.status === 'failed') {
       mergePreviewPollingAbort = null
@@ -2936,7 +2930,6 @@ function refreshMergePreview() {
 
 function selectMergeTarget(target) {
   if (!mergeConflict.value) return
-  delete mergePreviewCache[mergeConflict.value.id]
   delete mergeDecisionCache[mergeConflict.value.id]
   return openMergeWorkbench(mergeConflict.value, true, target)
 }
@@ -2970,7 +2963,6 @@ async function submitMerge() {
 function removeConflict(conflictId) {
   conflicts.value = conflicts.value.filter(conflict => conflict.id !== conflictId)
   selectedConflictIds.value = selectedConflictIds.value.filter(id => id !== conflictId)
-  delete mergePreviewCache[conflictId]
   delete mergeDecisionCache[conflictId]
   if (mergeConflictId.value === conflictId) {
     mergeConflictId.value = ''

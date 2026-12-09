@@ -56,8 +56,9 @@ class MergePlan:
         for relative, row in self.files.items():
             if row["root"] != "new":
                 continue
-            before, after = previous[relative], current.get(relative, {})
-            if (before_filter.get(relative) != after or
+            source = row.get("source_relative", relative)
+            before, after = previous[source], current.get(source, {})
+            if (before_filter.get(source) != after or
                     any(before.get(field) != after.get(field) for field in ("mode", "size", "mtime_ns"))):
                 raise ValueError("过滤改变了已选文件，请刷新差异后重新提交")
         for relative, key in self.directories.items():
@@ -86,13 +87,23 @@ def build_plan(new_root, existing_root, items, decisions, source_manifest=None, 
             deleted.append(relative)
             continue
         key = "new" if choice == "use_new" else "old"
-        row = manifests[key].get(relative)
+        source_relative = safe_relative(item.get("new_relative_path", relative)) if key == "new" else relative
+        row = manifests[key].get(source_relative)
         if row is None or not stat.S_ISREG(row["mode"]):
             raise ValueError("已选文件不存在或类型冲突，请刷新差异后重新提交")
-        files[relative] = {"root": key, "size": row["size"]}
+        files[relative] = {"root": key, "size": row["size"], "source_relative": source_relative}
         for parent in PurePosixPath(relative).parents:
             if str(parent) != ".":
                 directories.setdefault(str(parent), key)
+    # 跨目录配对沿用库存落点，移除因此变空的新包包装目录。
+    alias_parents = {str(parent) for item in items if "new_relative_path" in item
+                     for parent in PurePosixPath(item["new_relative_path"]).parents}
+    retained = set(files) | {path for path, key in directories.items()
+                             if key == "old" or path not in alias_parents}
+    used_parents = {str(parent) for path in retained for parent in PurePosixPath(path).parents}
+    for path in alias_parents - used_parents:
+        if directories.get(path) == "new":
+            directories.pop(path)
     if set(files) & set(directories):
         raise ValueError("合并结果存在文件与目录同名冲突，请先处理")
     old_files = {key for key, row in existing_manifest.items() if stat.S_ISREG(row["mode"])}
@@ -135,14 +146,15 @@ def populate_plan(plan, destination, progress=None, register=None):
         for relative, row in plan.files.items():
             _check_scope()
             key = row["root"]
-            source = os.path.join(plan.roots[key], *relative.split("/"))
+            source_relative = row.get("source_relative", relative)
+            source = os.path.join(plan.roots[key], *source_relative.split("/"))
             target = os.path.join(destination, *relative.split("/"))
-            expected = plan.manifests[key][relative]
+            expected = plan.manifests[key][source_relative]
             if identity(source) != expected:
                 raise ValueError("合并来源身份已变化，请刷新差异")
             if operation and key in clone_roots:
                 result = client.request("prepare_multi_member", operation_id=operation, root_id=key,
-                                        source_relative=relative, target_relative=relative, source_identity=expected,
+                                        source_relative=source_relative, target_relative=relative, source_identity=expected,
                                         checkpoint=_check_scope)
                 if identity(target) != result["destination_identity"]:
                     raise RuntimeError("克隆目标身份变化，拒绝提交")

@@ -1,6 +1,8 @@
 import errno
 import logging
 import os
+import re
+import stat
 import shutil
 import tempfile
 import uuid
@@ -33,38 +35,78 @@ class FolderCompareService:
                 if not chunk:
                     return True
 
-    def build_compare_items(self, new_root: str, existing_root: str) -> List[dict[str, Any]]:
-        new_root_path = Path(new_root)
-        existing_root_path = Path(existing_root)
+    def build_compare_items(self, new_root: str, existing_root: str, *, filter_source=False) -> List[dict[str, Any]]:
         source_manifest, existing_manifest = snapshot(new_root), snapshot(existing_root)
-
-        new_map = self._collect_entries(new_root_path)
-        existing_map = self._collect_entries(existing_root_path)
+        new_map = self._manifest_entries(new_root, source_manifest, filter_source)
+        existing_map = self._manifest_entries(existing_root, existing_manifest)
+        aliases = self._relocated_pairs(new_map, existing_map)
 
         compare_items: List[dict[str, Any]] = []
-        all_paths = sorted(set(new_map.keys()) | set(existing_map.keys()))
+        all_paths = sorted((new_map.keys() | existing_map.keys()) - set(aliases.values()), key=self._natural_key)
 
         for relative_path in all_paths:
-            new_entry = new_map.get(relative_path)
-            existing_entry = existing_map.get(relative_path)
-            compare_items.append(self._build_compare_item(relative_path, new_entry, existing_entry))
+            if relative_path in aliases:
+                source = aliases[relative_path]
+                item = self._build_compare_item(relative_path, new_map[source], existing_map[relative_path],
+                                                verified_equal=True)
+                item.update(new_relative_path=source, matched_by="content")
+            else:
+                item = self._build_compare_item(relative_path, new_map.get(relative_path), existing_map.get(relative_path))
+            compare_items.append(item)
 
         if snapshot(new_root) != source_manifest or snapshot(existing_root) != existing_manifest:
             raise ValueError("比较期间目录已变化，请刷新差异")
         return ComparedItems(compare_items, source_manifest, existing_manifest)
+
+    @staticmethod
+    def _natural_key(path):
+        parts = re.split(r"([0-9]+)", path)
+        return tuple(int(part) if index % 2 else part.casefold()
+                     for index, part in enumerate(parts)), path
+
+    @staticmethod
+    def _manifest_entries(root, manifest, filter_source=False):
+        entries = {
+            relative: {"type": "dir" if stat.S_ISDIR(row["mode"]) else "file",
+                       "path": os.path.join(root, *relative.split("/")),
+                       "size": row["size"] if stat.S_ISREG(row["mode"]) else 0,
+                       "mtime": row["mtime_ns"] // 1_000_000_000}
+            for relative, row in manifest.items()
+            if relative and (stat.S_ISREG(row["mode"]) or stat.S_ISDIR(row["mode"]))
+        }
+        if filter_source:
+            from .filter_service import FilterService
+            return FilterService().preview_entries(entries)
+        return entries
+
+    def _relocated_pairs(self, new_map, old_map):
+        # 只配对双方唯一的候选，保留多音轨版本中有歧义的路径。
+        def groups(entries, other):
+            result = {}
+            for path in entries.keys() - other.keys():
+                item = entries[path]
+                if item["type"] == "file":
+                    result.setdefault((path.rsplit("/", 1)[-1], item["size"]), []).append(path)
+            return result
+
+        new_groups, old_groups = groups(new_map, old_map), groups(old_map, new_map)
+        return {old[0]: new[0] for key, new in new_groups.items()
+                if len(new) == 1 and len(old := old_groups.get(key, ())) == 1
+                and self._same_content(new_map[new[0]], old_map[old[0]])}
 
     def build_compare_items_from_listing(
         self,
         new_root: str,
         existing_items: List[dict[str, Any]],
         existing_root: str,
+        *,
+        filter_source=False,
     ) -> List[dict[str, Any]]:
-        new_root_path = Path(new_root)
-        new_map = self._collect_entries(new_root_path)
+        new_map = self._manifest_entries(new_root, snapshot(new_root), filter_source)
         existing_map = self._collect_entries_from_listing(existing_items, existing_root)
 
         compare_items: List[dict[str, Any]] = []
-        all_paths = sorted(set(new_map.keys()) | set(existing_map.keys()))
+        all_paths = sorted(new_map.keys() | existing_map.keys(), key=self._natural_key)
         for relative_path in all_paths:
             new_entry = new_map.get(relative_path)
             existing_entry = existing_map.get(relative_path)
@@ -91,7 +133,7 @@ class FolderCompareService:
                 decisions[relative_path] = "use_old"
             elif status == "modified":
                 decisions[relative_path] = "use_new"
-            elif status == "unchanged":
+            elif status in {"unchanged", "unverified"}:
                 decisions[relative_path] = "use_old"
         return decisions
 
@@ -117,6 +159,7 @@ class FolderCompareService:
             "old_only": 0,
             "modified": 0,
             "unchanged": 0,
+            "unverified": 0,
             "total_files": 0,
             "total_dirs": 0,
         }
@@ -253,7 +296,7 @@ class FolderCompareService:
         return merge_root
 
     def _default_decision_for_status(self, status: str) -> str:
-        if status == "old_only":
+        if status in {"old_only", "unchanged", "unverified"}:
             return "use_old"
         return "use_new"
 
@@ -341,6 +384,7 @@ class FolderCompareService:
         new_entry: Optional[dict[str, Any]],
         existing_entry: Optional[dict[str, Any]],
         allow_exact_compare: bool = True,
+        verified_equal: bool = False,
     ) -> dict[str, Any]:
         item_type = (new_entry or existing_entry or {}).get("type", "file")
         status = "unchanged"
@@ -361,14 +405,13 @@ class FolderCompareService:
                 status = "unchanged"
                 exact_match = True
             else:
-                if allow_exact_compare and new_entry.get("path") and existing_entry.get("path"):
+                if verified_equal:
+                    exact_match = True
+                elif allow_exact_compare and new_entry.get("path") and existing_entry.get("path"):
                     exact_match = self._same_content(new_entry, existing_entry)
-                else:
-                    exact_match = (
-                        int(new_entry.get("size") or 0) == int(existing_entry.get("size") or 0)
-                        and int(new_entry.get("mtime") or 0) == int(existing_entry.get("mtime") or 0)
-                    )
-                status = "unchanged" if exact_match else "modified"
+                status = ("unchanged" if exact_match else "unverified"
+                          if not allow_exact_compare and new_entry["size"] == existing_entry["size"]
+                          else "modified")
 
         return {
             "id": f"{item_type}:{relative_path}",
@@ -382,8 +425,8 @@ class FolderCompareService:
             "old_path": str(existing_entry["path"]) if existing_entry else None,
             "new_size": int(new_entry["size"]) if new_entry else None,
             "old_size": int(existing_entry["size"]) if existing_entry else None,
-            "new_mtime": int(new_entry["mtime"]) if new_entry else None,
-            "old_mtime": int(existing_entry["mtime"]) if existing_entry else None,
+            "new_mtime": new_entry["mtime"] if new_entry else None,
+            "old_mtime": existing_entry["mtime"] if existing_entry else None,
             "compare_basis": "content" if allow_exact_compare else "metadata",
         }
 

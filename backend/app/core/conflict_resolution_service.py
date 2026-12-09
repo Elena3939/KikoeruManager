@@ -337,6 +337,8 @@ class ConflictResolutionService:
     async def _load_existing_remote_items(self, existing: dict[str, Any]) -> Optional[list[dict[str, Any]]]:
         manager = get_library_manager()
         raw_path = str(existing.get("path") or "").strip()
+        if not existing.get("is_remote") and os.path.isdir(raw_path):
+            return None
         if not raw_path:
             return None
 
@@ -363,6 +365,68 @@ class ConflictResolutionService:
                     continue
 
         return None
+
+    async def _compare_merge_listing(self, staged_root, listing, existing, *, filter_source):
+        import hashlib
+        import stat
+        from .staged_file_move import snapshot
+
+        compare = get_folder_compare_service()
+        manifest = await asyncio.to_thread(snapshot, staged_root)
+        items = await asyncio.to_thread(compare.build_compare_items_from_listing,
+                                        staged_root, listing, existing["path"], filter_source=filter_source)
+        manager = get_library_manager()
+        library = manager.get_library_definition(existing["library_id"])
+        client = manager.get_cached_synology_client(library.synology)
+
+        def digest(path):
+            with open(path, "rb") as stream:
+                value = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    value.update(chunk)
+                return value.digest()
+
+        async def matches(new, old):
+            local = await asyncio.to_thread(digest, new["new_path"])
+            remote = hashlib.sha256()
+            size = 0
+            async for chunk in client.stream_download(old["old_path"]):
+                remote.update(chunk)
+                size += len(chunk)
+            if size != old["old_size"]:
+                raise ValueError("远程库存文件在比较期间已变化，请刷新差异")
+            return local == remote.digest()
+
+        for item in items:
+            if item["status"] == "unverified":
+                same = await matches(item, item)
+                item.update(status="unchanged" if same else "modified",
+                            compare_exact=same, compare_basis="content")
+
+        def unique_candidates(status, side):
+            groups = {}
+            for item in items:
+                if item["type"] == "file" and item["status"] == status:
+                    groups.setdefault((item["name"], item[f"{side}_size"]), []).append(item)
+            return groups
+
+        incoming = unique_candidates("new_only", "new")
+        inventory = unique_candidates("old_only", "old")
+        paired = set()
+        for key, group in incoming.items():
+            peers = inventory.get(key, ())
+            if len(group) != 1 or len(peers) != 1:
+                continue
+            new, old = group[0], peers[0]
+            if not stat.S_ISREG(manifest[new["relative_path"]]["mode"]) or not await matches(new, old):
+                continue
+            old.update(new_relative_path=new["relative_path"], matched_by="content",
+                       new_path=new["new_path"], new_size=new["new_size"], new_mtime=new["new_mtime"],
+                       source="both", status="unchanged", compare_exact=True, compare_basis="content")
+            paired.add(new["id"])
+        if await asyncio.to_thread(snapshot, staged_root) != manifest:
+            raise ValueError("比较期间目录已变化，请刷新差异")
+        return [item for item in items if item["id"] not in paired]
 
     def _remote_path_candidates(self, path: str) -> list[str]:
         manager = get_library_manager()
@@ -944,15 +1008,14 @@ class ConflictResolutionService:
 
             remote_items = await self._load_existing_remote_items(existing)
             if remote_items is not None:
-                compare_items = compare_service.build_compare_items_from_listing(
-                    staged_root,
-                    remote_items,
-                    existing["path"],
+                compare_items = await self._compare_merge_listing(
+                    staged_root, remote_items, existing, filter_source=not source_is_staged,
                 )
             else:
                 if not os.path.exists(existing["path"]):
                     raise FileNotFoundError(f"合并目标目录在预览期间被移除：{existing['path']}")
-                compare_items = compare_service.build_compare_items(staged_root, existing["path"])
+                compare_items = await asyncio.to_thread(compare_service.build_compare_items, staged_root,
+                                                        existing["path"], filter_source=not source_is_staged)
 
             session_id = uuid.uuid4().hex
             session = ConflictMergeSession(
@@ -1009,6 +1072,18 @@ class ConflictResolutionService:
         # 入参基本校验：existing 路径与 conflict.new_path 必须存在
         description = await self.describe_conflict_async(conflict)
         existing = self._select_merge_target(description["existing"], selected_target)
+        if existing.get("target_candidates") and not selected_target:
+            for job in self._merge_preview_jobs.values():
+                if job.conflict_id != str(conflict.id) or not job.target_context:
+                    continue
+                if job.status != "running" and (job.result or {}).get("session_id") not in self._merge_sessions:
+                    continue
+                target = next((candidate for candidate in existing["target_candidates"]
+                               if all(candidate.get(key) == job.target_context.get(key)
+                                      for key in ("path", "library_id", "library_type"))), None)
+                if target:
+                    existing = dict(target)
+                    break
         if existing.get("target_candidates"):
             return {
                 "requires_target_selection": True,
@@ -1020,24 +1095,29 @@ class ConflictResolutionService:
 
         # 任务和解压会话属于后端；刷新、重进页面和重复请求不能重跑解压。
         for existing_job in self._merge_preview_jobs.values():
+            if existing_job.conflict_id == str(conflict.id) and existing_job.status == "cancelled":
+                worker = self._merge_preview_workers.get(existing_job.id)
+                if worker and not worker.done():
+                    raise ValueError("正在结束上一次预览，请稍后重新打开")
             if (
                 existing_job.conflict_id == str(conflict.id)
-                and existing_job.status in {"running", "completed"}
+                and existing_job.status in {"running", "completed", "failed"}
             ):
                 same_target = all(
                     (existing_job.target_context or {}).get(key) == existing.get(key)
                     for key in ("path", "library_id", "library_type")
                 )
-                if not same_target:
-                    if existing_job.status == "running":
+                if existing_job.status == "running":
+                    if not same_target:
                         raise ValueError("另一个目标的合并预览正在执行，请先终止当前预览")
+                    return self._serialize_merge_preview_job(existing_job)
+                session = self._merge_sessions.get((existing_job.result or {}).get("session_id"))
+                if not session or not os.path.isdir(session.staged_root):
                     continue
-                if existing_job.status == "completed" and not self._merge_sessions.get(
-                    (existing_job.result or {}).get("session_id")
-                ):
-                    continue
-                if existing_job.status == "completed" and refresh:
+                if refresh or not same_target or existing_job.status == "failed":
+                    existing_job.target_context = existing
                     existing_job.status = "running"
+                    existing_job.error = None
                     existing_job.stage = "scan_existing"
                     existing_job.stage_label = "刷新差异"
                     existing_job.message = "保留已解压文件，重新对比库存"
@@ -1085,7 +1165,7 @@ class ConflictResolutionService:
             {key: value for key, value in self._serialize_merge_preview_job(job).items() if key != "result"}
             for job in self._merge_preview_jobs.values()
             if job.status == "running" or (
-                job.status == "completed"
+                job.status in {"completed", "failed"}
                 and (job.result or {}).get("session_id") in self._merge_sessions
             )
         ]
@@ -1097,24 +1177,47 @@ class ConflictResolutionService:
             compare = get_folder_compare_service()
             from .staged_file_move import snapshot
             cleanup_sources = getattr(session, "cleanup_sources", {})
-            if getattr(session, "source_is_staged", False):
+            source_is_staged = getattr(session, "source_is_staged", False)
+            if source_is_staged:
                 for path, expected in cleanup_sources.items():
-                    if await asyncio.to_thread(snapshot, path) != expected:
+                    try:
+                        actual = await asyncio.to_thread(snapshot, path)
+                    except FileNotFoundError:
+                        actual = None
+                    if actual != expected:
+                        await self.cleanup_conflict_sessions(job.conflict_id)
                         raise RuntimeError("压缩包来源已变化，请重新创建合并预览，不能复用旧解压结果")
             elif cleanup_sources:
                 cleanup_sources = await asyncio.to_thread(self._freeze_merge_cleanup_sources, session.staged_root)
             listing = await self._load_existing_remote_items(existing)
             if listing is None:
-                items = await asyncio.to_thread(compare.build_compare_items, session.staged_root, session.existing_path)
+                items = await asyncio.to_thread(compare.build_compare_items, session.staged_root, existing["path"],
+                                                filter_source=not source_is_staged)
             else:
-                items = await asyncio.to_thread(compare.build_compare_items_from_listing, session.staged_root, listing, session.existing_path)
+                items = await self._compare_merge_listing(
+                    session.staged_root, listing, existing, filter_source=not source_is_staged,
+                )
             for path, expected in cleanup_sources.items():
                 if await asyncio.to_thread(snapshot, path) != expected:
                     raise RuntimeError("刷新期间合并来源已变化，请重新刷新差异")
+            prior_id = session.id
+            if (session.existing_path, getattr(session, "existing_library_id", None),
+                    getattr(session, "existing_library_type", "local")) != (
+                    existing["path"], existing.get("library_id"), existing.get("library_type") or "local"):
+                session.id = uuid.uuid4().hex
+                self._merge_sessions.pop(prior_id, None)
+                self._merge_sessions[session.id] = session
+            session.existing_path = existing["path"]
+            session.existing_library_id = existing.get("library_id")
+            session.existing_library_type = existing.get("library_type") or "local"
             session.cleanup_sources = cleanup_sources
             session.compare_items = items
             session.preview_revision = uuid.uuid4().hex
             preview = {**job.result, "items": items, "default_decisions": compare.build_default_decisions(items), "summary": compare.build_summary(items)}
+            preview.update(session_id=session.id, staged_root=session.staged_root, existing_path=session.existing_path,
+                           existing_library_id=session.existing_library_id,
+                           existing_library_type=session.existing_library_type)
+            job.target_context = existing
             self._update_merge_preview_job(job, status="completed", stage="done", stage_label="完成", percent=100,
                                            message=f"已刷新 {len(items)} 项差异，沿用已解压文件", result=preview)
         except asyncio.CancelledError:
@@ -1154,6 +1257,7 @@ class ConflictResolutionService:
         stale_ids = [
             jid for jid, job in self._merge_preview_jobs.items()
             if job.status not in {"running", "completed"}
+            and (job.result or {}).get("session_id") not in self._merge_sessions
             and now - max(job.updated_at, job.created_at) > max_age_seconds
         ]
         for jid in stale_ids:
@@ -1234,26 +1338,6 @@ class ConflictResolutionService:
                 source_is_staged = False
 
             scan_label = "读取远程库存清单" if existing.get("is_remote") else "扫描库存目录"
-            self._update_merge_preview_job(
-                job, stage="scan_existing", stage_label=scan_label,
-                percent=72, message=existing.get("path") or "",
-            )
-            compare_service = get_folder_compare_service()
-            remote_items = await self._load_existing_remote_items(existing)
-            if remote_items is not None:
-                compare_items = await asyncio.to_thread(compare_service.build_compare_items_from_listing,
-                    staged_root, remote_items, existing["path"],
-                )
-            else:
-                if not os.path.exists(existing["path"]):
-                    raise FileNotFoundError(f"合并目标目录在预览期间被移除：{existing['path']}")
-                compare_items = await asyncio.to_thread(compare_service.build_compare_items, staged_root, existing["path"])
-
-            self._update_merge_preview_job(
-                job, stage="compare", stage_label="生成差异树",
-                percent=92,
-                message=f"按相对路径配对 {len(compare_items)} 项",
-            )
             session_id = uuid.uuid4().hex
             session = ConflictMergeSession(
                 id=session_id,
@@ -1263,13 +1347,40 @@ class ConflictResolutionService:
                 existing_path=existing["path"],
                 existing_library_id=existing["library_id"],
                 existing_library_type=existing["library_type"],
-                compare_items=compare_items,
+                compare_items=[],
                 created_at=time.time(),
                 source_is_staged=source_is_staged,
                 cleanup_sources=cleanup_sources,
             )
             self._merge_sessions[session_id] = session
             session_registered = True
+            job.result = {"session_id": session_id, "conflict_id": str(conflict.id), "staged_root": staged_root}
+            self._update_merge_preview_job(
+                job, stage="scan_existing", stage_label=scan_label,
+                percent=72, message=existing.get("path") or "",
+            )
+            compare_service = get_folder_compare_service()
+            remote_items = await self._load_existing_remote_items(existing)
+            if remote_items is not None:
+                compare_items = await self._compare_merge_listing(
+                    staged_root, remote_items, existing, filter_source=not source_is_staged,
+                )
+            else:
+                if not os.path.exists(existing["path"]):
+                    raise FileNotFoundError(f"合并目标目录在预览期间被移除：{existing['path']}")
+                compare_items = await asyncio.to_thread(compare_service.build_compare_items, staged_root,
+                                                        existing["path"], filter_source=not source_is_staged)
+
+            self._update_merge_preview_job(
+                job, stage="compare", stage_label="比较文件",
+                percent=92,
+                message=f"已核对 {compare_service.build_summary(compare_items)['total_files']} 个文件",
+            )
+            session.existing_path = existing["path"]
+            session.existing_library_id = existing["library_id"]
+            session.existing_library_type = existing["library_type"]
+            session.compare_items = compare_items
+            job.target_context = existing
             decisions = compare_service.build_default_decisions(compare_items)
 
             preview = {
@@ -1527,7 +1638,7 @@ class ConflictResolutionService:
             "stage_label": job.stage_label,
             "message": job.message,
             "percent": job.percent,
-            "result": job.result,
+            "result": job.result if job.status == "completed" else None,
             "error": job.error,
             "created_at": job.created_at,
             "updated_at": job.updated_at,
@@ -1819,10 +1930,17 @@ class ConflictResolutionService:
         if not session or session.conflict_id != str(conflict.id):
             if session:
                 raise ValueError("合并预览不属于当前问题作品")
+            if session_id:
+                raise ValueError("合并预览已失效，请重新打开工作台并确认文件选择")
             preview = await self.create_merge_preview(conflict)
             session = self._merge_sessions.get(preview["session_id"])
         if not session:
             raise RuntimeError("Merge preview session not found")
+        if not journal.record and any(
+            (job.result or {}).get("session_id") == session.id and job.status != "completed"
+            for job in self._merge_preview_jobs.values()
+        ):
+            raise ValueError("文件差异尚未生成，请等待预览完成")
         if session.existing_library_type != "synology_filestation":
             return await self._resolve_local_merge(conflict, session, decisions or {}, journal)
 
@@ -2020,20 +2138,54 @@ class ConflictResolutionService:
                 stage = journal.record["stage"]
                 key = hashlib.sha256(os.fsencode(os.path.normcase(stage))).hexdigest()
                 replacement = _journal_root() / (key + ".replacement.json")
-                if os.path.lexists(stage) or replacement.exists():
+                needs_publish = os.path.lexists(stage) or replacement.exists()
+                if needs_publish:
                     if not replacement.exists():
                         await asyncio.to_thread(plan.validate)
                         if await asyncio.to_thread(snapshot, stage) != journal.record["stage_manifest"]:
                             raise RuntimeError("合并暂存已变化，拒绝发布")
-                    await run_file_operation_async(move_path_replacing_sync, stage, target,
-                        expected_destination_manifest=plan.manifests["old"])
                 elif not await asyncio.to_thread(_matches_published, target, journal.record["stage_manifest"], renamed=True):
                     raise RuntimeError("无法确认中断合并的发布结果，保留来源")
-                await asyncio.to_thread(journal.phase, "published", target_manifest=await asyncio.to_thread(snapshot, target))
+                index_update = await asyncio.to_thread(
+                    self._prepare_local_merge_index, session.existing_library_id, target,
+                )
+                try:
+                    if needs_publish:
+                        await run_file_operation_async(move_path_replacing_sync, stage, target,
+                            expected_destination_manifest=plan.manifests["old"])
+                    await asyncio.to_thread(
+                        journal.phase, "published",
+                        target_manifest=await asyncio.to_thread(snapshot, target),
+                        index_update=index_update,
+                    )
+                except BaseException as exc:
+                    if index_update:
+                        from .library_index import get_library_index_mutation_service
+                        await asyncio.to_thread(
+                            get_library_index_mutation_service().mark_reconcile_required,
+                            index_update["operation_id"], exc,
+                        )
+                    raise
             if journal.record["state"] == "published":
                 await asyncio.to_thread(journal.verify_target)
                 if not plan.unchanged:
-                    await asyncio.to_thread(self._notify_index_after_conflict_resolution, session.existing_library_id, target, target, strict=True)
+                    index_update = journal.record.get("index_update")
+                    if index_update:
+                        from .library_index import get_library_index_mutation_service
+                        service = get_library_index_mutation_service()
+                        try:
+                            await asyncio.to_thread(
+                                service.finalize, index_update["operation_id"],
+                                actual_effects_by_library=index_update["effects"],
+                                actual_result={"source": "conflict_merge_replace", "path": target},
+                            )
+                        except Exception as exc:
+                            await asyncio.to_thread(
+                                service.mark_reconcile_required, index_update["operation_id"], exc,
+                            )
+                            raise
+                    else:
+                        await asyncio.to_thread(self._notify_index_after_conflict_resolution, session.existing_library_id, target, target, strict=True)
                 await asyncio.to_thread(journal.phase, "indexed")
             if journal.record["state"] == "indexed":
                 await asyncio.to_thread(journal.verify_target)
@@ -2069,6 +2221,35 @@ class ConflictResolutionService:
                 await asyncio.to_thread(journal.save, result=result)
                 return result
             raise RuntimeError("未知合并恢复阶段")
+
+    @staticmethod
+    def _prepare_local_merge_index(library_id, target):
+        if not library_id:
+            return None
+        manager = get_library_manager()
+        try:
+            library = manager.get_library_definition(library_id)
+        except ValueError:
+            return None
+        if library.id != library_id or not manager._library_uses_inventory_index(library):
+            return None
+        relative = manager._index_relative_path(library, target)
+        if relative is None:
+            raise ValueError("合并目标不在库存索引根目录内")
+
+        from .library_index import get_library_index_mutation_service
+        service = get_library_index_mutation_service()
+        effects = {library.id: [{"kind": "replace", "relative_path": relative, "scope": "subtree"}]}
+        prepared = service.prepare(
+            kind="conflict_merge_replace", effects_by_library=effects,
+            idempotency_key=f"conflict-merge:{uuid.uuid4()}",
+        )
+        try:
+            service.mark_filesystem_started(prepared.operation_id)
+        except Exception as exc:
+            service.fail_prepared(prepared.operation_id, exc)
+            raise
+        return {"operation_id": prepared.operation_id, "effects": effects}
 
     def _notify_index_after_conflict_resolution(
         self,

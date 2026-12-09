@@ -35,8 +35,7 @@
               <button
                 type="button"
                 class="cmw-close-btn"
-                :disabled="loading || submitting"
-                title="关闭"
+                :title="loading || submitting ? '关闭窗口，后台继续' : '关闭窗口，保留解压结果'"
                 @click="close"
               >
                 <X class="h-[15px] w-[15px]" :stroke-width="2.4" />
@@ -65,11 +64,11 @@
             <div class="flex flex-wrap items-center gap-2">
               <!-- 批量决策快捷：借鉴 GitKraken / Sourcetree 顶部 stage-all 控件 -->
               <div v-if="preview" class="cmw-bulk-group">
-                <button type="button" class="cmw-bulk-btn" :disabled="submitting" title="所有文件改为使用新包版本" @click="batchSetDecision('use_new')">
-                  <ArrowDownToLine class="h-3 w-3" :stroke-width="2.4" />全取新包
+                <button type="button" class="cmw-bulk-btn" :disabled="submitting" title="对当前筛选结果中有新包版本的文件应用" @click="batchSetDecision('use_new')">
+                  <ArrowDownToLine class="h-3 w-3" :stroke-width="2.4" />筛选内取新包
                 </button>
-                <button type="button" class="cmw-bulk-btn" :disabled="submitting" title="所有文件改为保留库存版本" @click="batchSetDecision('use_old')">
-                  <Archive class="h-3 w-3" :stroke-width="2.4" />全取库存
+                <button type="button" class="cmw-bulk-btn" :disabled="submitting" title="对当前筛选结果中有库存版本的文件应用" @click="batchSetDecision('use_old')">
+                  <Archive class="h-3 w-3" :stroke-width="2.4" />筛选内取库存
                 </button>
               </div>
               <button type="button" class="cmw-toolbar-btn" @click="resetDecisions" title="按默认规则重新判断每个文件">
@@ -147,7 +146,7 @@
 
           <!-- Main content -->
           <div v-else class="cmw-main">
-            <!-- Split diff：左右并排比对，点击任一侧文件即可选择 / 取消 -->
+            <!-- 左右展示实际文件路径；保留方式可逐行选择。 -->
             <div class="cmw-split-pane">
               <div class="cmw-split-head">
                 <div class="cmw-split-title">
@@ -164,8 +163,8 @@
                 <div :style="{ height: `${rowWindow.start * rowHeight}px` }" />
                 <article
                   v-for="row in rowWindow.rows"
-                  :key="row.node_key"
-                  class="cmw-split-row"
+                  :key="row.id"
+                  class="cmw-split-row relative"
                   :class="rowToneClass(row)"
                 >
                   <section
@@ -180,10 +179,9 @@
                   >
                     <div v-if="hasSide(row, 'old')" class="cmw-side-file">
                       <span
-                        v-if="row.type === 'file'"
-                        class="cmw-pick-mark"
+                            class="cmw-pick-mark"
                         :class="{ 'is-hidden': !isSidePicked(row, 'old') }"
-                        :title="isSidePicked(row, 'old') ? '已选择库存侧；再点取消' : ''"
+                        :title="isSidePicked(row, 'old') ? '已选择库存侧' : ''"
                         :aria-hidden="!isSidePicked(row, 'old')"
                       >
                         <CheckCircle2 class="h-3.5 w-3.5" :stroke-width="2.6" />
@@ -193,7 +191,7 @@
                       </span>
                       <div class="cmw-side-name-stack">
                         <span class="cmw-diff-name" :title="row.relative_path || row.name">{{ row.name }}</span>
-                        <span class="cmw-side-path" :title="row.relative_path || row.name">{{ row.relative_path || row.name }}</span>
+                        <span class="cmw-side-path" :title="sideRelativePath(row, 'old')">{{ sideRelativePath(row, 'old') }}</span>
                       </div>
                     </div>
                     <div v-else class="cmw-side-missing">此侧不存在</div>
@@ -217,10 +215,9 @@
                   >
                     <div v-if="hasSide(row, 'new')" class="cmw-side-file">
                       <span
-                        v-if="row.type === 'file'"
-                        class="cmw-pick-mark"
+                            class="cmw-pick-mark"
                         :class="{ 'is-hidden': !isSidePicked(row, 'new') }"
-                        :title="isSidePicked(row, 'new') ? '已选择新包侧；再点取消' : ''"
+                        :title="isSidePicked(row, 'new') ? '已选择新包侧' : ''"
                         :aria-hidden="!isSidePicked(row, 'new')"
                       >
                         <CheckCircle2 class="h-3.5 w-3.5" :stroke-width="2.6" />
@@ -230,7 +227,7 @@
                       </span>
                       <div class="cmw-side-name-stack">
                         <span class="cmw-diff-name" :title="row.relative_path || row.name">{{ row.name }}</span>
-                        <span class="cmw-side-path" :title="row.relative_path || row.name">{{ row.relative_path || row.name }}</span>
+                        <span class="cmw-side-path" :title="sideRelativePath(row, 'new')">{{ sideRelativePath(row, 'new') }}</span>
                       </div>
                     </div>
                     <div v-else class="cmw-side-missing">此侧不存在</div>
@@ -241,6 +238,13 @@
                       </template>
                     </div>
                   </section>
+                  <button
+                    type="button"
+                    class="cmw-file-omit"
+                    :aria-pressed="decisionFor(row) === 'delete'"
+                    :title="`${displayStatusInfo(row).label} · ${displayStatusInfo(row).note}`"
+                    @click="updateDecision(row, decisionFor(row) === 'delete' ? defaultDecision(row) : 'delete')"
+                  >{{ decisionFor(row) === 'delete' ? '恢复' : '不保留' }}</button>
                 </article>
                 <div :style="{ height: `${(displayRows.length - rowWindow.end) * rowHeight}px` }" />
 
@@ -263,7 +267,6 @@
               <button
                 type="button"
                 class="cmw-action-btn is-slate"
-                :disabled="loading || submitting"
                 @click="close"
               >关闭</button>
               <button
@@ -428,7 +431,7 @@ const conflictTitle = computed(() => {
   if (!props.conflict) {
     return '请选择一个问题项'
   }
-  return `${props.conflict.rjcode || '未识别 RJ'} · 按相对路径自动配对`
+  return `${props.conflict.rjcode || '未识别 RJ'} · 文件差异`
 })
 
 const existingPaneLabel = computed(() => {
@@ -446,12 +449,17 @@ const resolvedExistingPath = computed(() => {
   return props.preview?.existing_path || props.conflict?.context?.existing?.path || props.conflict?.existing_path || '-'
 })
 
-const treeData = computed(() => buildTree(compareItems.value))
+const pathCollator = new Intl.Collator('zh-CN', { numeric: true })
+const fileRows = computed(() => compareItems.value
+  .filter(item => item.type === 'file')
+  .sort((left, right) => pathCollator.compare(left.relative_path, right.relative_path)))
 
-const filteredTreeData = computed(() => {
-  return filterNodes(treeData.value, {
-    searchText: searchText.value,
-    status: statusFilter.value
+const displayRows = computed(() => {
+  const query = searchText.value.trim().toLowerCase()
+  return fileRows.value.filter(row => {
+    const paths = [row.relative_path, row.new_relative_path]
+    return (!query || paths.some(path => path?.toLowerCase().includes(query))) &&
+      matchStatusFilter(displayStatusInfo(row).key, statusFilter.value)
   })
 })
 
@@ -512,81 +520,7 @@ const filterPills = computed(() => ([
   { value: 'unchanged', label: '一致', count: displaySummary.value.unchanged, tone: 'unchanged' }
 ]))
 
-function buildTree(items) {
-  const nodeMap = new Map()
 
-  function ensureNode(relativePath, fallbackType = 'dir') {
-    const normalized = normalizePath(relativePath)
-    if (!nodeMap.has(normalized)) {
-      nodeMap.set(normalized, {
-        node_key: `${fallbackType}:${normalized || '/'}`,
-        relative_path: normalized,
-        name: normalized ? normalized.split('/').pop() : '/',
-        type: fallbackType,
-        source: 'both',
-        status: 'unchanged',
-        children: []
-      })
-    }
-    return nodeMap.get(normalized)
-  }
-
-  items.forEach(item => {
-    const relativePath = normalizePath(item.relative_path)
-    const node = ensureNode(relativePath, item.type || 'file')
-    Object.assign(node, {
-      ...item,
-      node_key: `${item.type}:${relativePath || '/'}`,
-      relative_path: relativePath,
-      name: item.name || (relativePath ? relativePath.split('/').pop() : '/'),
-      children: []
-    })
-
-    const parts = relativePath ? relativePath.split('/') : []
-    for (let index = 0; index < parts.length - 1; index += 1) {
-      ensureNode(parts.slice(0, index + 1).join('/'), 'dir')
-    }
-  })
-
-  const roots = []
-  Array.from(nodeMap.values()).forEach(node => {
-    const parentPath = getParentPath(node.relative_path)
-    if (!parentPath) {
-      roots.push(node)
-      return
-    }
-    const parentNode = ensureNode(parentPath, 'dir')
-    // nodeMap 的每个路径只遍历一次，无需对大目录逐行线性去重。
-    parentNode.children.push(node)
-  })
-
-  return sortNodes(roots)
-}
-
-function filterNodes(nodes, filters) {
-  const query = (filters.searchText || '').trim().toLowerCase()
-  const status = filters.status || 'changed'
-
-  return nodes
-    .map(node => {
-      const children = filterNodes(node.children || [], filters)
-      const statusInfo = displayStatusInfo(node)
-      const matchesQuery =
-        !query ||
-        String(node.name || '').toLowerCase().includes(query) ||
-        String(node.relative_path || '').toLowerCase().includes(query)
-      const matchesStatus = matchStatusFilter(statusInfo.key, status)
-      const includeSelf = matchesQuery && (node.type === 'dir' || matchesStatus)
-      if (!includeSelf && children.length === 0) {
-        return null
-      }
-      return {
-        ...node,
-        children
-      }
-    })
-    .filter(Boolean)
-}
 
 function matchStatusFilter(key, filter) {
   if (filter === 'all') return true
@@ -595,30 +529,8 @@ function matchStatusFilter(key, filter) {
   return key === filter
 }
 
-function sortNodes(nodes) {
-  const sorted = [...nodes].sort((left, right) => {
-    if (left.type !== right.type) {
-      return left.type === 'dir' ? -1 : 1
-    }
-    return String(left.relative_path || '').localeCompare(String(right.relative_path || ''), 'zh-CN')
-  })
-
-  return sorted.map(node => ({
-    ...node,
-    children: sortNodes(node.children || [])
-  }))
-}
-
-function normalizePath(path) {
-  return String(path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
-}
-
-function getParentPath(path) {
-  const normalized = normalizePath(path)
-  if (!normalized || !normalized.includes('/')) {
-    return ''
-  }
-  return normalized.split('/').slice(0, -1).join('/')
+function sideRelativePath(row, side) {
+  return side === 'new' ? row.new_relative_path || row.relative_path : row.relative_path
 }
 
 function hasSide(row, side) {
@@ -651,8 +563,11 @@ function displayStatusInfo(row) {
     return { key: 'old_only', label: '库存独有', tagType: 'info', note: '新包侧没有对应文件' }
   }
 
-  if (row?.matched_by === 'name_size') {
-    return { key: 'unchanged', label: '已配对', tagType: 'primary', note: '已按文件名和大小配对，路径不同不再单独算差异' }
+  if (row.matched_by === 'content') {
+    return { key: 'unchanged', label: '内容一致', note: '文件内容相同，合并后沿用库存路径' }
+  }
+  if (status === 'unverified') {
+    return { key: 'time_changed', label: '未验证', note: '远程内容未验证，默认保留库存' }
   }
 
   const newSize = Number(row?.new_size)
@@ -696,7 +611,7 @@ function decisionFor(row) {
 }
 
 function defaultDecision(row) {
-  if (row.status === 'old_only') return 'use_old'
+  if (['old_only', 'unchanged', 'unverified'].includes(row.status)) return 'use_old'
   return 'use_new'
 }
 
@@ -726,12 +641,7 @@ function isSidePicked(row, side) {
 
 function pickSide(row, side) {
   if (!canPickSide(row, side)) return
-  const sideDecision = decisionValueForSide(side)
-  if (decisionFor(row) === sideDecision) {
-    updateDecision(row, 'delete')
-    return
-  }
-  updateDecision(row, sideDecision)
+  updateDecision(row, decisionValueForSide(side))
 }
 
 // VSCode SCM 风格的单字符状态指示。
@@ -793,8 +703,7 @@ function rowToneClass(row) {
 function batchSetDecision(decision) {
   if (props.submitting) return
   const next = { ...(props.decisions || {}) }
-  for (const item of compareItems.value) {
-    if (item.type !== 'file') continue
+  for (const item of displayRows.value) {
     if (decision === 'use_new' && !item.new_path) continue
     if (decision === 'use_old' && !item.old_path) continue
     next[item.relative_path] = decision
@@ -819,37 +728,7 @@ const submitLabel = computed(() => {
   return isRemoteTarget.value ? '上传并提交合并结果' : '生成并提交合并结果'
 })
 
-const collapsedPaths = ref(new Set())
 
-function toggleCollapse(node) {
-  const path = node.relative_path
-  const newSet = new Set(collapsedPaths.value)
-  if (newSet.has(path)) {
-    newSet.delete(path)
-  } else {
-    newSet.add(path)
-  }
-  collapsedPaths.value = newSet
-}
-
-function flattenTree(nodes, depth = 0) {
-  const result = []
-  for (const node of nodes) {
-    const isCollapsed = collapsedPaths.value.has(node.relative_path)
-    result.push({
-      ...node,
-      _depth: depth,
-      _collapsed: isCollapsed,
-      _hasChildren: (node.children || []).length > 0
-    })
-    if (!isCollapsed && node.children && node.children.length > 0) {
-      result.push(...flattenTree(node.children, depth + 1))
-    }
-  }
-  return result
-}
-
-const displayRows = computed(() => flattenTree(filteredTreeData.value))
 const listViewport = ref(null)
 const listScrollTop = ref(0)
 const { height: listHeight } = useElementSize(listViewport)
@@ -942,6 +821,26 @@ function formatDate(value) {
 </script>
 
 <style scoped>
+.cmw-file-omit {
+  position: absolute;
+  inset-inline-start: 50%;
+  top: 50%;
+  z-index: 1;
+  translate: -50% -50%;
+  padding: 3px 6px;
+  font-size: 11px;
+  transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.cmw-file-omit:hover { transform: translateY(-2px) scale(1.02); }
+.cmw-file-omit:active { transform: scale(0.96); }
+.cmw-file-omit[aria-pressed="true"] { color: var(--el-color-danger); }
+.cmw-split-row > .is-old { padding-inline-end: 34px; }
+.cmw-split-row > .is-new { padding-inline-start: 34px; }
+
 /* ============================================================
    ConflictMergeWorkbench 视觉风格
    ============================================================

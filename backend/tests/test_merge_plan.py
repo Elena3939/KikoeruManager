@@ -9,6 +9,7 @@ import pytest
 from app.core import merge_plan as plans
 from app.core import staged_file_move as moves
 from app.core import conflict_resolution_service as resolution
+from app.core.filter_service import FilterService
 from app.core.folder_compare_service import FolderCompareService
 from app.core.merge_journal import MergeJournal
 
@@ -211,6 +212,48 @@ async def test_index_failure_retries_without_republishing(roots, tmp_path, monke
     service._notify_index_after_conflict_resolution.assert_called_once_with("lib", str(old), str(old), strict=True)
 
 
+@pytest.mark.asyncio
+async def test_local_merge_prepares_before_publish_and_finalizes_one_replace(roots, tmp_path, monkeypatch):
+    from app.core import library_index
+    from app.core.library_manager import LibraryManager
+
+    new, old = roots
+    (new / "new.txt").write_bytes(b"new")
+    (old / "old.txt").write_bytes(b"old")
+    conflict = SimpleNamespace(id="merge-index")
+    session = resolution.ConflictMergeSession("s", conflict.id, str(tmp_path / "workspace"),
+        str(new), str(old), "lib", "local", FolderCompareService().build_compare_items(str(new), str(old)),
+        0, source_is_staged=True, cleanup_sources={str(new): moves.snapshot(new)})
+    manager = LibraryManager()
+    monkeypatch.setattr(manager, "get_library_definition",
+                        lambda _: SimpleNamespace(id="lib", type="local", root_path=str(tmp_path)))
+    monkeypatch.setattr(resolution, "get_library_manager", lambda: manager)
+    index = Mock()
+    index.prepare.return_value = SimpleNamespace(operation_id="merge-op")
+    monkeypatch.setattr(library_index, "get_library_index_mutation_service", lambda: index)
+
+    def finalize(*args, **kwargs):
+        assert (old / "new.txt").read_bytes() == b"new"
+        assert MergeJournal(conflict.id).record["state"] == "published"
+
+    index.finalize.side_effect = finalize
+    original = moves.move_path_replacing_sync
+
+    def publish(*args, **kwargs):
+        index.mark_filesystem_started.assert_called_once_with("merge-op")
+        index.finalize.assert_not_called()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(moves, "move_path_replacing_sync", publish)
+    service = resolution.ConflictResolutionService()
+    await service._resolve_local_merge(conflict, session, {}, MergeJournal(conflict.id))
+    effects = {"lib": [{"kind": "replace", "relative_path": old.name, "scope": "subtree"}]}
+    index.prepare.assert_called_once()
+    assert index.prepare.call_args.kwargs["effects_by_library"] == effects
+    index.finalize.assert_called_once_with("merge-op", actual_effects_by_library=effects,
+        actual_result={"source": "conflict_merge_replace", "path": str(old)})
+
+
 @pytest.mark.parametrize("window", ["backup", "publish"])
 @pytest.mark.asyncio
 async def test_restart_at_replacement_windows(roots, tmp_path, monkeypatch, window):
@@ -268,3 +311,84 @@ def test_host_clone_failure_does_not_fallback(roots, tmp_path, monkeypatch):
     assert not (stage / "a").exists()
     assert (new / "a").read_bytes() == b"new"
     assert client.request.call_args.args == ("cancel",)
+
+
+def write(root, relative, content):
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
+def test_relocated_file_pairs_and_selection_build_one_copy(tmp_path, monkeypatch):
+    new, old = tmp_path / "new", tmp_path / "old"
+    write(new, "外层/2.wav", b"same")
+    write(old, "2.wav", b"same")
+    write(new, "11.wav", b"new")
+    write(old, "11.wav", b"old")
+    write(new, "3.wav", b"omit")
+    write(old, "inventory.txt", b"keep")
+    compare = FolderCompareService()
+    items = compare.build_compare_items(str(new), str(old))
+    rows = [item for item in items if item["type"] == "file"]
+    assert [row["relative_path"] for row in rows] == ["2.wav", "3.wav", "11.wav", "inventory.txt"]
+    assert rows[0]["status"] == "unchanged" and rows[0]["new_relative_path"] == "外层/2.wav"
+    assert rows[2]["status"] == "modified"
+    assert compare.build_default_decisions(items)["2.wav"] == "use_old"
+    decisions = compare.normalize_decisions(items, {"2.wav": "use_new", "3.wav": "delete"})
+    plan = plans.build_plan(str(new), str(old), items, decisions,
+                                 items.source_manifest, items.existing_manifest)
+    monkeypatch.setattr(plans, "move_config", lambda: SimpleNamespace(host_enabled=False))
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    plans.populate_plan(plan, str(stage))
+    assert not (stage / "外层").exists()
+    assert {p.relative_to(stage).as_posix(): p.read_bytes() for p in stage.rglob("*") if p.is_file()} == {
+        "2.wav": b"same", "11.wav": b"new", "inventory.txt": b"keep",
+    }
+
+
+def test_preview_uses_filter_rules_without_touching_source_or_inventory(tmp_path, monkeypatch):
+    new, old = tmp_path / "new", tmp_path / "old"
+    write(new, "excluded/2.wav", b"new")
+    write(old, "excluded/2.wav", b"old")
+    write(new, "standalone.mp3", b"keep")
+    rules = [
+        SimpleNamespace(name="目录", target="folder", action="exclude", enabled=True, pattern="^excluded$"),
+        SimpleNamespace(name="MP3", target="file", action="exclude", enabled=True, pattern=r"\.mp3$"),
+    ]
+    cfg = SimpleNamespace(filter=SimpleNamespace(enabled=True, filter_dir=True, rules=rules))
+    monkeypatch.setattr(FilterService, "config", property(lambda _: cfg))
+    items = FolderCompareService().build_compare_items(str(new), str(old), filter_source=True)
+    files = [row for row in items if row["type"] == "file"]
+    assert [(row["relative_path"], row["status"]) for row in files] == [("excluded/2.wav", "old_only")]
+    assert (new / "excluded" / "2.wav").read_bytes() == b"new"
+    assert (new / "standalone.mp3").exists()
+
+
+@pytest.mark.asyncio
+async def test_remote_verification_reads_only_size_matched_candidates(tmp_path, monkeypatch):
+    new = tmp_path / "new"
+    write(new, "外层/2.wav", b"same")
+    write(new, "3.wav", b"new")
+    write(new, "11.wav", b"larger")
+    contents = {"/inventory/2.wav": b"same", "/inventory/3.wav": b"old", "/inventory/11.wav": b"old"}
+    reads = []
+
+    async def stream(path):
+        reads.append(path)
+        yield contents[path][:1]
+        yield contents[path][1:]
+
+    client = SimpleNamespace(stream_download=stream)
+    manager = SimpleNamespace(get_library_definition=Mock(return_value=SimpleNamespace(synology=None)),
+                              get_cached_synology_client=Mock(return_value=client))
+    monkeypatch.setattr(resolution, "get_library_manager", lambda: manager)
+    listing = [{"relative_path": path.rsplit("/", 1)[-1], "path": path, "size": len(value)}
+               for path, value in contents.items()]
+    items = await resolution.ConflictResolutionService()._compare_merge_listing(
+        str(new), listing, {"path": "/inventory", "library_id": "remote"}, filter_source=False)
+    rows = [row for row in items if row["type"] == "file"]
+    assert [(row["relative_path"], row["status"]) for row in rows] == [
+        ("2.wav", "unchanged"), ("3.wav", "modified"), ("11.wav", "modified"),
+    ]
+    assert set(reads) == {"/inventory/2.wav", "/inventory/3.wav"}
