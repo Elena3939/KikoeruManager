@@ -474,6 +474,8 @@ if ($existingConfig -and -not $ForceWriteConfig) {
     if (-not $cfgPassword) {
         $cfgPassword = ""
     }
+    $HostName = $cfgHost
+    $Port = $cfgPort
     if (Test-LocalHost $cfgHost) {
         Start-LocalPostgresCandidates $existingBin $InstallRoot
     }

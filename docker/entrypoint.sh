@@ -89,7 +89,7 @@ start_redis() {
     --appendonly yes \
     --protected-mode yes \
     --logfile "$REDIS_LOG"
-  until redis-cli -h "$REDIS_HOST" -p "$REDIS_PORT" ping >/dev/null 2>&1; do
+  until [[ "$(redis-cli --raw -h "$REDIS_HOST" -p "$REDIS_PORT" ping 2>/dev/null)" == PONG ]]; do
     sleep 1
   done
   export KIKOERUMANAGER_REDIS_URL="redis://${REDIS_HOST}:${REDIS_PORT}/0"

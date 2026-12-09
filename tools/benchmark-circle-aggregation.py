@@ -36,6 +36,8 @@ def main():
                          library_id=str(index % 3), library_name="基准库", library_type="local",
                          top_category="音声", size=1000, modified_time=100))
 
+    rows.sort(key=lambda row: (row["library_id"], row["rjcode"], row["relative_path"]))
+
     def service():
         instance = module.LibraryCircleAggregationService()
         instance._load_index_work_rows = lambda: rows
@@ -43,6 +45,10 @@ def main():
         instance._load_circle_identities = lambda codes: {}
         instance._load_index_views = lambda: ([], "benchmark")
         return instance
+
+    slices = {}
+    for row in rows:
+        slices.setdefault(row["library_id"], module._CircleIndexSlice({}, frozenset(), [])).rows.append(row)
 
     baseline, optimized, hot = [], [], []
     expected = None
@@ -53,7 +59,7 @@ def main():
         baseline.append((time.perf_counter() - started) * 1000)
         instance = service()
         started = time.perf_counter()
-        result = instance._build_snapshot(now=time.monotonic(), index_views=[], view_token="benchmark")
+        result = instance._build_snapshot(now=time.monotonic(), index_views=[], view_token="benchmark", slices=slices)
         optimized.append((time.perf_counter() - started) * 1000)
         assert old == result, "新旧聚合结果不一致"
         expected = result["summary"]

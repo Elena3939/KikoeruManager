@@ -8,10 +8,8 @@ FORCE=${4:-0}
 DRY_RUN=${5:-0}
 ARCHIVE_SHA256=${6:?missing archive sha256}
 EXISTING_IMAGE=${7:-}
-MCP_PROCESSING=${8:--1}
-MCP_VERIFIED_AT=${9:-0}
-EXPECTED_CONTAINER_ID=${10:-}
-EXPECTED_IMAGE_ID=${11:-}
+EXPECTED_CONTAINER_ID=${8:-}
+EXPECTED_IMAGE_ID=${9:-}
 
 DOCKER=/var/packages/Docker/target/usr/bin/docker
 CONTAINER=elena39-kikoerumanager
@@ -104,11 +102,17 @@ if [ "$DRY_RUN" = '1' ]; then
 fi
 
 require_idle_or_force() {
-  # 数据库事实只接受 production PostgreSQL MCP 的新鲜核验。
-  [ "$MCP_PROCESSING" = 0 ] || fail 'MCP 未确认任务空闲，拒绝切换容器'
-  case "$MCP_VERIFIED_AT" in ''|*[!0-9]*) fail 'MCP 核验时间无效' ;; esac
-  age=$(( $(date +%s) - MCP_VERIFIED_AT ))
-  [ "$age" -ge 0 ] && [ "$age" -le 120 ] || fail 'MCP 核验超过 120 秒，请重新查询'
+  processing=$("$DOCKER" exec -i "$CONTAINER" sh -lc '
+    export PGPASSWORD="$POSTGRES_PASSWORD"
+    psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U kikoerumanager -d kikoerumanager -At
+  ' <<'SQL'
+SELECT
+  (SELECT count(*) FROM tasks WHERE status = 'processing')
+  + (SELECT count(*) FROM task_center_items WHERE status = 'processing');
+SQL
+  ) || fail '无法查询生产 PostgreSQL 中的运行任务数'
+  case "$processing" in ''|*[!0-9]*) fail '生产任务数查询结果无效' ;; esac
+  [ "$processing" -eq 0 ] || fail "生产仍有 $processing 个处理中任务，拒绝切换容器"
   if [ -n "$EXISTING_IMAGE" ]; then
     [ "$("$DOCKER" image inspect --format '{{.Id}}' "$IMAGE")" = "$EXPECTED_IMAGE_ID" ] || fail '已有镜像摘要变化'
     [ "$("$DOCKER" inspect --format '{{.Id}}' "$CONTAINER")" = "$EXPECTED_CONTAINER_ID" ] || fail '生产容器身份变化'

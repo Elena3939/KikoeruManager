@@ -8,9 +8,7 @@ param(
     [string]$RuntimeBaseRevision,
     [string]$ReleaseId,
     [ValidatePattern('^elena39/kikoerumanager:[0-9]+\.[0-9]+\.[0-9]+$')]
-    [string]$ExistingImage,
-    [int]$McpProcessingCount = -1,
-    [long]$McpVerifiedAtEpoch
+    [string]$ExistingImage
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,7 +40,6 @@ if ($ReleaseId -notmatch '^[0-9A-Za-z][0-9A-Za-z-]{5,80}$') {
 }
 
 if ($ExistingImage) {
-    if ($McpProcessingCount -ne 0 -or $McpVerifiedAtEpoch -le 0) { throw '必须提供 production MCP 的空闲任务核验。' }
     $identityCommand = '/var/packages/Docker/target/usr/bin/docker image inspect ' + $ExistingImage + ' --format ''{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}'''
     $identity = (& $connectScript -Sudo $identityCommand | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $identity -notmatch '^(sha256:[a-f0-9]{64}) ([a-f0-9]{40})$') { throw '已有镜像身份不完整。' }
@@ -64,7 +61,7 @@ if ($ExistingImage) {
         if ($LASTEXITCODE -ne 0) { throw '发布辅助文件上传失败。' }
         $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
         $dryRunValue = if ($DryRun) { '1' } else { '0' }
-        & $connectScript -Sudo "/bin/sh '$remoteScript' '$remoteArchive' '$ReleaseId' '$imageRevision' '0' '$dryRunValue' '$hash' '$ExistingImage' '$McpProcessingCount' '$McpVerifiedAtEpoch' '$currentId' '$imageId'"
+        & $connectScript -Sudo "/bin/sh '$remoteScript' '$remoteArchive' '$ReleaseId' '$imageRevision' '0' '$dryRunValue' '$hash' '$ExistingImage' '$currentId' '$imageId'"
         if ($LASTEXITCODE -ne 0) { throw '已有镜像发布未完成，请检查回滚和健康状态。' }
         Write-Host "生产镜像应用完成: $ExistingImage ($imageId)" -ForegroundColor Green
     }
@@ -109,7 +106,8 @@ try {
         $runtimeRevision = (& git -C $repoRoot rev-parse --verify "$runtimeRef^{commit}" | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { throw '运行环境基线不存在。' }
         $runtimeChanges = @(& git -C $repoRoot diff --name-only $runtimeRef -- Dockerfile backend/Dockerfile backend/requirements.txt docker frontend/package.json frontend/package-lock.json frontend/pnpm-lock.yaml)
-        if ($LASTEXITCODE -ne 0 -or $runtimeChanges.Count) { throw '运行环境发生变化，不能复用基线镜像。' }
+        $unsupportedRuntimeChanges = @($runtimeChanges | Where-Object { $_ -ne 'docker/entrypoint.sh' })
+        if ($LASTEXITCODE -ne 0 -or $unsupportedRuntimeChanges.Count) { throw '运行环境发生变化，不能复用基线镜像。' }
         $identity = (& $connectScript -Sudo '/var/packages/Docker/target/usr/bin/docker inspect --format ''{{.Image}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}'' elena39-kikoerumanager' | Out-String).Trim()
         if ($LASTEXITCODE -ne 0 -or $identity -notmatch '^sha256:[a-f0-9]{64} ') { throw '无法确认生产镜像身份。' }
         $runtimeImage = $identity.Split(' ')[0]
@@ -138,6 +136,8 @@ COPY backend/app/ /app/app/
 COPY backend/alembic/ /app/backend/alembic/
 COPY alembic.ini /app/alembic.ini
 COPY frontend/dist/ /app/static/
+COPY docker/entrypoint.sh /usr/local/bin/kikoerumanager-entrypoint
+RUN chmod +x /usr/local/bin/kikoerumanager-entrypoint
 "@
     }
     [IO.File]::WriteAllText((Join-Path $packageOverrides 'Dockerfile'), $imageDockerfile, [Text.UTF8Encoding]::new($false))
@@ -183,7 +183,7 @@ COPY frontend/dist/ /app/static/
 
     Write-Host '由生产服务器构建并切换容器...' -ForegroundColor Yellow
     $archiveHash = (Get-FileHash -LiteralPath $localArchive -Algorithm SHA256).Hash.ToLowerInvariant()
-    & $connectScript -Sudo "/bin/sh '$remoteScript' '$remoteArchive' '$ReleaseId' '$sourceRevision' '$forceValue' '$dryRunValue' '$archiveHash' '' '$McpProcessingCount' '$McpVerifiedAtEpoch'"
+    & $connectScript -Sudo "/bin/sh '$remoteScript' '$remoteArchive' '$ReleaseId' '$sourceRevision' '$forceValue' '$dryRunValue' '$archiveHash' ''"
     if ($LASTEXITCODE -ne 0) {
         throw "生产发布失败，版本 $ReleaseId 未完成切换。"
     }

@@ -1026,7 +1026,7 @@ def test_library_index_watcher_parent_modified_does_not_expand_move(tmp_path):
     target = circle / "RJ00000002"
     marked = []
     owner = SimpleNamespace(
-        mark_dirty=lambda *args, coalesce=False: marked.append(
+        mark_dirty=lambda *args, coalesce=False, completed=False: marked.append(
             LibraryIndexWatcherDriver._coalesce_event_path(args[1], args[2])
             if coalesce else args[2]
         ),
