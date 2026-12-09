@@ -60,7 +60,7 @@
         :get-recovered-notice="getRecoveredNotice"
         :get-d-lsite-failure-reason="getDLsiteFailureReason"
         :get-output-path="getOutputPath"
-        :restoring-recovery-id="restoringRecoveryId"
+        :restoring-recovery-keys="restoringRecoveryKeys"
         @open-route="openTaskRoute"
         @action="handleTaskAction"
         @update:tree-filter-mode="(v) => (treeFilterMode = v)"
@@ -74,7 +74,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -95,6 +95,7 @@ import TasksHeader from '../components/tasks/TasksHeader.vue'
 import TasksFilters from '../components/tasks/TasksFilters.vue'
 import TaskListPane from '../components/tasks/TaskListPane.vue'
 import TaskDetailPane from '../components/tasks/TaskDetailPane.vue'
+import { isCircleResultTask } from '../components/tasks/_circleTaskResult.js'
 import { countRemovedFilterEntries, isRestoredFilterEntry } from '../components/tasks/_filterRecovery.js'
 import { useViewport } from '../composables/useViewport'
 import {
@@ -120,7 +121,8 @@ const selectedItemId = ref('')
 const selectedItemDetail = ref(null)
 const detailLoading = ref(false)
 const loadingMoreFiles = ref(false)
-const restoringRecoveryId = ref('')
+const pendingRestores = reactive(new Map())
+const restoringRecoveryKeys = computed(() => pendingRestores.get(selectedItemId.value))
 const shouldAutoSelectVisibleTask = ref(true)
 const currentDomain = ref('all')
 const currentSubtype = ref('all')
@@ -260,7 +262,7 @@ function buildSummarySyncSignature(summary) {
 }
 
 function shouldRefreshDetail(nextItems) {
-  if (!selectedItemId.value) return false
+  if (!selectedItemId.value || pendingRestores.has(selectedItemId.value)) return false
   const summary = nextItems.find((item) => item.id === selectedItemId.value)
   if (!summary) return false
   const currentSignature = buildSummarySyncSignature(summary)
@@ -458,6 +460,7 @@ function scheduleSelectedTaskDetailRefresh(itemId) {
   if (streamDetailTimer) clearTimeout(streamDetailTimer)
   streamDetailTimer = setTimeout(() => {
     streamDetailTimer = null
+    if (pendingRestores.has(itemId)) return
     fetchSelectedItemDetail(itemId, { silent: true }).catch((error) => {
       console.error('任务详情 SSE 刷新失败:', error)
     })
@@ -491,6 +494,7 @@ function handleTaskCenterStreamEvent(event) {
   let shouldRefreshStructure = false
   let shouldRefreshSelectedDetail = false
   for (const payload of payloads) {
+    if (payload.reason === 'filtered_item_restored' && pendingRestores.has(payload.item_id)) continue
     if (isStructureChangingTaskCenterEvent(payload)) {
       shouldRefreshStructure = true
       if (selectedSummary && (
@@ -742,7 +746,7 @@ function stripTaskFileTreePathBeforeRoot(path, rootLabel) {
   return normalizedPath
 }
 
-function buildTreeRows(treeItems = []) {
+function buildTreeRows(treeItems, { removedOnly, inferRemovedDirectories }) {
   const roots = []
   const nodeMap = new Map()
   const ensureNode = (key, label, type, parentKey = '') => {
@@ -792,16 +796,35 @@ function buildTreeRows(treeItems = []) {
       parentKey = joined
     })
   }
+  // 必须在完整树上自底向上判断，不能用「只看已删除」裁剪后的子节点推断。
+  const classifyDirectory = (node) => {
+    if (node.type !== 'dir') return node.status === 'removed'
+    let allRemoved = node.children.length > 0
+    for (const child of node.children) {
+      if (!classifyDirectory(child)) allRemoved = false
+    }
+    node.allChildrenRemoved = inferRemovedDirectories && node.status === 'default' && allRemoved
+    return node.status !== 'restored' && (node.children.length ? allRemoved : node.status === 'removed')
+  }
+  if (inferRemovedDirectories) roots.forEach(classifyDirectory)
   const collator = new Intl.Collator('zh-Hans-CN', { numeric: true })
   const compareNodes = (left, right) => {
     if (left.type !== right.type) return left.type === 'dir' ? -1 : 1
     return collator.compare(left.label, right.label)
   }
   const rows = []
+  const visibleChildren = new Map()
+  const retainRemovedBranches = (nodes) => nodes.filter((node) => {
+    const children = retainRemovedBranches(node.children)
+    if (!children.length && node.status !== 'removed') return false
+    visibleChildren.set(node, children)
+    return true
+  })
   const walk = (nodes, depth = 0) => {
     const sorted = [...nodes].sort(compareNodes)
     for (const node of sorted) {
-      const hasChildren = node.children.length > 0
+      const children = removedOnly ? visibleChildren.get(node) : node.children
+      const hasChildren = children.length > 0
       const defaultExpanded = true
       const expanded = hasChildren
         ? (treeExpandedState.value[node.key] ?? defaultExpanded)
@@ -811,6 +834,7 @@ function buildTreeRows(treeItems = []) {
         label: node.label,
         type: node.type,
         status: node.status,
+        allChildrenRemoved: node.allChildrenRemoved,
         removedByDirectory: node.removedByDirectory,
         sizeText: node.sizeText,
         recoveryId: node.recoveryId,
@@ -821,14 +845,14 @@ function buildTreeRows(treeItems = []) {
         restoredPath: node.restoredPath,
         depth,
         hasChildren,
-        childCount: node.children.length,
+        childCount: children.length,
         expanded,
         defaultExpanded,
       })
-      if (hasChildren && expanded) walk(node.children, depth + 1)
+      if (hasChildren && expanded) walk(children, depth + 1)
     }
   }
-  walk(roots)
+  walk(removedOnly ? retainRemovedBranches(roots) : roots)
   return rows
 }
 
@@ -1388,9 +1412,8 @@ function buildTaskFileTreeSections(item) {
   const removedCount = countRemovedFilterEntries(mergedItems)
   const directRemovedCount = countRemovedFilterEntries(removedItems)
   const effectiveFilterMode = treeFilterMode.value === 'removed' && removedCount > 0 ? 'removed' : 'all'
-  const filtered = effectiveFilterMode === 'removed'
-    ? mergedItems.filter((entry) => entry.status === 'removed')
-    : mergedItems
+  const sourceField = getTaskFileTreeSourceField(item)
+  const truncated = Boolean(metadata[`${sourceField}_truncated`] || metadata.download_files_truncated)
   const directoryKeys = new Set()
   for (const entry of mergedItems) {
     const rawPath = normalizeTaskFileTreePath(entry?.relative_path || '')
@@ -1411,14 +1434,17 @@ function buildTaskFileTreeSections(item) {
     key: 'file-list',
     label: snapshot.label,
     snapshotKind: snapshot.kind,
-    rows: buildTreeRows(filtered),
+    rows: buildTreeRows(mergedItems, {
+      removedOnly: effectiveFilterMode === 'removed',
+      inferRemovedDirectories: snapshot.kind.startsWith('extracted') && !truncated && removedCount > 0,
+    }),
     totalCount: Number(
-      metadata[`${getTaskFileTreeSourceField(item)}_total`]
+      metadata[`${sourceField}_total`]
       || metadata.download_files_total
       || mergedItems.length
     ) || mergedItems.length,
     visibleCount: mergedItems.length,
-    truncated: Boolean(metadata[`${getTaskFileTreeSourceField(item)}_truncated`] || metadata.download_files_truncated),
+    truncated,
     removedCount,
     directRemovedCount,
     directoryKeys: directoryKeyList,
@@ -1442,11 +1468,13 @@ function getDLsiteFailureReason(item) {
   const details = item.details || {}
   const metadata = details.metadata || {}
   const indexMeta = metadata.index_meta || {}
-  return String(indexMeta.dlsite_failure_reason || metadata.dlsite_failure_reason || '').trim()
+  const reason = String(indexMeta.dlsite_failure_reason || metadata.dlsite_failure_reason || '').trim()
+  if (item.kind !== 'circle_completion_index') return reason
+  return reason.split(' / ').filter(message => message.trim() !== 'DLsite maker 预告页返回 HTTP 404').join(' / ')
 }
 
 function getCircleIndexMetaEntries(item) {
-  if (item?.domain !== 'circle_completion' || item?.subtype === 'work_download') return []
+  if (item?.domain !== 'circle_completion' || item?.subtype === 'work_download' || isCircleResultTask(item)) return []
   if (item?.kind !== 'circle_completion_index') return (item.metrics || []).map(metric => ({ label: metric.label, value: String(metric.value) }))
   const metadata = item?.details?.metadata || {}
   const indexMeta = metadata.index_meta || {}
@@ -1474,16 +1502,22 @@ function getCircleIndexMetaEntries(item) {
     ['当前进度', isBatch ? `${completedQueries + failedQueries}/${batchTotal}${currentCircle ? `（正在：${currentCircle}）` : ''}` : ''],
     ['批量结果', isBatch ? `成功 ${completedQueries} / 失败 ${failedQueries}` : ''],
     ['Maker ID', indexMeta.maker_id || ''],
-    ['来源模式', indexMeta.dlsite_source_mode || ''],
-    ['DLsite失败原因', getDLsiteFailureReason(item)],
+    ['DLsite 来源', ({
+      maker_profile: '社团主页',
+      'maker_profile+maker_announce': '社团主页与预告',
+      keyword_after_stale_maker: '按社团名搜索',
+      keyword_with_strict_maker: '按社团名搜索并核对社团 ID',
+      keyword: '按社团名搜索',
+    })[indexMeta.dlsite_source_mode] || indexMeta.dlsite_source_mode || ''],
     ['本地候选', indexMeta.local_candidates_count],
     ['Kikoeru', indexMeta.kikoeru_candidates_count],
-    ['DLsite原作', indexMeta.dlsite_profile_total || indexMeta.dlsite_candidates_count],
-    ['合并候选', indexMeta.combined_candidates_count || indexMeta.aggregated_count],
+    ['DLsite 候选', indexMeta.dlsite_profile_total ?? indexMeta.dlsite_candidates_count],
+    ['合并候选', indexMeta.combined_candidates_count ?? indexMeta.aggregated_count],
     ['已检查下载', indexMeta.asmr_checked_count],
-    ['可下载', indexMeta.asmr_available_count || indexedCounts.downloadable_count],
+    ['找到下载资源', indexMeta.asmr_available_count],
     ['最终作品', indexedCounts.works],
-    ['服务器缺失', indexedCounts.missing_count],
+    ['未收录', indexedCounts.missing_count],
+    ['未收录且可下载', indexedCounts.downloadable_count],
   ]
   return entries
     .filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== '')
@@ -1491,7 +1525,8 @@ function getCircleIndexMetaEntries(item) {
 }
 
 function getCircleIndexProgressLog(item) {
-  if (item?.domain !== 'circle_completion' || item?.subtype === 'work_download') return []
+  if (item?.kind === 'circle_completion_index') return []
+  if (item?.domain !== 'circle_completion' || item?.subtype === 'work_download' || isCircleResultTask(item)) return []
   const metadata = item?.details?.metadata || {}
   const logs = Array.isArray(metadata.progress_log) ? metadata.progress_log : []
   return logs.slice().reverse()
@@ -1538,7 +1573,7 @@ async function handleRestoreFilteredItem({ entry }) {
   const recoveryId = String(entry?.recoveryId || '').trim()
   const recoveryRelativePath = String(entry?.recoveryRelativePath || '').trim()
   const recoveryKey = String(entry?.recoveryKey || recoveryId).trim()
-  if (!item || !recoveryId) return
+  if (!item || !recoveryId || pendingRestores.get(item.id)?.has(recoveryKey)) return
   const isDirectory = entry?.type === 'dir'
   try {
     await showSystemConfirm({
@@ -1550,17 +1585,27 @@ async function handleRestoreFilteredItem({ entry }) {
   } catch (_) {
     return
   }
+  if (!pendingRestores.has(item.id)) pendingRestores.set(item.id, new Set())
+  const pending = pendingRestores.get(item.id)
+  if (pending.has(recoveryKey)) return
+  pending.add(recoveryKey)
   try {
-    restoringRecoveryId.value = recoveryKey
     const result = await taskCenterApi.restoreFilteredItem(item.id, recoveryId, recoveryRelativePath)
     ElMessage.success(result?.message || '过滤项已还原')
-    await fetchSelectedItemDetail(item.id, { force: true })
-    await refreshTaskCenter(false, { silent: true })
   } catch (error) {
     console.error('还原过滤项失败:', error)
     ElMessage.error('还原失败: ' + (error.response?.data?.detail || error.message))
   } finally {
-    restoringRecoveryId.value = ''
+    pending.delete(recoveryKey)
+    // 整批完成后刷新一次，避免每个响应重复读取完整文件树和任务列表。
+    if (!pending.size) {
+      pendingRestores.delete(item.id)
+      if (selectedItemId.value === item.id) {
+        await detailRequests.get(item.id)?.catch(() => {})
+        if (selectedItemId.value === item.id) await fetchSelectedItemDetail(item.id, { silent: true })
+      }
+      await refreshTaskCenter(false, { silent: true })
+    }
   }
 }
 

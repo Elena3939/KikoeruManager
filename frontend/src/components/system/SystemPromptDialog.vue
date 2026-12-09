@@ -375,9 +375,7 @@ function handleConfirm() {
   background: rgba(241, 245, 249, 0.88);
   color: #1e293b;
   outline: none;
-  box-shadow:
-    0 0 0 2px rgba(255, 255, 255, 0.72),
-    0 0 0 4px rgba(245, 158, 11, 0.28);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.16);
 }
 
 .sp-card.is-confirm-focusable .sp-message {
@@ -592,10 +590,7 @@ function handleConfirm() {
 
 .sp-card.is-confirm-focusable .sp-btn:focus-visible {
   outline: none;
-  box-shadow:
-    0 0 0 2px rgba(255, 255, 255, 0.76),
-    0 0 0 4px rgba(245, 158, 11, 0.36),
-    0 12px 24px rgba(15, 23, 42, 0.14);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2);
 }
 
 .sp-btn-secondary {
@@ -785,9 +780,7 @@ function handleConfirm() {
 :global(html.kikoerumanager-dark .sp-card.is-confirm-focusable .sp-close:focus-visible) {
   background: var(--km-dark-button-bg-hover);
   color: var(--km-dark-text-strong);
-  box-shadow:
-    0 0 0 2px rgba(24, 26, 31, 0.86),
-    0 0 0 4px rgba(245, 158, 11, 0.32);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.18);
 }
 
 :global(html.kikoerumanager-dark .sp-btn-secondary) {
@@ -848,9 +841,6 @@ function handleConfirm() {
 }
 
 :global(html.kikoerumanager-dark .sp-card.is-confirm-focusable .sp-btn:focus-visible) {
-  box-shadow:
-    0 0 0 2px rgba(24, 26, 31, 0.9),
-    0 0 0 4px rgba(245, 158, 11, 0.34),
-    0 12px 24px rgba(0, 0, 0, 0.26);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2);
 }
 </style>

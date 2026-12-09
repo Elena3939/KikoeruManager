@@ -425,7 +425,7 @@ class Task:
             label = f"{label[:42]}...{label[-42:]}"
         return label
     
-    def update_progress(self, progress: int, step: str):
+    def update_progress(self, progress: int, step: str, *, log_prefix: str = "", log_level: str = "info", replace_log_prefix: str = ""):
         """更新进度，同时追加一条 progress_log 条目供邮件 / 详情面板回放。
 
         之前只更新 current_step，结果邮件里 recent_logs 只能拿到最后一个
@@ -444,15 +444,16 @@ class Task:
             if not isinstance(self.task_metadata, dict):
                 self.task_metadata = dict(self.task_metadata or {})
             logs = list(self.task_metadata.get("progress_log") or [])
-            text = str(step or "").strip()
-            if not text:
+            step_text = str(step or "").strip()
+            if not step_text:
                 return
+            text = f"{log_prefix}{step_text}"
             last_text = ""
             last = logs[-1] if logs else None
             if isinstance(last, dict):
                 last_text = str(last.get("message") or last.get("text") or "").strip()
                 last_progress = last.get("progress")
-                if last_text == text and last_progress == self.progress:
+                if last_text == text and last_progress == self.progress and last.get("level") == log_level:
                     return
             now_ts = time.monotonic()
             force_emit = self._should_force_progress_emit(text, normalized_progress)
@@ -466,12 +467,14 @@ class Task:
             ):
                 return
             now = datetime.now()
+            if replace_log_prefix and last_text.startswith(replace_log_prefix):
+                logs.pop()
             logs.append({
                 "time": now.isoformat(),
                 "ts": now.strftime("%H:%M:%S"),
                 "progress": self.progress,
                 "message": text,
-                "level": "info",
+                "level": log_level,
             })
             # 限长 60 条：解压/入库平均 15~20 条，留足余量给重试场景。
             self.task_metadata["progress_log"] = logs[-60:]
@@ -1350,7 +1353,6 @@ class TaskEngine:
             or metadata.get("retry_from_conflicts")
             or metadata.get("retry_conflict_id")
             or metadata.get("conflict_resolution_conflict_id")
-            or metadata.get("manual_retry_password_requested")
             or action in {"RETRY", "KEEP_NEW", "MERGE", "RENAME_VOLUMES"}
         )
 
@@ -8014,7 +8016,12 @@ class TaskEngine:
             def progress_callback(progress: int, step: str, **meta):
                 base_progress = int(((batch_index - 1) / max(total_queries, 1)) * 100)
                 scaled_progress = base_progress + int((max(0, min(100, int(progress or 0))) / 100) * (100 / max(total_queries, 1)))
-                task.update_progress(min(99, scaled_progress), step)
+                prefix = f"[{batch_index}/{total_queries}] " if is_batch else ""
+                counter = "检查可下载资源 "
+                task.update_progress(
+                    min(99, scaled_progress), step, log_prefix=prefix,
+                    replace_log_prefix=f"{prefix}{counter}" if step.startswith(counter) else "",
+                )
                 task.task_metadata = {
                     **(task.task_metadata or {}),
                     'circle_query': circle_query,
@@ -8033,8 +8040,6 @@ class TaskEngine:
                         'is_refresh_all': bool((task.task_metadata or {}).get('is_refresh_all')),
                     },
                 }
-                prefix = f"[{batch_index}/{total_queries}] " if is_batch else ""
-                append_progress_log(f"{prefix}{step}", min(99, scaled_progress))
 
             try:
                 result = await get_circle_completion_service().index_circle_catalog(
@@ -8072,7 +8077,8 @@ class TaskEngine:
                     'circle_name': str(((result.get('summary') or {}).get('circle_name')) or circle_query),
                     'result': result,
                 })
-                append_progress_log(f"[{batch_index}/{total_queries}] 社团索引完成：{circle_query}", None, 'success' if is_batch else 'info')
+                if is_batch:
+                    append_progress_log(f"[{batch_index}/{total_queries}] 社团索引完成：{circle_query}", None, 'success')
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -8140,11 +8146,10 @@ class TaskEngine:
                 'current_circle_query': normalized_circle_queries[-1],
             },
         }
-        task.update_progress(100, f"{summary_step}（成功 {success_count} / 失败 {failed_count}）" if is_batch else summary_step)
-        append_progress_log(
-            f"{summary_step}（成功 {success_count} / 失败 {failed_count}）" if is_batch else summary_step,
+        task.update_progress(
             100,
-            'success',
+            f"{summary_step}（成功 {success_count} / 失败 {failed_count}）" if is_batch else summary_step,
+            log_level='success',
         )
 
     async def _process_circle_completion_refresh_selected(self, task: Task):

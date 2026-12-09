@@ -11,6 +11,7 @@ const runtimeAt = runtime => {
 }
 
 const fileKey = file => String(file?.relative_path || file?.name || '')
+const DOWNLOAD_PREVIEW_LIMIT = 120
 
 export function mergeTransferFiles(previous = [], incoming = [], preserveMissing = true) {
   const oldRows = new Map(previous.map(file => [fileKey(file), file]))
@@ -66,11 +67,11 @@ export function mergeTransferTaskSnapshot(current, incoming) {
     for (const key of ['status', 'display_status', 'progress', 'current_step', 'updated_at', 'error_message']) next[key] = current[key]
   }
   if (Array.isArray(incoming.download_files)) {
-    const preserveFull = current.download_files_truncated === false && incoming.download_files_truncated
-    next.download_files = mergeTransferFiles(current.download_files, incoming.download_files, stale || preserveFull || incoming.download_files_truncated)
-    if (preserveFull) {
-      next.download_files_total = current.download_files_total
-      next.download_files_truncated = false
+    if (incoming.download_files_truncated) {
+      // 以快照首屏为准，只将同一文件较新的实时进度合回来。
+      next.download_files = mergeTransferFiles(current.download_files?.slice(0, DOWNLOAD_PREVIEW_LIMIT), incoming.download_files.slice(0, DOWNLOAD_PREVIEW_LIMIT), false)
+    } else {
+      next.download_files = mergeTransferFiles(current.download_files, incoming.download_files, stale)
     }
   }
   return next
@@ -94,7 +95,19 @@ export function patchTransferTaskEvent(task, event) {
     const runtime = event[`${mode}_runtime`]
     if (runtime && !stale) next[`${mode}_runtime`] = { ...getTransferRuntime(task, mode), ...runtime }
   }
-  if (event.download_file_changes?.length) return { ...next,
-    download_files: mergeTransferFiles(task.download_files, event.download_file_changes) }
+  if (event.download_file_changes?.length) {
+    const rows = task.download_files || []
+    const total = Math.max(Number(task.download_files_total || 0), Number(next.download_runtime?.total_files || 0))
+    if (task.download_files_truncated || total > DOWNLOAD_PREVIEW_LIMIT) {
+      const preview = rows.slice(0, DOWNLOAD_PREVIEW_LIMIT)
+      const keys = new Set(preview.map(fileKey))
+      const changes = preview.length === DOWNLOAD_PREVIEW_LIMIT
+        ? event.download_file_changes.filter(file => keys.has(fileKey(file)))
+        : event.download_file_changes
+      return { ...next, download_files: mergeTransferFiles(preview, changes).slice(0, DOWNLOAD_PREVIEW_LIMIT),
+        download_files_total: total, download_files_truncated: true }
+    }
+    return { ...next, download_files: mergeTransferFiles(rows, event.download_file_changes) }
+  }
   return next
 }

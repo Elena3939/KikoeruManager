@@ -2,6 +2,7 @@ import asyncio
 import copy
 import logging
 import os
+import re
 import time
 from contextvars import ContextVar
 from datetime import datetime
@@ -26,7 +27,7 @@ from .baidu_netdisk_service import (
     sanitize_baidu_netdisk_item,
     sanitize_baidu_netdisk_metadata,
 )
-from ..models.database import ConflictWork, SessionLocal, Task as TaskRecord
+from ..models.database import CircleWork, ConflictWork, SessionLocal, Task as TaskRecord, WorkMetadata
 from ..config.settings import get_config
 
 logger = logging.getLogger(__name__)
@@ -569,6 +570,12 @@ class TaskCenterService:
             out[field] = rows[:preview_limit]
             out[f"{field}_total"] = total
             out[f"{field}_truncated"] = True
+        # 选中资源和错误明细也可能达到万条，详情保留总数及首屏样本。
+        for field in ("selected_resources", "failed_files", "verification_failures"):
+            rows = out.get(field)
+            if isinstance(rows, list) and len(rows) > preview_limit:
+                out[field] = rows[:preview_limit]
+                out[f"{field}_total"] = len(rows)
         return self._json_safe(out)
 
     def _summary_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
@@ -2574,7 +2581,57 @@ class TaskCenterService:
         task = get_task_engine().get_task(task_id)
         if task is None:
             task = self._load_persisted_task(task_id)
-        return self._safe_serialize_engine_task(task, mode="detail") if task else None
+        item = self._safe_serialize_engine_task(task, mode="detail") if task else None
+        if item and item.get("kind") == TaskType.CIRCLE_COMPLETION_BONUS_PROBE.value:
+            metadata = item["details"]["metadata"]
+            result = metadata.get("bonus_probe_result")
+            if isinstance(result, dict):
+                hits = self._build_bonus_probe_hits(result, metadata.get("circle_id"))
+                metadata["bonus_probe_hits"] = hits
+                summary = metadata.get("bonus_probe_summary")
+                if isinstance(summary, dict):
+                    summary["hit_count"] = len(hits)
+        return item
+
+    def _build_bonus_probe_hits(self, result: Dict[str, Any], circle_id: Any) -> List[Dict[str, Any]]:
+        from .circle_image_cache_service import get_circle_image_cache_service
+
+        # 任务快照决定命中范围，当前作品索引只补展示信息。
+        dates_by_code = {}
+        for day in result.get("dates") or []:
+            for value in day.get("hit_rjcodes") or []:
+                code = str(value or "").strip().upper()
+                if re.fullmatch(r"[RVB]J(?:\d{6}|\d{8})", code):
+                    dates_by_code.setdefault(code, day.get("release_date") or "")
+        if not dates_by_code:
+            return []
+
+        with SessionLocal() as db:
+            rows = (
+                db.query(WorkMetadata.rjcode, WorkMetadata.work_name, WorkMetadata.cover_url, CircleWork.title)
+                .outerjoin(CircleWork, (CircleWork.canonical_rjcode == WorkMetadata.rjcode)
+                           & (CircleWork.circle_id == (result.get("circle_id") or circle_id)))
+                .filter(WorkMetadata.rjcode.in_(list(dates_by_code)))
+                .all()
+            )
+        by_code = {row.rjcode: (row.title or row.work_name, row.cover_url) for row in rows}
+        cache = get_circle_image_cache_service()
+        cover_facts = cache.cover_facts(dates_by_code)
+        hits = []
+        for code, date in dates_by_code.items():
+            title, cover = by_code.get(code, ("", ""))
+            cover_url = ""
+            if cover_facts.get(code) is True:
+                cover_url = cache.get_local_url(code) or cache.get_local_url(code, "list")
+            else:
+                continue
+            hits.append({
+                "rjcode": code,
+                "title": title or "",
+                "probe_date": date,
+                "cover_url": cover_url or cover or "",
+            })
+        return hits
 
     def _load_persisted_task(self, task_id: str) -> Optional[Task]:
         """仅在内存任务不存在时回读任务快照，避免正常详情增加数据库查询。"""
@@ -2640,6 +2697,13 @@ class TaskCenterService:
         items = await self._build_all_items(mode="detail")
         for item in items:
             if normalized_item_id and self._safe_text(item.get("id")) == normalized_item_id:
+                if item.get("kind") == TaskType.CIRCLE_COMPLETION_BONUS_PROBE.value:
+                    engine_id = self._safe_text(item.get("engine_task_id") or item.get("entity_id"))
+                    detailed = await run_sync_stage(
+                        "task_center_detail", self._get_engine_item_detail, engine_id
+                    ) if engine_id else None
+                    if detailed:
+                        return detailed
                 return item
             if normalized_engine_task_id and self._safe_text(item.get("engine_task_id")) == normalized_engine_task_id:
                 return item

@@ -65,7 +65,8 @@
       </div>
 
       <!-- 当前状态 -->
-      <section class="border-b border-slate-200 px-4 pt-3.5 pb-3.5">
+      <CircleTaskResult v-if="isCircleResultTask(item)" :item="item" :status="statusForPill(item)" />
+      <section v-if="!isCircleResultTask(item) || (item.error_message && !isCancelledTask(item))" class="border-b border-slate-200 px-4 pt-3.5 pb-3.5">
         <span class="mb-2 flex items-center gap-1.5 text-[11.5px] font-bold uppercase tracking-[0.06em] text-slate-500">
           <span class="h-1 w-1 rounded-full bg-indigo-500" />
           当前状态
@@ -97,7 +98,7 @@
           </template>
         </div>
 
-        <div v-if="showProgress(item)" class="mt-2 flex items-center gap-2">
+        <div v-if="!isCircleResultTask(item) && showProgress(item)" class="mt-2 flex items-center gap-2">
           <div class="h-2 flex-1 overflow-hidden rounded-full bg-slate-100">
             <div class="h-full rounded-full transition-all duration-700 ease-out" :class="domainMeta(item.domain).bar" :style="{ width: `${item.progress}%` }" />
           </div>
@@ -127,18 +128,16 @@
           v-if="getDLsiteFailureReason(item)"
           class="mt-2 flex max-h-[160px] items-start gap-1.5 overflow-y-auto rounded-[10px] border px-3 py-2 text-[11.5px] break-words detail-scroll"
           :class="item.status === 'completed'
-            ? 'border-emerald-200 bg-gradient-to-br from-emerald-50 to-white text-emerald-800 shadow-[0_2px_8px_-4px_rgba(16,185,129,0.2)]'
+            ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
             : 'border-rose-200 bg-gradient-to-br from-rose-50 to-white text-rose-700 shadow-[0_2px_8px_-4px_rgba(225,29,72,0.18)]'"
         >
-          <component
-            :is="item.status === 'completed' ? CheckCircle : AlertTriangle"
+          <AlertTriangle
             :size="12"
             :stroke-width="2.3"
             class="mt-px flex-shrink-0"
           />
           <span>
-            <b v-if="item.status === 'completed'" class="mr-0.5 font-bold">已修复 ·</b>
-            DLsite 抓取失败原因：{{ getDLsiteFailureReason(item) }}
+            DLsite 来源提示：{{ getDLsiteFailureReason(item) }}
           </span>
         </div>
 
@@ -231,7 +230,7 @@
       <section v-if="circleMeta.length" class="border-b border-slate-200 px-4 pt-3.5 pb-3.5">
         <span class="mb-2.5 flex items-center gap-1.5 text-[11.5px] font-bold uppercase tracking-[0.06em] text-slate-500">
           <span class="h-1 w-1 rounded-full bg-violet-500" />
-          进度元信息
+          {{ item.kind === 'circle_completion_index' ? '索引统计' : '进度元信息' }}
         </span>
         <div class="grid grid-cols-2 gap-x-6 gap-y-2.5">
           <div
@@ -246,7 +245,6 @@
         </div>
       </section>
 
-      <!-- 进度日志（终端风） -->
       <section v-if="circleLog.length" class="border-b border-slate-200 px-4 pt-3.5 pb-3.5">
         <span class="mb-2 flex items-center gap-1.5 text-[11.5px] font-bold uppercase tracking-[0.06em] text-slate-500">
           <span class="h-1 w-1 rounded-full bg-sky-500" />
@@ -335,7 +333,7 @@
               :key="`${item.id}-${section.key}-${entry.key}`"
               class="task-file-tree-row tree-row"
               :class="{
-                'tree-row-filtered': entry.status === 'removed',
+                'tree-row-filtered': entry.status === 'removed' || entry.allChildrenRemoved,
                 'tree-row-restored': entry.status === 'restored',
               }"
               :style="{ height: `${virtualRow.size}px`, transform: `translateY(${virtualRow.start}px)`, paddingLeft: `${entry.depth * 16 + 8}px` }"
@@ -355,7 +353,7 @@
                 <span
                   class="tree-main-target"
                   :class="{
-                    'tree-main-target-filtered': entry.status === 'removed',
+                    'tree-main-target-filtered': entry.status === 'removed' || entry.allChildrenRemoved,
                     'tree-main-target-restored': entry.status === 'restored',
                   }"
                 >
@@ -366,6 +364,7 @@
                     <span v-if="entry.status === 'removed'" class="tree-removed-badge">
                       {{ entry.removedByDirectory ? '随目录删除' : '已删除' }}
                     </span>
+                    <span v-else-if="entry.allChildrenRemoved" class="tree-removed-badge">内容均已删除</span>
                     <span v-else-if="entry.status === 'restored'" class="tree-restored-badge">已还原</span>
                   </span>
                 </span>
@@ -378,7 +377,7 @@
       </section>
 
       <!-- 路径信息：label + 行内 code，无重边框 -->
-      <section class="border-b border-slate-200 px-4 pt-3.5 pb-3.5">
+      <section v-if="!isCircleResultTask(item) && item.kind !== 'circle_completion_index'" class="border-b border-slate-200 px-4 pt-3.5 pb-3.5">
         <span class="mb-2.5 flex items-center gap-1.5 text-[11.5px] font-bold uppercase tracking-[0.06em] text-slate-500">
           <span class="h-1 w-1 rounded-full bg-slate-500" />
           路径信息
@@ -428,16 +427,16 @@
       <button
         type="button"
         class="task-filter-restore-menu__action"
-        :disabled="!restoreMenu.availability.enabled || restoringRecoveryId === restoreEntryKey(restoreMenu.entry)"
+        :disabled="!restoreMenu.availability.enabled || isRestorePending(restoreMenu.entry)"
         @click="restoreSelectedEntry"
       >
         <RefreshCw
-          v-if="restoringRecoveryId === restoreEntryKey(restoreMenu.entry)"
+          v-if="isRestorePending(restoreMenu.entry)"
           :size="15"
           class="animate-spin"
         />
         <RotateCcw v-else :size="15" :stroke-width="2.3" />
-        <span>{{ restoreMenu.entry.type === 'dir' ? '还原目录' : '还原文件' }}</span>
+        <span>{{ isRestorePending(restoreMenu.entry) ? '等待还原结果' : restoreMenu.entry.type === 'dir' ? '还原目录' : '还原文件' }}</span>
       </button>
       <div v-if="!restoreMenu.availability.enabled" class="task-filter-restore-menu__hint">
         {{ restoreMenu.availability.reason }}
@@ -466,6 +465,8 @@ import {
 } from 'lucide-vue-next'
 import AppEmptyState from '../common/AppEmptyState.vue'
 import StatusPill from '../dashboard/StatusPill.vue'
+import CircleTaskResult from './CircleTaskResult.vue'
+import { isCircleResultTask } from './_circleTaskResult.js'
 import { getTaskDomainMeta, getTaskSubtypeMeta } from '../common/taskDomainMeta.js'
 import { getHttpDownloadDisplayMeta } from '../common/httpDownloadPlatformMeta.js'
 import { classifyLibraryEntryKind, libraryEntryIconFor } from '../library/_libraryFileKind.js'
@@ -486,7 +487,7 @@ const props = defineProps({
   getRecoveredNotice: { type: Function, required: true },
   getDLsiteFailureReason: { type: Function, required: true },
   getOutputPath: { type: Function, required: true },
-  restoringRecoveryId: { type: String, default: '' },
+  restoringRecoveryKeys: { type: Set, default: () => new Set() },
 })
 
 const emit = defineEmits([
@@ -610,13 +611,13 @@ function closeRestoreMenu() {
 
 function restoreSelectedEntry() {
   const current = restoreMenu.value
-  if (!current?.availability?.enabled || props.restoringRecoveryId === restoreEntryKey(current.entry)) return
+  if (!current?.availability?.enabled || isRestorePending(current.entry)) return
   emit('restore-filtered', { entry: current.entry })
   closeRestoreMenu()
 }
 
-function restoreEntryKey(entry) {
-  return entry?.recoveryKey || entry?.recoveryId || ''
+function isRestorePending(entry) {
+  return props.restoringRecoveryKeys.has(entry?.recoveryKey || entry?.recoveryId || '')
 }
 
 onMounted(() => {

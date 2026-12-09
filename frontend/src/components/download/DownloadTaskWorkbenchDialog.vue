@@ -225,7 +225,7 @@
                         </div>
                       </div>
 
-                      <div v-if="getUnifiedFileRows(task).length" class="v1-detail-section">
+                      <div v-if="getDetailFileRows(task).length || hasPagedFiles(task)" class="v1-detail-section">
                         <div class="v1-detail-section-head">
                           <div>
                             <div class="v1-detail-section-label">文件明细</div>
@@ -235,9 +235,17 @@
                             </div>
                           </div>
                           <div class="v1-detail-section-count">
-                            <template v-if="task?.download_files_truncated">预览 {{ getUnifiedFileRows(task).length }} / {{ task.download_files_total }} 项</template>
+                            <template v-if="hasPagedFiles(task)">{{ getFilePage(task) + 1 }} / {{ getFilePageCount(task) }} 页 · {{ getFileTotal(task) }} 项</template>
                             <template v-else>{{ getUnifiedFileRows(task).length }} 项</template>
                           </div>
+                        </div>
+                        <div v-if="hasPagedFiles(task)" class="v1-file-pagination">
+                          <StatefulButton tone="neutral" :disabled="getFilePage(task) === 0 || isFilePageLoading(task)" @click="loadFilePage(task, getFilePage(task) - 1)">
+                            <ChevronLeft :size="14" />上一页
+                          </StatefulButton>
+                          <StatefulButton tone="neutral" :disabled="getFilePage(task) + 1 >= getFilePageCount(task) || isFilePageLoading(task)" @click="loadFilePage(task, getFilePage(task) + 1)">
+                            下一页<ChevronRight :size="14" />
+                          </StatefulButton>
                         </div>
                         <div
                           class="v1-file-list"
@@ -360,8 +368,9 @@
 import { ElMessage } from 'element-plus'
 import { openVerificationPopup } from '../../utils/browserVerificationPopup'
 import { DotLottieVue } from '@lottiefiles/dotlottie-vue'
-import { Archive, AlertCircle, ArrowUpToLine, CheckCircle2, Clock3, Cloud, CloudDownload, Download, HardDriveUpload, Minimize2, Pause, Play, RefreshCw, Search, TriangleAlert, X, XCircle, Zap } from 'lucide-vue-next'
-import { computed, nextTick, onUpdated, ref, watch } from 'vue'
+import { Archive, AlertCircle, ArrowUpToLine, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Cloud, CloudDownload, Download, HardDriveUpload, Minimize2, Pause, Play, RefreshCw, Search, TriangleAlert, X, XCircle, Zap } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, onUpdated, ref, shallowReactive, watch } from 'vue'
+import { taskCenterApi } from '../../api'
 import { useResizeObserver } from '@vueuse/core'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import downloadIconAnimation from '../../assets/anime/download-icon-clean.json?url'
@@ -409,7 +418,6 @@ const emit = defineEmits([
   'resume-task',
   'cancel-task',
   'dismiss-task',
-  'load-files',
 ])
 
 const activeFilter = ref('all')
@@ -429,6 +437,68 @@ const virtualFileListRef = ref(null)
 const fileScrollMargin = ref(0)
 const unifiedRowsCache = new WeakMap()
 const isUploadMode = computed(() => props.transferMode === 'upload')
+const FILE_PAGE_SIZE = 120
+const filePages = shallowReactive(new Map())
+const filePageRequests = shallowReactive(new Map())
+onBeforeUnmount(() => {
+  for (const controller of filePageRequests.values()) controller.abort()
+})
+
+const fileTaskId = task => String(task?.active_task_id || task?.id || '')
+const hasPagedFiles = task => !isUploadMode.value && Boolean(task?.download_files_truncated)
+const getFilePage = task => filePages.get(fileTaskId(task))?.page || 0
+const getFileTotal = task => Math.max(Number(task?.download_files_total || 0), filePages.get(fileTaskId(task))?.total || 0)
+const getFilePageCount = task => Math.max(1, Math.ceil(getFileTotal(task) / FILE_PAGE_SIZE))
+const isFilePageLoading = task => filePageRequests.has(fileTaskId(task))
+const detailPageRows = new WeakMap()
+
+function getDetailFileRows(task) {
+  const page = hasPagedFiles(task) ? filePages.get(fileTaskId(task)) : null
+  if (!page?.page) return getUnifiedFileRows(task)
+  const cached = detailPageRows.get(page)
+  if (cached?.task === task) return cached.rows
+  const keys = new Set(page.rows.map(file => file.relative_path || file.name))
+  const relevant = files => (files || []).filter(file => keys.has(file.relative_path || file.name))
+  const rows = buildUnifiedFileRows({
+    ...task,
+    task_metadata: { ...task.task_metadata, selected_resources: [] },
+    download_files: page.rows,
+    upload_files: relevant(task.upload_files),
+    uploaded_files: relevant(task.uploaded_files),
+    failed_files: relevant(task.failed_files),
+  })
+  detailPageRows.set(page, { task, rows })
+  return rows
+}
+
+async function loadFilePage(task, page, silent = false) {
+  const id = fileTaskId(task)
+  if (!id || page < 0 || page >= getFilePageCount(task) || filePageRequests.has(id)) return
+  const controller = new AbortController()
+  filePageRequests.set(id, controller)
+  try {
+    if (page === 0) {
+      filePages.delete(id)
+      return
+    }
+    const result = await taskCenterApi.getItemFiles({
+      engine_task_id: id, offset: page * FILE_PAGE_SIZE, limit: FILE_PAGE_SIZE,
+    }, { signal: controller.signal })
+    if (controller.signal.aborted) return
+    filePages.set(id, {
+      page, rows: Array.isArray(result?.items) ? result.items : [],
+      total: Number(result?.total) || 0, status: task.status,
+    })
+  } catch (error) {
+    if (!controller.signal.aborted && !silent) {
+      ElMessage.error(error.response?.data?.detail || '加载文件明细失败')
+      throw error
+    }
+  } finally {
+    if (filePageRequests.get(id) === controller) filePageRequests.delete(id)
+  }
+}
+
 
 function handleRefresh() {
   emit('refresh')
@@ -472,12 +542,37 @@ const filteredTasks = computed(() => {
   })
 })
 
+const visibleFilePageIds = computed(() => props.visible
+  ? filteredTasks.value.filter(task => expandedTaskIds.value.has(task.id) && hasPagedFiles(task)).map(fileTaskId)
+  : [])
+
+watch(() => visibleFilePageIds.value.join(','), (value, _, onCleanup) => {
+  const ids = new Set(value ? value.split(',') : [])
+  for (const [id, controller] of filePageRequests) {
+    if (ids.has(id)) continue
+    controller.abort()
+    filePageRequests.delete(id)
+  }
+  for (const id of filePages.keys()) if (!ids.has(id)) filePages.delete(id)
+  if (!ids.size) return
+  const timer = setInterval(() => {
+    for (const task of filteredTasks.value) {
+      const id = fileTaskId(task)
+      const page = filePages.get(id)
+      if (ids.has(id) && page && (isTaskProcessing(task) || page.status !== task.status)) {
+        void loadFilePage(task, page.page, true)
+      }
+    }
+  }, 2000)
+  onCleanup(() => clearInterval(timer))
+})
+
 const virtualFileTask = computed(() => {
   let candidate = null
   let candidateLength = 0
   for (const task of filteredTasks.value) {
     if (!expandedTaskIds.value.has(task.id)) continue
-    const length = getUnifiedFileRows(task).length
+    const length = getDetailFileRows(task).length
     if (length > candidateLength) {
       candidate = task
       candidateLength = length
@@ -487,7 +582,7 @@ const virtualFileTask = computed(() => {
 })
 const virtualFileRows = computed(() => {
   const task = virtualFileTask.value
-  return task ? getUnifiedFileRows(task) : []
+  return task ? getDetailFileRows(task) : []
 })
 const fileRowVirtualizer = useVirtualizer(computed(() => ({
   count: virtualFileRows.value.length,
@@ -525,7 +620,7 @@ function measureVirtualFileRow(element) {
 }
 
 function getRenderedFileEntries(task) {
-  const rows = getUnifiedFileRows(task)
+  const rows = getDetailFileRows(task)
   if (!isVirtualizedFileTask(task)) {
     return rows.map((file, index) => ({ file, index, virtualRow: null }))
   }
@@ -645,13 +740,9 @@ watch(() => mergedTasks.value.map(task => task.id).join(':'), () => {
 }, { immediate: true })
 
 function toggleExpanded(taskId) {
-  const task = mergedTasks.value.find(item => item.id === taskId)
   const next = new Set(expandedTaskIds.value)
   if (next.has(taskId)) next.delete(taskId)
-  else {
-    next.add(taskId)
-    if (task?.download_files_truncated) emit('load-files', task)
-  }
+  else next.add(taskId)
   expandedTaskIds.value = next
 }
 
@@ -965,7 +1056,7 @@ function mergeTaskGroup(group) {
       ...(primary?.task_metadata || {}),
       session_id: getTaskSessionId(base),
       selected_resources: mergedSelectedResources,
-      selected_resource_count: mergedSelectedResources.length || Number(base?.task_metadata?.selected_resource_count || 0),
+      selected_resource_count: Math.max(mergedSelectedResources.length, getTaskResourceCount(base)),
     },
     download_files: mergedFileCollections.download_files,
     upload_files: mergedFileCollections.upload_files,
@@ -1248,7 +1339,11 @@ function getTaskUploadedBytes(task) {
 }
 
 function getTaskResourceCount(task) {
-  const explicit = Number(task?.task_metadata?.selected_resource_count || task?.session_state?.selected_resource_count || 0)
+  const explicit = Math.max(
+    Number(task?.task_metadata?.selected_resource_count || task?.session_state?.selected_resource_count || 0),
+    Number(task?.download_files_total || 0),
+    Number(getDownloadRuntime(task)?.total_files || 0),
+  )
   if (explicit > 0) return explicit
   const selectedResources = Array.isArray(task?.task_metadata?.selected_resources) ? task.task_metadata.selected_resources.length : 0
   if (selectedResources > 0) return selectedResources
@@ -1256,6 +1351,8 @@ function getTaskResourceCount(task) {
 }
 
 function getDownloadCompletedCount(task) {
+  const completed = getDownloadRuntime(task)?.completed_files
+  if (completed != null) return Number(completed) || 0
   return getUnifiedFileRows(task).filter(item => Number(item.total || 0) > 0 && Number(item.downloadedBytes || 0) >= Number(item.total || 0)).length
 }
 
@@ -1264,6 +1361,7 @@ function getUploadCompletedCount(task) {
 }
 
 function getFailureCount(task) {
+  if (task?.failed_files_total != null) return Number(task.failed_files_total) || 0
   return getUnifiedFileRows(task).filter(item => item.tone === 'danger').length
 }
 
@@ -1503,10 +1601,10 @@ function getUnifiedFileRows(task) {
     uploadRuntime?.current_relative_path,
   ].map(item => String(item ?? '')).join('|')
   const cached = unifiedRowsCache.get(task)
-  if (cached?.signature === signature) return cached.rows
+  if (cached?.signature === signature && cached.downloadFiles === downloadFiles) return cached.rows
 
   const rows = buildUnifiedFileRows(task)
-  unifiedRowsCache.set(task, { signature, rows })
+  unifiedRowsCache.set(task, { signature, rows, downloadFiles })
   return rows
 }
 
@@ -1591,6 +1689,8 @@ function buildUnifiedFileRows(task) {
     if (String(file.stage || '').endsWith('_failed')) {
       row.stageLabel = row.statusText = '下载失败'
       row.tone = 'danger'
+      row.reason = file.reason || file.error_message || ''
+      row.retryable = props.enableFileRetry && Boolean(file.relative_path || file.name)
       row.downloadSpeedVisible = false
     } else if (progress < 100 && ['queued', 'pending'].includes(file.stage)) {
       row.stageLabel = row.statusText = '等待下载'
@@ -1874,6 +1974,7 @@ function buildUnifiedFileRows(task) {
 .v1-detail-section-subtitle { margin-top: 3px; color: #64748b; font-size: 11px; font-weight: 650; }
 .v1-detail-section-count { flex-shrink: 0; border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.28); background: rgba(255, 255, 255, 0.86); color: #475569; font-size: 10.5px; font-weight: 800; line-height: 20px; padding: 0 8px; }
 .v1-file-list,.v1-log-list { margin-top: 8px; }
+.v1-file-pagination { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 .v1-file-list {
   display: grid;
   gap: 0;

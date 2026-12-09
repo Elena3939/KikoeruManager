@@ -64,9 +64,9 @@
                       :key="kikoeruCheckResult.cover_url"
                       :src="kikoeruCheckResult.cover_url"
                       :alt="kikoeruCheckResult.title || kikoeruCheckResult.requested_rjcode || 'DLsite 主图'"
-                      :data-rjcode="kikoeruCheckResult.cover_rjcode"
                       loading="lazy"
-                      @error="handleKikoeruCoverError"
+                      referrerpolicy="no-referrer"
+                      @error="kikoeruCheckResult.cover_url = ''"
                     >
                   </figure>
                   <div class="kikoeru-result-copy">
@@ -701,43 +701,6 @@ function formatKikoeruOwnedLabel(hitRows = []) {
   return `${first.rjcode}(${kikoeruVariantShortLabel(first.variant_label)})`
 }
 
-function buildDlsiteCoverUrl(rjcode = '', variant = 'main') {
-  const normalized = normalizeRJCode(rjcode)
-  const match = normalized.match(/^RJ(\d{6}|\d{8})$/)
-  if (!match) return ''
-  const folderUpper = (Math.floor(Number(match[1]) / 1000) + 1) * 1000
-  const folder = match[1].length === 8
-    ? `RJ${String(folderUpper).padStart(8, '0')}`
-    : `RJ${String(folderUpper).padStart(6, '0')}`
-  const suffix = variant === 'sam' ? '_img_sam.jpg' : '_img_main.jpg'
-  return `https://img.dlsite.jp/modpub/images2/work/doujin/${folder}/${normalized}${suffix}`
-}
-
-function pickKikoeruCoverRJCode(result = {}, requestedRJCode = '') {
-  return normalizeRJCode(
-    result?.requested_rjcode
-    || requestedRJCode
-    || result?.matched_rjcode
-    || result?.linked_rjcodes?.[0]
-    || ''
-  )
-}
-
-function handleKikoeruCoverError(event) {
-  const img = event?.target
-  if (!img) return
-  if (!img.dataset.fallbackTried) {
-    img.dataset.fallbackTried = '1'
-    const rjcode = img.dataset.rjcode || kikoeruCheckResult.value?.cover_rjcode || ''
-    const fallback = buildDlsiteCoverUrl(rjcode, 'sam')
-    if (fallback && fallback !== img.src) {
-      img.src = fallback
-      return
-    }
-  }
-  img.closest('.kikoeru-result-cover')?.classList.add('is-hidden')
-}
-
 function applyLinkedWorkDisplayLabels(result = {}, linkedWorksForDisplay = []) {
   if (!result?.found) return result
   const matchedRJCode = normalizeRJCode(result.matched_rjcode || '')
@@ -780,7 +743,6 @@ function normalizeKikoeruCheckResult(result = {}, requestedRJCode = '') {
     || hitRows.length > 0
   )
   const matchedLabel = formatKikoeruOwnedLabel(hitRows)
-  const coverRJCode = pickKikoeruCoverRJCode(result, requestedRJCode)
   return {
     requested_rjcode: String(result?.rjcode || requestedRJCode || '').trim(),
     found: mergedFound,
@@ -794,8 +756,6 @@ function normalizeKikoeruCheckResult(result = {}, requestedRJCode = '') {
     message: String(result?.message || '').trim(),
     linked_rjcodes: [],
     linked_labels: [],
-    cover_rjcode: coverRJCode,
-    cover_url: buildDlsiteCoverUrl(coverRJCode, 'main'),
     linked_works_total: Number(result?.total_checked || 0),
     hit_rows: hitRows
   }
@@ -875,10 +835,11 @@ async function runKikoeruDuplicateTest() {
   kikoeruCheckResult.value = null
   try {
     const [linkedWorksResult, checkResult] = await withKikoeruAction(() => Promise.all([
-      kikoeruApi.linkedWorks(rjcode, { includeFullLinkage: true, cueLanguages: 'CHI_HANS,CHI_HANT,ENG,JPN' }),
+      kikoeruApi.linkedWorks(rjcode, { includeFullLinkage: true, cueLanguages: 'CHI_HANS,CHI_HANT,ENG,JPN', includeCover: true }),
       kikoeruApi.check(rjcode, true)
     ]))
     const normalizedResult = normalizeKikoeruCheckResult(checkResult, rjcode)
+    normalizedResult.cover_url = linkedWorksResult?.dlsite_cover_url || ''
     const linkedWorksForDisplay = extractLinkedWorksForDisplay(linkedWorksResult, rjcode)
     normalizedResult.linked_rjcodes = linkedWorksForDisplay.map(item => item.rjcode)
     normalizedResult.linked_labels = linkedWorksForDisplay.map(item => item.label)
@@ -1479,10 +1440,6 @@ async function pollEmailWatcherNow() {
   height: 100%;
   display: block;
   object-fit: contain;
-}
-
-.kikoeru-result-cover.is-hidden {
-  display: none;
 }
 
 .kikoeru-result-meta {

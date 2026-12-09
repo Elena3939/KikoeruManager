@@ -188,11 +188,11 @@
                   <component v-else :is="task.icon" :size="17" />
                   <span class="logs-active-label" :title="task.label">{{ task.label }}</span>
                   <span v-if="task.retrying" class="logs-active-retry" title="本轮为重试任务"><RefreshCw :size="10" />重试</span>
-                  <span class="logs-active-phase">{{ task.finished ? (task.failed ? '失败' : task.cancelled ? '已取消' : '已完成') : task.phase }}</span>
-                  <strong>{{ task.progress }}<small>%</small></strong>
+                  <span class="logs-active-phase" :title="task.archiveName">{{ task.finished ? (task.failed ? '失败' : task.cancelled ? '已取消' : '已完成') : task.phase }}</span>
+                  <strong v-if="task.progress !== null" :title="task.archiveName">{{ task.progress }}<small>%</small></strong>
                 </div>
-                <div class="logs-active-track" :class="{ 'is-running': !task.finished }" role="progressbar" :aria-label="`${task.label}进度`" :aria-valuenow="task.progress" aria-valuemin="0" aria-valuemax="100">
-                  <div class="logs-active-fill" :style="{ width: `${task.progress}%` }" />
+                <div class="logs-active-track" :class="{ 'is-running': !task.finished }" role="progressbar" :aria-label="task.archiveName ? `${task.archiveName}解压进度` : `${task.label}进度`" :aria-valuenow="task.progress" aria-valuemin="0" aria-valuemax="100">
+                  <div class="logs-active-fill" :style="{ width: `${task.progress ?? 0}%` }" />
                   <div v-if="!task.finished && !task.progress" class="logs-active-indeterminate" />
                 </div>
                 <div v-if="task.hasSpeed || task.hasBytes || task.fileCount" class="logs-active-details">
@@ -1614,7 +1614,7 @@ function updateActiveTask(event, fromSnapshot = false) {
     [/下载/, '下载'], [/校验|验证/, '校验'], [/元数据|作品信息/, '元数据'],
     [/过滤/, '过滤'], [/重命名/, '重命名'],
   ].find(([pattern]) => pattern.test(currentStep))?.[1]
-  const phase = ioActive ? resolveLogTaskPhase(runtime.phase)
+  const phase = ioActive ? (ioRuntime.speed_kind === 'extract_output' ? '当前包解压' : resolveLogTaskPhase(runtime.phase))
     : stepPhase || resolveLogTaskPhase(runtime.phase || runtime.stage, taskType)
   const domain = event.domain || old?.domain || ({
     auto_process: 'import', process_existing_folder: 'existing_folder',
@@ -1634,7 +1634,8 @@ function updateActiveTask(event, fromSnapshot = false) {
   } : {})
   const sourceKey = source.key
   const number = value => Math.max(0, Number(value) || 0)
-  const speedLabel = ioActive ? (runtime.speed_kind === 'read' ? '解压' : '移动')
+  const extractingOutput = !finished && ioActive && ioRuntime.speed_kind === 'extract_output'
+  const speedLabel = ioActive ? (ioRuntime.phase === 'extract' ? '解压' : '移动')
     : phase === '入库' ? '入库' : /上传/.test(phase) ? '上传' : /下载|接收/.test(phase) ? '下载' : ''
   const hasSpeed = !finished && !!speedLabel && runtime.speed_bytes_per_sec != null
     && Number.isFinite(Number(runtime.speed_bytes_per_sec))
@@ -1649,9 +1650,12 @@ function updateActiveTask(event, fromSnapshot = false) {
     : (backendEta || (speed > 0 && total > bytes ? Math.ceil((total - bytes) / speed) : null))
   const now = Date.now()
   const incomingProgress = Number(event.progress)
-  const progress = !newAttempt && isUploadTask && Number.isFinite(incomingProgress)
-    ? Math.max(Number(old?.progress || 0), incomingProgress)
-    : Math.min(100, number(event.progress ?? old?.progress))
+  const taskProgress = !newAttempt && isUploadTask && Number.isFinite(incomingProgress)
+    ? Math.max(Number(old?.taskProgress || 0), incomingProgress)
+    : Math.min(100, number(event.progress ?? old?.taskProgress))
+  const progress = extractingOutput
+    ? (total > 0 ? Math.min(100, Math.floor(bytes / total * 100)) : null)
+    : taskProgress
   const task = {
     id, runtime, transferRuntime, ioRuntime, taskType, kind, status, domain, subtype, currentStep, retryCount, sourceKey,
     sourcePlatforms: source.platforms, sourceIcon: source.iconSrc, sourceName: source.iconLabel,
@@ -1659,7 +1663,7 @@ function updateActiveTask(event, fromSnapshot = false) {
     retrying: !!(event.retry_from_conflicts || metadata.retry_from_conflicts || metadata.linked_conflict_retrying
       || event.details?.retrying || metadata.retry_conflict_id || retryCount > 0 || old?.retrying),
     label: event.rjcode || event.title || event.source_label || old?.label || id.slice(0, 8),
-    progress, finished,
+    progress, taskProgress, finished, archiveName: extractingOutput ? ioRuntime.archive_name : null,
     failed: ['failed', 'partial_failed'].includes(status), cancelled: status === 'cancelled',
     speed, speedLabel, hasSpeed, hasBytes, bytes, total, eta, fileIndex: runtime.file_index ?? runtime.current_file_index ?? runtime.completed_files ?? 0,
     fileCount: runtime.file_count ?? runtime.total_files ?? 0,
