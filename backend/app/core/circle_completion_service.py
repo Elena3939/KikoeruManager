@@ -56,7 +56,12 @@ from .dlsite_service import (
 )
 from .dlsite_bonus_probe_service import DLsiteBonusProbeService, get_dlsite_bonus_probe_service
 from .metadata_service import MetadataService
-from .release_dates import is_unreleased, normalize_expected_release_date, release_date_end
+from .preorder_release_refresh_service import load_due_preorder_works
+from .release_dates import (
+    is_unreleased,
+    normalize_expected_release_date,
+    release_date_end,
+)
 from .release_dates import is_unreleased as release_is_unreleased
 from .ttl_cache import TTLCache
 
@@ -1524,43 +1529,7 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             db.close()
 
     def _load_incremental_release_refresh_members(self, circle_id: str) -> set[str]:
-        """找出仍处于预售或缺少发售日的已有作品，增量索引时重新核对日期。"""
-        db = SessionLocal()
-        try:
-            rows = db.query(CircleWork).filter(CircleWork.circle_id == circle_id).all()
-            codes = {
-                self.normalize_rjcode(code)
-                for row in rows
-                for code in (row.canonical_rjcode, row.display_rjcode, *(row.linked_rjcodes or []))
-                if self.normalize_rjcode(code)
-            }
-            if not codes:
-                return set()
-            metadata = {
-                self.normalize_rjcode(row.rjcode): str(row.release_date or '').strip()
-                for row in db.query(WorkMetadata).filter(WorkMetadata.rjcode.in_(codes)).all()
-            }
-            refresh = {
-                code for code in codes
-                if not metadata.get(code) or is_unreleased(metadata.get(code))
-            }
-            cache = get_circle_image_cache_service()
-            for row in rows:
-                canonical = self.normalize_rjcode(row.canonical_rjcode)
-                cover_url = str(row.image_url or "")
-                cover_code = cache.cache_rjcode_for_url(cover_url, row.display_rjcode or canonical)
-                if cover_code and (
-                    cache.dlsite_cover_stage(cover_url) == "preview"
-                    or cache.has_preview_cover(cover_code, "card")
-                    or cache.has_preview_cover(cover_code, "list")
-                    or any(self._legacy_preview_cover_variants(
-                        cache, row, cover_code, metadata.get(cover_code) or metadata.get(canonical),
-                    ))
-                ):
-                    refresh.update(filter(None, (canonical, self.normalize_rjcode(row.display_rjcode), cover_code)))
-            return refresh
-        finally:
-            db.close()
+        return set().union(*load_due_preorder_works(circle_id).values())
 
     @staticmethod
     def _legacy_preview_cover_variants(cache, row, cover_code, release_date):
@@ -1573,6 +1542,17 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         for variant in ("card", "list"):
             if cache.cached_before_release(cover_code, variant, released_on):
                 yield variant
+
+    def _released_cover_refresh_variants(
+        self, cache, cover_code, released_card_url, released_list_url,
+    ):
+        return tuple(
+            variant for variant in ("card", "list")
+            if cache.has_preview_cover(cover_code, variant)
+            or not cache.has_released_source(
+                cover_code, variant, released_card_url if variant == "card" else released_list_url,
+            )
+        )
 
     def _variant_group(self, link_type: Any, lang: Any) -> Dict[str, str]:
         normalized_type = str(link_type or "").strip().lower()
@@ -4418,14 +4398,20 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     continue
                 seen.add(dedupe_key)
 
-                display_rjcode = self.normalize_rjcode(work.display_rjcode) or canonical
+                indexed_display = self.normalize_rjcode(work.display_rjcode) or canonical
+                is_bonus_work = bool(work.is_bonus_work)
+                # 特典的关联编号可能是父作品，不能当成特典的展示版本。
+                display_rjcode = normalized_rj if normalized_rj and not is_bonus_work else indexed_display
+                metadata = metadata_map.get(display_rjcode) or {}
                 title = str(work.title or "").strip()
+                if display_rjcode != indexed_display:
+                    title = str(metadata.get("work_name") or title).strip()
                 if not title:
-                    title = str((metadata_map.get(display_rjcode) or metadata_map.get(canonical) or {}).get("work_name") or "").strip()
+                    title = str(metadata.get("work_name") or (metadata_map.get(canonical) or {}).get("work_name") or "").strip()
                 release_date = str((metadata_map.get(display_rjcode) or metadata_map.get(canonical) or {}).get("release_date") or "").strip()
                 cvs = list((metadata_map.get(display_rjcode) or metadata_map.get(canonical) or {}).get("cvs") or [])
                 normalized_cover = self._normalize_dlsite_cover_url(
-                    work.image_url,
+                    work.image_url if display_rjcode == indexed_display else metadata.get("cover_url"),
                     display_rjcode or canonical,
                     is_unreleased=self._is_future_release_date(release_date),
                 )
@@ -4446,8 +4432,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 )
 
                 actual_owned_codes = set(self._actual_owned_rjcodes(owned_row))
-                is_bonus_work = bool(work.is_bonus_work)
-                owned_codes = {display_rjcode} if is_bonus_work else {canonical, display_rjcode}
+                if is_bonus_work or normalized_rj:
+                    owned_codes = {display_rjcode}
+                else:
+                    owned_codes = {canonical, display_rjcode, *(work.linked_rjcodes or [])}
                 owned = bool(actual_owned_codes.intersection(owned_codes))
 
                 results.append({
@@ -5374,6 +5362,11 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                         evidence_status=row["evidence_status"],
                         cached_at=now,
                     ))
+            from .circle_completion_changes import enqueue_canonical_link_changes
+            enqueue_canonical_link_changes(
+                db,
+                all_canonical_codes | all_linked_codes,
+            )
             db.commit()
             return {
                 "groups_committed": len(latest_by_canonical),
@@ -5825,10 +5818,16 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                             evidence_status=row.get("evidence_status") or "unverified",
                             cached_at=datetime.now(),
                         ))
+                    from .circle_completion_changes import enqueue_canonical_link_changes
+                    enqueue_canonical_link_changes(
+                        db,
+                        {canonical_rjcode, *(row["linked_rjcode"] for row in link_rows)},
+                    )
                     db.commit()
                 except Exception:
                     db.rollback()
                     logger.warning("[社团补全] 写入 canonical 链失败 %s", normalized_rj, exc_info=True)
+                    raise
                 finally:
                     db.close()
 
@@ -6766,6 +6765,9 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     response = await client.get(
                         url, headers=headers, timeout=12.0, follow_redirects=False
                     )
+                    # 独立预告页不存在或已翻到末页，不算社团抓取失败。
+                    if response.status_code == 404:
+                        break
                     if response.status_code in {301, 302, 303, 307, 308}:
                         location = str(response.headers.get('location') or '').strip()
                         logger.info(
@@ -10845,6 +10847,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
         catalog, rows = await asyncio.to_thread(
             self._load_selected_refresh_rows, circle_id, normalized_codes,
         )
+        due_preorders = await asyncio.to_thread(load_due_preorder_works, circle_id, normalized_codes)
+        preorder_refresh_codes = set().union(*due_preorders.values())
         verified_bonus_rjcodes = await asyncio.to_thread(
             self._load_bonus_rjcodes_for_owned_state, set(normalized_codes),
         )
@@ -10893,6 +10897,8 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             total = len(rows)
             local_owned_items_for_write: Dict[str, Dict[str, Any]] = {}
             local_owned_ready_index_available = False
+            released_covers: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {}
+            image_cache = get_circle_image_cache_service()
 
             def _normalize_code_list(values: Any) -> List[str]:
                 normalized_codes: List[str] = []
@@ -11046,14 +11052,17 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 metadata_map: Dict[str, Dict[str, Any]] = {}
                 first_pass_preferred = self.normalize_rjcode(preferred_variant.get("rjcode")) or canonical
                 load_targets: List[str] = []
-                for candidate in [canonical, first_pass_preferred]:
+                for candidate in [canonical, first_pass_preferred, *sorted(due_preorders.get((circle_id, canonical), ()))]:
                     normalized = self.normalize_rjcode(candidate)
                     if normalized and normalized not in load_targets:
                         load_targets.append(normalized)
                 metadata: Dict[str, Any] = {}
                 for normalized in load_targets:
                     try:
-                        fetched_metadata = await self._fetch_metadata_dict(normalized, refresh=force_refresh)
+                        fetched_metadata = await self._fetch_metadata_dict(
+                            normalized,
+                            refresh=force_refresh or normalized in preorder_refresh_codes,
+                        )
                     except Exception:
                         fetched_metadata = {}
                     metadata_map[normalized] = fetched_metadata or {}
@@ -11070,7 +11079,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 second_pass_preferred = self.normalize_rjcode(preferred_variant.get("rjcode")) or canonical
                 if second_pass_preferred and second_pass_preferred not in metadata_map:
                     try:
-                        fetched_metadata = await self._fetch_metadata_dict(second_pass_preferred, refresh=force_refresh)
+                        fetched_metadata = await self._fetch_metadata_dict(
+                            second_pass_preferred,
+                            refresh=force_refresh or second_pass_preferred in preorder_refresh_codes,
+                        )
                     except Exception:
                         fetched_metadata = {}
                     metadata_map[second_pass_preferred] = fetched_metadata or {}
@@ -11232,11 +11244,28 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     cover_source_url = str(display_metadata.get("cover_url") or "")
                 else:
                     cover_source_url = display_metadata.get("cover_url") or metadata.get("cover_url") or row.image_url
+                previous_cover_url = row.image_url
                 row.image_url = self._normalize_dlsite_cover_url(
                     cover_source_url,
                     row.display_rjcode or canonical,
                     is_unreleased=self._is_future_release_date(release_date),
                 )
+                verified_released_cover = (
+                    display_metadata.get("metadata_verification_status") == "verified"
+                    and bool(self._completion_full_release_date(release_date))
+                    and not self._is_future_release_date(release_date)
+                    and image_cache.dlsite_cover_stage(cover_source_url) == "released"
+                )
+                release_confirmed = verified_released_cover and row.display_rjcode in preorder_refresh_codes
+                if verified_released_cover:
+                    cover_code = image_cache.cache_rjcode_for_url(cover_source_url, row.display_rjcode)
+                    released_card_url = self._normalize_dlsite_cover_url(cover_source_url, cover_code)
+                    released_list_url = self._normalize_dlsite_thumb_url(cover_source_url, cover_code)
+                    variants = self._released_cover_refresh_variants(
+                        image_cache, cover_code, released_card_url, released_list_url,
+                    )
+                    if variants:
+                        released_covers[cover_code] = (released_card_url, released_list_url, variants)
                 refreshed_linked_rjcodes = linked_rjcodes or [row.display_rjcode or canonical]
                 if row.is_bonus_work:
                     refreshed_linked_rjcodes = _normalize_code_list([
@@ -11275,6 +11304,14 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     after_subtitle_rjcodes=normalized_subtitle_rjcodes,
                     canonical_info_map=canonical_info,
                 )
+                if release_confirmed:
+                    change_details.append({
+                        "key": "release_date",
+                        "label": "发售状态",
+                        "before": "未发售",
+                        "after": release_date,
+                        "change_type": "gain",
+                    })
                 changed = bool(change_details)
                 source_compare = self._build_source_compare({
                     "canonical_rjcode": row.canonical_rjcode,
@@ -11364,6 +11401,20 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                     write_db.close()
 
             await asyncio.to_thread(write_selected_works)
+
+            async def update_released_cover(code, cover_url, thumb_url, variants):
+                for variant in variants:
+                    image_cache.mark_preview_cover(code, variant)
+                if "card" in variants:
+                    if not await image_cache.download_one(code, cover_url, force=True):
+                        return
+                if "list" in variants and not image_cache.has_released_source(code, "list", thumb_url):
+                    await image_cache.download_one(code, thumb_url, variant="list", force=True)
+
+            if released_covers:
+                await asyncio.gather(*(
+                    update_released_cover(code, *cover) for code, cover in released_covers.items()
+                ))
 
             # ★ bonus 字段补刷（和 index_circle_catalog 保持一致）：
             # 浏览路径已经退化成纯 DB 读、不再做 lazy_refresh，所以"刷新选中作品"

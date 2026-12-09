@@ -25,6 +25,8 @@ const props = defineProps({
   completionDimmed: { type: Boolean, default: null },
   /** 封面图字段名 */
   imageField: { type: String, default: 'image_url' },
+  /** 原样显示指定封面，不推导图片地址或使用库存缓存。 */
+  explicitCoverOnly: { type: Boolean, default: false },
   /** 标识字段名（用于 RJ 号显示） */
   codeField: { type: String, default: '' },
   /** 角标文字，空则不显示 */
@@ -151,6 +153,7 @@ const bonusFlagClass = computed(() => {
 })
 
 const coverUrl = computed(() => {
+  if (props.explicitCoverOnly) return String(props.item[props.imageField] || '').trim()
   const value = rawCoverUrl.value
   const rjcode = imageRjcode(remoteCoverUrl.value) || props.item.display_rjcode || displayCode.value || props.item.canonical_rjcode || props.item.rjcode
   if (isUnreleased.value && value.includes('/modpub/images2/work/doujin/')) {
@@ -163,7 +166,7 @@ const coverUrl = computed(() => {
   }
   return value || remoteCoverUrl.value || buildDlsiteCoverUrl(rjcode, isUnreleased.value, 'sam')
 })
-const showCoverRetry = computed(() => props.imageActive && (imageFailed.value || !coverUrl.value))
+const showCoverRetry = computed(() => !props.explicitCoverOnly && props.imageActive && (imageFailed.value || !coverUrl.value))
 
 watch(coverUrl, () => {
   imageFailed.value = false
@@ -218,7 +221,7 @@ function buildDlsiteCoverUrl(rjcode, unreleased = false, variant = 'sam') {
 
 function onCoverError(event) {
   const current = String(event?.currentTarget?.currentSrc || event?.currentTarget?.src || '')
-  if (!current.includes('/api/circle-completion/cover/')) {
+  if (!props.explicitCoverOnly && !current.includes('/api/circle-completion/cover/')) {
     const rjcode = imageRjcode(remoteCoverUrl.value) || props.item.display_rjcode || displayCode.value || props.item.canonical_rjcode || props.item.rjcode
     const fallbacks = uniqueImageUrls([
       remoteCoverUrl.value,
@@ -277,7 +280,7 @@ function preventNativeShiftSelection(event) {
     <div class="work-cover-wrapper">
       <img
         v-if="imageActive && coverUrl && !imageFailed"
-        :src="resolvedCoverUrl || coverUrl"
+        :src="explicitCoverOnly ? coverUrl : resolvedCoverUrl || coverUrl"
         class="work-cover"
         loading="lazy"
         decoding="async"

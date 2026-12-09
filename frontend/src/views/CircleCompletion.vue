@@ -1148,7 +1148,6 @@
       @cancel-task="handleCancelDownloadTask"
       @dismiss-task="dismissDownloadTask"
       :cleanup-failed-task="dismissDownloadTask"
-      @load-files="loadFullDownloadTaskFiles"
     />
 
     <UploadTaskWorkbenchDialog
@@ -1367,6 +1366,7 @@
 import { usePersistentTaskWorkbench, dismissPersistentTaskCard, dismissWorkbenchTask } from '../composables/usePersistentTaskCards'
 import { getAsmrDownloadSessionId, getDownloadEngineTaskId } from '../utils/downloadTaskIdentity.js'
 import { cleanupFailedDownloadTask } from '../utils/failedDownloadTaskCleanup.js'
+import { createCircleWorksRequests } from '../utils/circleWorksRequest.js'
 import { computed, markRaw, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, reactive, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useRoute, useRouter } from 'vue-router'
@@ -1380,7 +1380,7 @@ import celebrateImg from '../assets/celebrate.png'
 import confettiAnimation from '../assets/anime/Confetti.lottie'
 import { FileArchive, Check, CheckCircle2, ChevronDown, Tags, MessageSquareText, Search, LibraryBig, Languages, PlayCircle, Subtitles, X, FileText, XCircle, AlertCircle, MinusCircle, Server, Clock, HardDrive, Globe, List, LayoutGrid, Download, Headphones, Hash, Shuffle, Layers, Info, ArrowUpDown, ArrowUp, ArrowDown, Mail, Calendar, Gift, RefreshCw, ImageDown, BarChart3, Timer, Upload, ExternalLink } from 'lucide-vue-next'
 import { ElMessage } from 'element-plus'
-import api, { asmrSyncApi, httpDownloadApi, circleCompletionApi, emailWatcherApi, libraryApi, localUploadApi, taskApi, taskCenterApi } from '../api'
+import api, { asmrSyncApi, httpDownloadApi, circleCompletionApi, emailWatcherApi, libraryApi, localUploadApi, taskApi } from '../api'
 import CircleDownloadPreviewDialog from '../components/circle/CircleDownloadPreviewDialog.vue'
 import { isHttpDownloadTask } from '../components/circle/downloadSources'
 import DownloadTaskWorkbenchDialog from '../components/download/DownloadTaskWorkbenchDialog.vue'
@@ -1590,12 +1590,11 @@ const EXTERNAL_SEARCH_PENDING_CACHE_TTL = 15 * 1000
 const EXTERNAL_SEARCH_CACHE_VERSION = 'south-plus-browser-headers-v1'
 const circleDetailCache = new Map()
 const circleWorksPageCache = new Map()
+const circleWorksRequests = createCircleWorksRequests()
 const circlePublishedRevisions = new Map()
 watch(() => realtimeEvents.connected.value, (connected, wasConnected) => {
   if (!connected || wasConnected !== false || !activeCircleId.value) return
-  invalidateCircleDetailCache(activeCircleId.value)
-  dirtyCircleFacts.add(activeCircleId.value)
-  circleWorksRefreshRevision += 1
+  invalidateCircleWorksFacts(activeCircleId.value)
   scheduleCircleWorksRefresh(100)
   void (circleSearch.value.trim() ? performCachedCircleSearch() : loadRecentCircles({ selectDefault: false })).catch(() => {})
 })
@@ -1693,6 +1692,7 @@ function normalizeStatusFilters(next, previous = []) {
 function resetCircleDetail() {
   externalSearchRequestSeq += 1
   circleDetailRequestSeq += 1
+  circleWorksRequests.dispose()
   if (circleDetailAbortController) {
     circleDetailAbortController.abort()
     circleDetailAbortController = null
@@ -2172,7 +2172,6 @@ function applyCircleWorkEvent(payload = {}) {
       data_version: detail.data_version,
     })
   }
-  invalidateCircleDetailCache(circleId)
   return patched
 }
 
@@ -3426,6 +3425,10 @@ onActivated(() => {
 
 onDeactivated(() => {
   circlePageActive = false
+  if (circleWorksRequests.has(getCircleWorksPageCacheKey(activeCircleId.value))) {
+    dirtyCircleFacts.add(activeCircleId.value)
+  }
+  circleWorksRequests.dispose()
   editionLocationRequest?.abort()
   if (circleWorksFetchTimer) {
     clearTimeout(circleWorksFetchTimer)
@@ -3443,6 +3446,7 @@ onDeactivated(() => {
 
 onBeforeUnmount(() => {
   circlePageDisposed = true
+  circleWorksRequests.dispose()
   if (coverAutoRetryTimer !== null) {
     clearTimeout(coverAutoRetryTimer)
     coverAutoRetryTimer = null
@@ -3509,9 +3513,17 @@ onBeforeUnmount(() => {
 let circleWorksRefreshRevision = 0
 let circleWorksRefreshQueued = false
 let circlePageDisposed = false
+function invalidateCircleWorksFacts(circleId) {
+  if (!circleId) return
+  invalidateCircleDetailCache(circleId)
+  dirtyCircleFacts.add(circleId)
+  if (circleId !== activeCircleId.value) return
+  circleWorksRefreshRevision += 1
+  circleWorksRequests.invalidate(getCircleWorksPageCacheKey(circleId), circleWorksRefreshRevision)
+}
+
 function scheduleCircleWorksRefresh(delay = 0) {
   if (circlePageDisposed || !circlePageActive || !activeCircleId.value || suppressCircleWorksRefresh) return
-  circleWorksRefreshRevision += 1
   if (circleWorksFetchTimer) clearTimeout(circleWorksFetchTimer)
   if (delay <= 0) {
     circleWorksFetchTimer = null
@@ -4315,40 +4327,6 @@ async function refreshDownloadWorkbench(options = {}) {
   }
 }
 
-async function loadFullDownloadTaskFiles(task) {
-  const taskId = String(task?.active_task_id || task?.id || '').trim()
-  if (!taskId || !task?.download_files_truncated) return
-  const rows = Array.isArray(task.download_files) ? task.download_files : []
-  const total = Number(task.download_files_total || rows.length) || rows.length
-  if (rows.length >= total) return
-  try {
-    // 实时变化可能先送达第 120 行之后的文件，不能拿数组长度当分页偏移。
-    let offset = 0
-    const mergedRows = []
-    let result = null
-    while (offset < total) {
-      result = await taskCenterApi.getItemFiles({ engine_task_id: taskId, offset, limit: 500 })
-      const nextRows = Array.isArray(result?.items) ? result.items : []
-      if (!nextRows.length) break
-      mergedRows.push(...nextRows)
-      offset += nextRows.length
-      if (!result?.has_more) break
-    }
-    if (mergedRows.length <= rows.length) return
-    const merged = {
-      ...task,
-      download_files: mergedRows,
-      download_files_total: Number(result?.total || total),
-      download_files_truncated: Boolean(result?.has_more && offset < total),
-    }
-    trackedDownloadTasks.value = trackedDownloadTasks.value.map(item => (
-      item.id === task.id || item.active_task_id === taskId ? mergeTransferTaskSnapshot(item, merged) : item
-    ))
-  } catch (error) {
-    console.error('加载下载文件明细失败:', error)
-  }
-}
-
 function replaceTrackedDownloadTaskForSession(sessionId, nextTaskId) {
   const normalizedTaskId = String(nextTaskId || '').trim()
   if (!normalizedTaskId) return
@@ -4834,8 +4812,11 @@ function handleCircleTaskRealtimeEvent(event) {
   const detail = event?.detail || {}
   if (detail.type === 'circle.completion.work.changed') {
     const payload = detail.payload || {}
-    if (payload.circle_id === activeCircleId.value && !applyCircleWorkEvent(payload)) {
-      scheduleCircleWorksRefresh(100)
+    if (payload.circle_id) {
+      invalidateCircleWorksFacts(payload.circle_id)
+      if (payload.circle_id === activeCircleId.value && !applyCircleWorkEvent(payload)) {
+        scheduleCircleWorksRefresh(100)
+      }
     }
   }
   if (detail.type === 'circle.completion.changed') {
@@ -4843,10 +4824,8 @@ function handleCircleTaskRealtimeEvent(event) {
     const revision = Number(detail.payload?.revision || 0)
     if (circleId && revision > (circlePublishedRevisions.get(circleId) || 0)) {
       circlePublishedRevisions.set(circleId, revision)
-      invalidateCircleDetailCache(circleId)
-      dirtyCircleFacts.add(circleId)
+      invalidateCircleWorksFacts(circleId)
       if (circleId === activeCircleId.value) {
-        circleWorksRefreshRevision += 1
         scheduleCircleWorksRefresh(100)
       }
       void (circleSearch.value.trim() ? performCachedCircleSearch() : loadRecentCircles({ selectDefault: false })).catch(() => {})
@@ -4855,12 +4834,8 @@ function handleCircleTaskRealtimeEvent(event) {
   if (['circle.subtitle.synced', 'circle.owned.synced', 'circle.resource_source.changed'].includes(detail.type)) {
     const payload = detail.payload || {}
     const circles = payload.circle_ids || (payload.circle_id ? [payload.circle_id] : [])
-    for (const circleId of circles) {
-      invalidateCircleDetailCache(circleId)
-      dirtyCircleFacts.add(circleId)
-    }
+    for (const circleId of circles) invalidateCircleWorksFacts(circleId)
     if (circles.includes(activeCircleId.value)) {
-      circleWorksRefreshRevision += 1
       scheduleCircleWorksRefresh(700)
       if (detail.type === 'circle.subtitle.synced') subtitleRepair.scheduleRefresh()
     }
@@ -5450,10 +5425,15 @@ async function jumpToHeroWorkSearchResult(item) {
     }
     await refreshActiveCircle({ preferCache: false })
     const canonical = location.canonical || normalizeRjcode(item?.canonical_rjcode || rjcode)
-    const visibleMatch = (detail.works || []).some(work => (
-      String(work?.canonical_rjcode || '').trim() === canonical || rjcodeMatchesWork(work, rjcode)
-    ))
-    const targetLabel = targetTab === 'owned' ? '已满足作品' : '缺失作品'
+    const visibleMatch = (detail.works || []).some(work => {
+      if (!item.is_bonus_work) {
+        return normalizeRjcode(work?.canonical_rjcode) === canonical || rjcodeMatchesWork(work, rjcode)
+      }
+      const matchesBonus = bonus => bonus?.is_bonus_work && normalizeRjcode(bonus.canonical_rjcode) === canonical
+      return matchesBonus(work) || (work.bonus_display_works || []).some(bonus => (
+        matchesBonus(bonus) || (bonus._bonus_members || []).some(matchesBonus)
+      ))
+    })
     if (visibleMatch) {
       flashLocatedWork(canonical)
       ElMessage.success('已找到')
@@ -5978,6 +5958,7 @@ async function selectCircle(circleId, options = {}) {
     return
   }
 
+  if (activeCircleId.value !== targetCircleId) circleWorksRequests.dispose()
   activeCircleId.value = targetCircleId
   selectedCanonicals.value = new Set()
   selectedWorkSnapshots.value = new Map()
@@ -6031,7 +6012,8 @@ async function refreshActiveCircle(options = {}) {
   const requestCircleId = String(activeCircleId.value || '').trim()
   if (!requestCircleId) return
 
-  if (preferCache && activeTab.value === 'missing' && !statusFilters.value.length) {
+  if (preferCache && activeTab.value === 'missing' && missingPage.value === 1 && !statusFilters.value.length
+    && !circleWorksRequests.has(getCircleWorksPageCacheKey(requestCircleId))) {
     const cached = getCachedCircleDetail(requestCircleId)
     if (cached) {
       applyCircleDetailPayload(cached)
@@ -6049,59 +6031,29 @@ async function refreshActiveCircle(options = {}) {
       circleDetailLoading.value = false
       return
     }
-  } else {
-    invalidateCircleDetailCache(requestCircleId)
   }
 
-  const requestSeq = ++circleDetailRequestSeq
-  const refreshRevision = circleWorksRefreshRevision
-  if (circleDetailAbortController) {
-    circleDetailAbortController.abort()
+  if (!preferCache && !summaryOnly) invalidateCircleDetailCache(requestCircleId)
+  if (!summaryOnly) {
+    return refreshActiveCircleWorks({ preferCache, loadDetail: true })
   }
-  circleDetailAbortController = new AbortController()
+  circleDetailAbortController?.abort()
+  const controller = new AbortController()
+  circleDetailAbortController = controller
   circleDetailLoading.value = !circleDetailLoaded.value
-  circleWorksPage.loading = true
   try {
-    if (summaryOnly) {
-      const summary = await circleCompletionApi.getCircleSummary(requestCircleId, {
-        includeDlOnly: filters.includeDlOnly,
-        signal: circleDetailAbortController.signal
-      })
-      if (requestSeq !== circleDetailRequestSeq || activeCircleId.value !== requestCircleId) return
-      applyCircleSummaryPayload(summary)
-      return
-    }
-
-    const worksQuery = buildCircleWorksQuery()
-    const cachedWorks = preferCache ? getCachedCircleWorksPage(requestCircleId, worksQuery) : null
-    if (cachedWorks) {
-      applyCircleSummaryPayload(cachedWorks)
-      applyCircleWorksPayload(cachedWorks)
-      setCachedCircleDetail(requestCircleId, buildCachedCircleDetailPayload(cachedWorks, cachedWorks))
-      return
-    }
-
-    const works = await circleCompletionApi.getCircleWorks(requestCircleId, worksQuery, {
-      signal: circleDetailAbortController.signal
+    const summary = await circleCompletionApi.getCircleSummary(requestCircleId, {
+      includeDlOnly: filters.includeDlOnly,
+      signal: controller.signal,
     })
-    if (requestSeq !== circleDetailRequestSeq || activeCircleId.value !== requestCircleId
-      || getCircleWorksPageCacheKey(requestCircleId, worksQuery) !== getCircleWorksPageCacheKey(activeCircleId.value, buildCircleWorksQuery())) return
-    applyCircleSummaryPayload(works)
-    applyCircleWorksPayload(works)
-    if (refreshRevision === circleWorksRefreshRevision && Number(works.revision || 0) > 0) {
-      dirtyCircleFacts.delete(requestCircleId)
-      setCachedCircleWorksPage(requestCircleId, worksQuery, works)
-      if (activeTab.value === 'missing' && missingPage.value === 1 && !statusFilters.value.length) {
-        setCachedCircleDetail(requestCircleId, buildCachedCircleDetailPayload(works, works))
-      }
-    }
+    if (controller.signal.aborted || activeCircleId.value !== requestCircleId) return
+    applyCircleSummaryPayload(summary)
   } catch (error) {
-    if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED') return
+    if (controller.signal.aborted || activeCircleId.value !== requestCircleId) return
     ElMessage.error(error.response?.data?.detail || '加载社团详情失败')
   } finally {
-    if (requestSeq === circleDetailRequestSeq) {
+    if (circleDetailAbortController === controller) {
       circleDetailLoading.value = false
-      circleWorksPage.loading = false
       circleDetailAbortController = null
     }
   }
@@ -6109,48 +6061,45 @@ async function refreshActiveCircle(options = {}) {
 
 async function refreshActiveCircleWorks(options = {}) {
   const circleId = String(activeCircleId.value || '').trim()
-  if (!circleId) return
+  if (!circleId || circlePageDisposed || !circlePageActive) return
   const requestSeq = ++circleDetailRequestSeq
-  const refreshRevision = circleWorksRefreshRevision
-  if (circleDetailAbortController) {
-    circleDetailAbortController.abort()
-  }
   const worksQuery = buildCircleWorksQuery()
-  const cachedWorks = getCachedCircleWorksPage(circleId, worksQuery)
-  if (cachedWorks && Number(cachedWorks.revision || 0) >= Number(options.minRevision || 0)) {
-    applyCircleSummaryPayload(cachedWorks)
-    applyCircleWorksPayload(cachedWorks)
-    circleWorksPage.loading = false
-    circleDetailLoading.value = false
-    circleDetailAbortController = null
-    return
-  }
-
-  circleDetailAbortController = new AbortController()
+  const key = getCircleWorksPageCacheKey(circleId, worksQuery)
+  const minRevision = Math.max(Number(options.minRevision || 0), circlePublishedRevisions.get(circleId) || 0)
+  const isCurrent = () => circlePageActive && requestSeq === circleDetailRequestSeq
+    && key === getCircleWorksPageCacheKey(activeCircleId.value)
+  circleWorksRequests.cancelExcept(key)
   circleWorksPage.loading = true
   if (options.showLoading !== false) circleDetailLoading.value = !circleDetailLoaded.value
   try {
-    const result = await circleCompletionApi.getCircleWorks(circleId, worksQuery, {
-      signal: circleDetailAbortController.signal
-    })
-    if (requestSeq !== circleDetailRequestSeq || activeCircleId.value !== circleId
-      || getCircleWorksPageCacheKey(circleId, worksQuery) !== getCircleWorksPageCacheKey(activeCircleId.value, buildCircleWorksQuery())) return
+    const cached = options.preferCache !== false && !circleWorksRequests.has(key)
+      ? getCachedCircleWorksPage(circleId, worksQuery)
+      : null
+    const page = cached && Number(cached.revision || 0) >= minRevision
+      ? { result: cached, version: circleWorksRefreshRevision }
+      : await circleWorksRequests.request(key, circleWorksRefreshRevision, signal =>
+        circleCompletionApi.getCircleWorks(circleId, worksQuery, { signal }), minRevision)
+    if (!page || !isCurrent() || page.version !== circleWorksRefreshRevision) return
+    const { result } = page
+    const revision = Number(result.revision || 0)
+    if (revision < Math.max(minRevision, circlePublishedRevisions.get(circleId) || 0)) return
     applyCircleSummaryPayload(result)
     applyCircleWorksPayload(result)
-    if (refreshRevision === circleWorksRefreshRevision && Number(result.revision || 0) > 0) {
+    if (revision > 0) {
       dirtyCircleFacts.delete(circleId)
-      setCachedCircleWorksPage(circleId, worksQuery, result)
+      if (result !== cached) setCachedCircleWorksPage(circleId, worksQuery, result)
+      if (worksQuery.tab === 'missing' && worksQuery.page === 1 && !worksQuery.statusFilters.length) {
+        setCachedCircleDetail(circleId, buildCachedCircleDetailPayload(result, result))
+      }
     }
   } catch (error) {
     if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED') return
-    if (requestSeq !== circleDetailRequestSeq || activeCircleId.value !== circleId
-      || getCircleWorksPageCacheKey(circleId, worksQuery) !== getCircleWorksPageCacheKey(activeCircleId.value, buildCircleWorksQuery())) return
-    ElMessage.error(error.response?.data?.detail || '加载社团作品失败')
+    if (!isCurrent()) return
+    ElMessage.error(error.response?.data?.detail || (options.loadDetail ? '加载社团详情失败' : '加载社团作品失败'))
   } finally {
     if (requestSeq === circleDetailRequestSeq) {
       circleWorksPage.loading = false
       circleDetailLoading.value = false
-      circleDetailAbortController = null
     }
   }
 }
@@ -6683,7 +6632,7 @@ async function requestBatchDownloadPreview(payload, selectedCount, requestId) {
 
 let downloadPreviewRequestId = 0
 async function handlePreviewVersionsUpdated(circleId) {
-  invalidateCircleDetailCache(circleId)
+  invalidateCircleWorksFacts(String(circleId || ''))
   if (String(activeCircleId.value) === String(circleId)) await refreshActiveCircle()
 }
 

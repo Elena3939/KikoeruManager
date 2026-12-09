@@ -114,27 +114,55 @@ def page_statement(**query):
     )]
     source_position = "CASE WHEN slot.position < 0 THEN -1 - slot.position ELSE slot.position END" if missing_card else "slot.position"
     source_variant = "CASE WHEN slot.position < 0 THEN 'list' ELSE :variant END" if missing_card else ":variant"
+    key_variants = "IN (:variant, 'list')" if missing_card else "= :variant"
+    # OFFSET 0 保留相关子查询的边界，让整页成员按完整键查关联行。
     sql = """WITH head AS MATERIALIZED (
         SELECT c.circle_id, c.circle_name, c.last_indexed_at, h.active_generation, h.revision, h.summary, h.as_of,
                COALESCE(h.applied_seq, 0) AS applied_seq, COALESCE(ctrl.requested_seq, 0) AS requested_seq,
                COALESCE(ctrl.last_error, '') AS last_error
         FROM circle_catalogs c LEFT JOIN circle_completion_heads h USING(circle_id)
         LEFT JOIN circle_completion_controls ctrl USING(circle_id) WHERE c.circle_id=:circle
-    ), """ + card_rows + statement + f"""
-    SELECT head.*, bounds.*, w.root, payloads.entries
-    FROM head CROSS JOIN bounds LEFT JOIN page_window w ON true
-    LEFT JOIN LATERAL (
-        SELECT jsonb_agg(jsonb_build_object(
-            'position', slot.position, 'member_order', m.member_order,
-            'payload', s.payload || m.presentation,
+    ), """ + card_rows + statement + f""",
+    scoped_keys AS MATERIALIZED (
+        SELECT g.variant, g.position, g.group_key
+        FROM head JOIN circle_completion_groups g
+          ON g.circle_id=head.circle_id AND g.generation=head.active_generation
+        WHERE g.variant {key_variants}
+    ), page_keys AS MATERIALIZED (
+        SELECT w.ordinal AS page_ordinal, w.root, slot.position, slot.ordinal AS slot_ordinal,
+               g.variant, g.group_key
+        FROM page_window w
+        CROSS JOIN LATERAL unnest(w.members) WITH ORDINALITY AS slot(position, ordinal)
+        JOIN scoped_keys g ON g.variant={source_variant} AND g.position={source_position}
+    ), page_members AS MATERIALIZED (
+        SELECT k.*, m.canonical_rjcode, m.member_order, m.presentation
+        FROM head CROSS JOIN page_keys k
+        CROSS JOIN LATERAL (
+            SELECT m.canonical_rjcode, m.member_order, m.presentation
+            FROM circle_completion_group_members m
+            WHERE m.circle_id=head.circle_id AND m.generation=head.active_generation
+              AND m.variant=k.variant AND m.group_key=k.group_key
+            OFFSET 0
+        ) m
+    ), page_payloads AS (
+        SELECT k.page_ordinal, jsonb_agg(jsonb_build_object(
+            'position', k.position, 'member_order', k.member_order,
+            'payload', s.payload || k.presentation,
             'compare_payload', CASE WHEN :with_compare THEN s.compare_payload ELSE NULL END
-        ) ORDER BY slot.position=w.root DESC, slot.ordinal, m.member_order) AS entries
-        FROM unnest(w.members) WITH ORDINALITY AS slot(position, ordinal)
-        JOIN circle_completion_groups g ON g.circle_id=:circle AND g.generation=head.active_generation
-             AND g.variant={source_variant} AND g.position={source_position}
-        JOIN circle_completion_group_members m USING(circle_id,generation,variant,group_key)
-        JOIN circle_completion_work_states s USING(circle_id,generation,canonical_rjcode)
-    ) payloads ON true ORDER BY w.ordinal
+        ) ORDER BY k.position=k.root DESC, k.slot_ordinal, k.member_order) AS entries
+        FROM head CROSS JOIN page_members k
+        CROSS JOIN LATERAL (
+            SELECT s.payload, s.compare_payload
+            FROM circle_completion_work_states s
+            WHERE s.circle_id=head.circle_id AND s.generation=head.active_generation
+              AND s.canonical_rjcode=k.canonical_rjcode
+            OFFSET 0
+        ) s
+        GROUP BY k.page_ordinal
+    )
+    SELECT head.*, bounds.*, w.root, p.entries
+    FROM head CROSS JOIN bounds LEFT JOIN page_window w ON true
+    LEFT JOIN page_payloads p ON p.page_ordinal=w.ordinal ORDER BY w.ordinal
     """
     params.pop("identity")
     params["with_compare"] = query.get("tab") == "compare"

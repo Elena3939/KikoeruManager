@@ -3512,7 +3512,11 @@ class DLsiteApiService:
                 else:
                     url = url_builder(normalized_maker_id, language=normalized_language, page=page)
                 try:
-                    response = await self._guarded_get(url, headers=self._get_browser_headers())
+                    request_options = {"follow_redirects": False} if mode == "announce" else {}
+                    response = await self._guarded_get(url, headers=self._get_browser_headers(), **request_options)
+                    if mode == "announce" and response.status_code in {301, 302, 303, 307, 308, 404}:
+                        # 无独立预告页或已翻到末页，不跟随到全站列表，也不计为抓取失败。
+                        break
                     if response.status_code != 200:
                         logger.warning(
                             "[DLsite] 社团%s summary 抓取失败 maker_id=%s page=%s status=%s",
@@ -3985,6 +3989,30 @@ class DLsiteApiService:
             }
         return found, parse_status
     
+    async def get_official_cover_url(self, rjcode: str) -> str:
+        """读取 DLsite 为请求作品指定的主图，翻译作品可由官方指定共用图。"""
+        try:
+            payload = await asyncio.wait_for(self.get_product_info(rjcode), timeout=8)
+        except (TimeoutError, httpx.HTTPError):
+            return ''
+        if not payload or payload.get('metadata_verification_status') != 'verified':
+            return ''
+        product = payload.get('product') or {}
+        image = product.get('image_main') or {}
+        raw_url = image.get('url') if isinstance(image, dict) else None
+        if not isinstance(raw_url, str):
+            return ''
+        url = self._normalize_image_url(raw_url)
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return ''
+        if parsed.netloc.lower() != 'img.dlsite.jp' or parsed.scheme != 'https':
+            return ''
+        if 'no_img_main' in parsed.path.lower():
+            return ''
+        return url
+
     async def get_work_info(self, rjcode: str) -> Optional[Dict]:
         """获取作品详细信息"""
         product_info = await self.get_product_info(rjcode)

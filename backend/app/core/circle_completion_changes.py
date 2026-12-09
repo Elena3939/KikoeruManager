@@ -163,3 +163,36 @@ def enqueue_in_session(db, circle_ids, source_rjcodes=(), *, reason, full=False)
     db.execute(text("SELECT circle_completion_enqueue(:circles, :codes, :reason, :full)"),
                {"circles": sorted(set(circle_ids)), "codes": sorted(set(source_rjcodes)),
                 "reason": reason, "full": full})
+
+
+def enqueue_canonical_link_changes(db, rjcodes, *, reason="work_canonical_links"):
+    """在关联链写事务内，显式安排命中作品的社团补全重物化。"""
+    codes = sorted({str(code or "").strip().upper() for code in rjcodes if str(code or "").strip()})
+    if not codes:
+        return []
+    affected = db.execute(text("""
+        SELECT circle_id
+        FROM (
+            SELECT w.circle_id
+            FROM circle_works w
+            WHERE w.canonical_rjcode = ANY(:codes)
+               OR w.display_rjcode = ANY(:codes)
+               OR EXISTS (
+                    SELECT 1
+                    FROM unnest(:codes) AS code
+                    WHERE w.linked_rjcodes @> jsonb_build_array(code)
+               )
+            UNION
+            SELECT a.circle_id
+            FROM circle_completion_work_aliases a
+            JOIN circle_completion_heads h
+              ON h.circle_id = a.circle_id AND h.active_generation = a.generation
+            WHERE a.rjcode = ANY(:codes)
+        ) affected
+        ORDER BY circle_id
+    """), {"codes": codes}).scalars().all()
+    circles = []
+    for circle_id in affected:
+        enqueue_in_session(db, [circle_id], codes, reason=reason)
+        circles.append(circle_id)
+    return circles

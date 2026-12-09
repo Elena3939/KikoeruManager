@@ -16,7 +16,7 @@ from ..models.database import (
     CircleCompletionWorkState as Work, CircleCompletionWorkAlias as Alias,
     CircleCompletionGroup as Group, CircleCompletionGroupMember as Member,
     CircleCompletionCoverFact as Cover, CircleCompletionPublishOutbox as Outbox,
-    CircleCompletionWorkEvent as WorkEvent,
+    CircleCompletionWorkEvent as WorkEvent, CircleCompletionRetiredGeneration as Retired,
     get_local_now,
 )
 from .circle_completion_changes import enqueue_in_session
@@ -513,21 +513,29 @@ class CircleCompletionMaterializer:
         """限批清理已退休代和已发送事件，不接触当前发布代。"""
         with self.sessions.begin() as db:
             orphaned = db.scalars(select(Control.circle_id).outerjoin(CircleCatalog,
-                CircleCatalog.circle_id == Control.circle_id).where(CircleCatalog.circle_id.is_(None)).limit(100)).all()
+                CircleCatalog.circle_id == Control.circle_id).where(CircleCatalog.circle_id.is_(None))
+                .order_by(Control.circle_id).limit(100).with_for_update(of=Control, skip_locked=True)).all()
             if orphaned:
                 for table in (Head, Dirty, Outbox, WorkEvent, Control):
                     db.execute(delete(table).where(table.circle_id.in_(orphaned)))
-            obsolete = db.execute(select(Work.circle_id, Work.generation).distinct().outerjoin(
-                Head, Head.circle_id == Work.circle_id).where(
-                (Head.circle_id.is_(None)) | (
-                    (Work.generation != Head.active_generation)
-                    & (Work.generation.is_distinct_from(Head.previous_snapshot["generation"].as_string()))
-                )).limit(10)).all()
-            for circle, generation in obsolete:
-                for table in reversed(TABLES):
-                    db.execute(delete(table).where(table.circle_id == circle, table.generation == generation))
             db.execute(delete(Outbox).where(Outbox.sent_at < get_local_now() - timedelta(days=1)))
             db.execute(delete(WorkEvent).where(WorkEvent.sent_at < get_local_now() - timedelta(days=1)))
+        with self.sessions() as db:
+            candidates = db.execute(select(Retired.circle_id, Retired.generation)
+                                    .order_by(Retired.circle_id, Retired.generation).limit(10)).all()
+        for circle, generation in candidates:
+            with self.sessions.begin() as db:
+                # 和发布使用相同的锁顺序。保留代重新被选中时，只撤掉清理意图。
+                db.scalar(select(Control.circle_id).where(Control.circle_id == circle).with_for_update())
+                head = db.scalar(select(Head).where(Head.circle_id == circle).with_for_update())
+                retired = db.get(Retired, (circle, generation), with_for_update=True)
+                if retired is None:
+                    continue
+                if head is None or generation not in {head.active_generation,
+                                                      (head.previous_snapshot or {}).get("generation")}:
+                    for table in reversed(TABLES):
+                        db.execute(delete(table).where(table.circle_id == circle, table.generation == generation))
+                db.delete(retired)
 
     def start(self):
         if self._thread and self._thread.is_alive():

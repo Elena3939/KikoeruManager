@@ -2096,8 +2096,28 @@ class DLsiteBonusProbeService:
         )
         return [
             feature for feature in features
-            if facts.get(self.normalize_rjcode(feature.workno)) is not False
+            if facts.get(self.normalize_rjcode(feature.workno)) is True
         ]
+
+    async def _ensure_bonus_hit_covers(
+        self, features: Sequence[DLsiteProductProbeFeature]
+    ) -> List[DLsiteProductProbeFeature]:
+        """只有本地确认存在有效封面的探测结果才作为特典命中。"""
+        if not features:
+            return []
+        cache = get_circle_image_cache_service()
+        codes = self._dedupe(feature.workno for feature in features)
+        facts = cache.cover_facts(codes)
+        pending = [code for code in codes if facts.get(code) is None]
+        gate = asyncio.Semaphore(6)
+
+        async def ensure_cover(code: str) -> None:
+            async with gate:
+                await cache.ensure_local_for_filename(f"{code}.jpg", log_failure=False)
+
+        if pending:
+            await asyncio.gather(*(ensure_cover(code) for code in pending))
+        return await asyncio.to_thread(self._exclude_coverless_bonus_features, features)
 
     def remove_coverless_bonus_works(self, rjcodes: Sequence[str]) -> int:
         """删除已确认无图的特典业务记录，保留无图标记作为后续探测的排除依据。"""
@@ -2825,6 +2845,13 @@ class DLsiteBonusProbeService:
             selected_cache_covered = False
             selected_probe_stopped_on_hit = False
             if selected_scope and hidden_hits_by_rjcode:
+                confirmed_hits = await self._ensure_bonus_hit_covers(
+                    list(hidden_hits_by_rjcode.values())
+                )
+                hidden_hits_by_rjcode = {
+                    self.normalize_rjcode(feature.workno): feature for feature in confirmed_hits
+                }
+            if selected_scope and hidden_hits_by_rjcode:
                 covered_targets = await asyncio.to_thread(
                     self._selected_targets_with_bonus_hits,
                     circle_id=normalized_circle_id,
@@ -2851,6 +2878,9 @@ class DLsiteBonusProbeService:
                 error_message = f"DLsite 日期页解析异常，未产出特典结论：{normalized_date} ({parse_status})"
                 # 日期页异常只阻止整日结论，不能丢弃此前已确认的缓存特典。
                 if hidden_hits_by_rjcode:
+                    confirmed_hits = await self._ensure_bonus_hit_covers(
+                        list(hidden_hits_by_rjcode.values())
+                    )
                     return await asyncio.to_thread(
                         self._finish_probe_date_result,
                         circle_id=normalized_circle_id,
@@ -2858,7 +2888,7 @@ class DLsiteBonusProbeService:
                         release_date=normalized_date,
                         gap_limit=gap_limit,
                         mode_key=mode_key,
-                        hidden_hits=list(hidden_hits_by_rjcode.values()),
+                        hidden_hits=confirmed_hits,
                         target_original_rjcodes=normalized_target_rjcodes if selected_scope else None,
                         result={
                             "circle_id": normalized_circle_id,
@@ -2944,6 +2974,13 @@ class DLsiteBonusProbeService:
             budget_reached = bool(circle_budget_reached or date_page_budget_reached)
 
             remember_hidden_hits(cached_candidate_features.values(), enforce_selected_relevance=True)
+            if selected_scope and hidden_hits_by_rjcode:
+                confirmed_hits = await self._ensure_bonus_hit_covers(
+                    list(hidden_hits_by_rjcode.values())
+                )
+                hidden_hits_by_rjcode = {
+                    self.normalize_rjcode(feature.workno): feature for feature in confirmed_hits
+                }
             if selected_scope and hidden_hits_by_rjcode:
                 covered_targets = await asyncio.to_thread(
                     self._selected_targets_with_bonus_hits,
@@ -3039,6 +3076,7 @@ class DLsiteBonusProbeService:
                     release_date=normalized_date,
                     selected_anchor_candidates=selected_anchor_candidates,
                 )
+            hidden_hits = await self._ensure_bonus_hit_covers(hidden_hits)
             result = {
                 "circle_id": normalized_circle_id,
                 "maker_id": normalized_maker_id,

@@ -209,10 +209,14 @@ def _bonus_parent_codes_for_variant(row):
     return bonus_parent_scope(selected or canonical, canonical, row.get('bonus_works'))
 
 
-def present_bonus_works(service, bonuses, parent_codes=None, shared_codes=()):
+def present_bonus_works(service, bonuses, parent_codes=None, shared_codes=(), *, group_code=''):
     if parent_codes is not None:
+        # 已收录且已归组的历史特典保留在本体下；父版本未知时不推断语言。
         bonuses = [item for item in bonuses if _code(item.get('bonus_parent_rjcode')) in parent_codes
-                   or _code(item.get('canonical_rjcode')) in shared_codes]
+                   or _code(item.get('canonical_rjcode')) in shared_codes
+                   or (group_code and not _code(item.get('bonus_parent_rjcode'))
+                       and item.get('server_owned')
+                       and group_code in map(_code, item.get('linked_rjcodes') or ()))]
     by_parent = {}
     for item in bonuses:
         if item.get('is_bonus_work') and not service._completion_is_bonus_without_cover(item):
@@ -264,5 +268,6 @@ def present_completion_rows(service, rows):
             bonuses,
             _bonus_parent_codes_for_variant(row),
             shared,
+            group_code=_code(row.get('canonical_rjcode')),
         )
     return rows

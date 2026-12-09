@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import logging
 import os
@@ -199,6 +200,39 @@ class CircleImageCacheService:
 
     def has_preview_cover(self, rjcode: str, variant: str) -> bool:
         return self._preview_marker(rjcode, variant).is_file()
+
+    def _cover_source_marker(self, rjcode: str, variant: str) -> Path:
+        return self.cache_dir / f".{self._filename_for(rjcode, variant)}.source"
+
+    def has_released_source(self, rjcode: str, variant: str, source_url: str) -> bool:
+        """判断本地图片是否已由当前正式封面地址下载。"""
+        if self.dlsite_cover_stage(source_url) != "released":
+            return False
+        marker = self._cover_source_marker(rjcode, variant)
+        try:
+            expected = hashlib.sha256(source_url.strip().encode("utf-8")).hexdigest()
+            return marker.read_text(encoding="ascii").strip() == expected
+        except (OSError, UnicodeError):
+            return False
+
+    def _remember_cover_source(self, rjcode: str, variant: str, source_url: str) -> None:
+        marker = self._cover_source_marker(rjcode, variant)
+        try:
+            digest = hashlib.sha256(source_url.strip().encode("utf-8")).hexdigest()
+            marker.write_text(f"{digest}\n", encoding="ascii")
+        except OSError:
+            logger.warning(
+                "[社团补全/封面缓存] 记录封面来源失败 rjcode=%s variant=%s",
+                rjcode,
+                self._normalize_variant(variant),
+                exc_info=True,
+            )
+
+    def _clear_cover_source(self, rjcode: str, variant: str) -> None:
+        try:
+            self._cover_source_marker(rjcode, variant).unlink(missing_ok=True)
+        except OSError:
+            logger.debug("[社团补全/封面缓存] 清理封面来源失败 rjcode=%s", rjcode, exc_info=True)
 
     def cached_before_release(self, rjcode: str, variant: str, released_on: date) -> bool:
         path = self.get_local_path(rjcode, variant)
@@ -573,6 +607,14 @@ class CircleImageCacheService:
             os.replace(temporary, target)
             temporary = None
             self._remember_valid_image(target)
+            source_marker = self._cover_source_marker(rjcode, "card")
+            if source_marker.is_file():
+                try:
+                    self._cover_source_marker(rjcode, "list").write_bytes(source_marker.read_bytes())
+                except OSError:
+                    logger.debug("[社团补全/封面缓存] 复制列表封面来源失败 rjcode=%s", rjcode, exc_info=True)
+            else:
+                self._clear_cover_source(rjcode, "list")
             self._clear_known_missing(rjcode, "list")
             self._clear_failure(rjcode, "list")
             return target
@@ -617,6 +659,7 @@ class CircleImageCacheService:
                 os.replace(temporary, target)
                 temporary = None
                 self._remember_valid_image(target)
+                self._clear_cover_source(rjcode, "card")
                 self._clear_known_missing(rjcode)
                 self._clear_failure(rjcode, "card")
                 self.restore_list_from_card(rjcode, force=True)
@@ -1063,6 +1106,7 @@ class CircleImageCacheService:
 
             stage = self.dlsite_cover_stage(url)
             if stage == "preview":
+                self._clear_cover_source(normalized, variant)
                 self.mark_preview_cover(normalized, variant)
                 if self._normalize_variant(variant) == "card" and not self.has_local(normalized, "list"):
                     self.mark_preview_cover(normalized, "list")
@@ -1070,9 +1114,15 @@ class CircleImageCacheService:
             os.replace(tmp_path, target_path)
             tmp_path = None
             self._remember_valid_image(target_path)
+            if stage == "released":
+                self._remember_cover_source(normalized, variant, url)
+            else:
+                self._clear_cover_source(normalized, variant)
             if self._normalize_variant(variant) == "card":
                 replace_thumb = stage == "released" and self.has_preview_cover(normalized, "list")
                 thumb = await asyncio.to_thread(self.restore_list_from_card, normalized, force=replace_thumb)
+                if stage == "released" and thumb is not None:
+                    self._remember_cover_source(normalized, "list", url)
                 if replace_thumb and thumb is not None:
                     self._preview_marker(normalized, "list").unlink(missing_ok=True)
             if stage == "released":

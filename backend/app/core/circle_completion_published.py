@@ -27,8 +27,7 @@ def read_published(service, sessions, circle, operation, **query):
         selection_only = query.pop("selection_only", False)
         requested = service.normalize_rjcode(query.pop("rjcode", ""))
         size = max(1, min(200, int(query.pop("page_size", 10) or 10)))
-        if edition_location or (operation == "locate" and query.get("view_mode") == "card"
-                                and query.get("tab") in {"missing", "owned"}):
+        if edition_location or (operation == "locate" and query.get("tab") in {"missing", "owned"}):
             tab = query["tab"]
             if edition_location:
                 location = locate_edition(db, circle, requested, **query)

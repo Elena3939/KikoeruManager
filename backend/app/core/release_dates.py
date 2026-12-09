@@ -53,6 +53,36 @@ def release_date_end(value: Any, *, today: Optional[date] = None) -> Optional[da
         return None
 
 
+def release_date_window(value: Any, *, today: Optional[date] = None) -> Optional[tuple[date, date]]:
+    """返回精确日期或模糊日期区间，便于按发售区间逐日调度。"""
+    text = str(value or "").strip()
+    current = today or date.today()
+    match = re.search(r"(?:(\d{4})[-/.年]\s*)?(\d{1,2})月", text)
+    if match is None:
+        match = re.search(r"(\d{4})[-/.](\d{1,2})(?!\d)", text)
+    if match is None:
+        return None
+
+    year, month = int(match.group(1) or current.year), int(match.group(2))
+    end = release_date_end(text, today=current)
+    if end is None:
+        return None
+
+    suffix = text[match.end():].strip()
+    exact = re.match(r"(?:[-/.]\s*)?(\d{1,2})(?!\d)", suffix)
+    if exact:
+        start = end
+    elif "上旬" in suffix:
+        start = date(year, month, 1)
+    elif "中旬" in suffix:
+        start = date(year, month, 11)
+    elif "下旬" in suffix:
+        start = date(year, month, 21)
+    else:
+        start = date(year, month, 1)
+    return start, end
+
+
 def is_unreleased(value: Any, *, today: Optional[date] = None) -> bool:
     text = str(value or "").strip().lower()
     if any(word in text for word in (
