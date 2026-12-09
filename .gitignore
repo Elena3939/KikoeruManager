@@ -104,12 +104,10 @@ frontend/src/assets/anime/tempView/
 frontend/vite.config.js.timestamp-*.mjs
 
 # Codex / agent runtime caches and intermediate artifacts
+# 所有层级的 Codex 临时产物；历史测试缓存统一收纳到根目录 .codex-temp/。
+.codex-*/
 .codegraph/
 .codex/
-.codex-backups/
-.codex-chrome-profile/
-.codex-temp-visibility/
-.codex-temp/
 .cursor/
 .npm-codegraph-cache/
 .playwright-cli/
@@ -120,9 +118,6 @@ frontend/vite.config.js.timestamp-*.mjs
 *.local.md
 
 # 测试产物和工具缓存
-/.codex-test-*
-/.codex-*-test/
-/.codex-whisp-sync-*/
 test-results/
 playwright-report/
 coverage/
@@ -139,7 +134,6 @@ coverage/
 backend/tempView/
 backend/_conflicts/
 backend/pytest_tmp*/
-backend/.codex-index-*-tmp/
 backend/.test-tmp*/
 backend/.test-tmp-*.txt
 backend/.test-activity-fix-*/
