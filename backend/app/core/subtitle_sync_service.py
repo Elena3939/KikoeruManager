@@ -8,7 +8,7 @@
 3. 处理标题只有日文的情况，使用字幕文件夹中的标准命名
 4. 净化LRC文件中的广告内容
 """
-from .fs_utils import copy_file_publish_sync, move_path_sync
+from .fs_utils import copy_file_publish_sync, rename_entry_noreplace
 
 import os
 import re
@@ -626,7 +626,7 @@ class SubtitleSyncService:
                 logger.info(f"[预览] 重命名: {os.path.basename(audio_path)} -> {new_name}")
                 return True, new_path
 
-            move_path_sync(audio_path, new_path)
+            rename_entry_noreplace(audio_path, new_path)
             logger.info(f"重命名: {os.path.basename(audio_path)} -> {new_name}")
             return True, new_path
 

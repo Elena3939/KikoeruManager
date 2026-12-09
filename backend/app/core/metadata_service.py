@@ -706,7 +706,9 @@ class MetadataService:
         return ''
 
     def _normalize_release_date(self, value: Any) -> str:
-        return str(value or '')[:10]
+        from .release_dates import normalize_expected_release_date
+
+        return normalize_expected_release_date(value)
 
     async def _apply_dlsite_bonus_info(self, metadata: WorkMetadata, rjcode: str) -> None:
         try:
