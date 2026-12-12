@@ -87,6 +87,33 @@ Windows 本地首次使用建议直接运行：
 
 `setup.bat` 会安装依赖并检查 / 初始化本机 PostgreSQL；`start-all.bat` 会同时检查 PostgreSQL 和 Redis，再启动前后端。PostgreSQL 连接信息写入 `data/config/config.yaml`；也可以通过 `DATABASE_URL=postgresql+psycopg://...` 指向外部 PostgreSQL。Redis 默认使用配置中的本机地址，也可通过 `KIKOERUMANAGER_REDIS_URL=redis://...` 指向外部 Redis。
 
+#### 后端测试（Windows）
+
+每次运行 `backend/tests` 下的 pytest 前，先在仓库根目录启动并验证项目管理的 PostgreSQL，再连接测试库确认成功；数据库未就绪时先修复启动，不要直接运行 pytest。测试库必须是配置数据库名加 `_test`（默认 `kikoerumanager_test`），不能用生产或开发主库跑测试。Python 测试只使用 `backend/venv`，禁止系统 Python、裸 `pytest` 或其它虚拟环境。每次在 `$env:TEMP` 创建唯一 basetemp 并传给 pytest，避免 Windows 锁定仓库 `.pytest-tmp` 导致整批 fixture setup 失败：
+
+```powershell
+# 仓库根目录；启动项目 PostgreSQL
+& .\scripts\install-postgresql.ps1 -StartOnly
+
+# backend 目录；确认将使用的测试库可连接
+Set-Location .\backend
+@'
+from tests.postgres_test_utils import test_database_url
+from sqlalchemy import create_engine, text
+engine = create_engine(test_database_url(), pool_pre_ping=True)
+try:
+    with engine.connect() as conn:
+        print(conn.execute(text("SELECT current_database(), 1")).one())
+finally:
+    engine.dispose()
+'@ | .\venv\Scripts\python.exe -
+
+# backend 目录；每次生成新的临时目录
+$base = Join-Path $env:TEMP ('kikoerumanager-pytest-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $base | Out-Null
+.\venv\Scripts\python.exe -m pytest tests\test_example.py --basetemp $base -q
+```
+
 ```bash
 # 1. 克隆仓库
 git clone https://github.com/Elena3939/KikoeruManager.git
