@@ -2651,8 +2651,8 @@ html.kikoerumanager-dark body #app .km-pagination-wrap .el-pagination__jump .el-
   appearance: none !important;
 }
 
-html.kikoerumanager-dark .el-overlay {
-  background: rgba(0, 0, 0, 0.52) !important;
+html.kikoerumanager-dark {
+  --km-dialog-mask: rgba(0, 0, 0, 0.24);
 }
 
 html.kikoerumanager-dark .custom-preview-overlay {
@@ -3458,6 +3458,18 @@ html.kikoerumanager-dark {
     background-image: none !important;
     border-color: var(--tasks-border) !important;
     box-shadow: none !important;
+  }
+
+  html.kikoerumanager-dark .tasks-page .bonus-probe-results,
+  html.kikoerumanager-dark .tasks-page .bonus-probe-empty {
+    background: transparent !important;
+    background-color: transparent !important;
+    background-image: none !important;
+    box-shadow: none !important;
+  }
+
+  html.kikoerumanager-dark .tasks-page .bonus-probe-results {
+    border-color: var(--tasks-border) !important;
   }
 
   html.kikoerumanager-dark .tasks-page .tasks-main > .detail-scroll :is(

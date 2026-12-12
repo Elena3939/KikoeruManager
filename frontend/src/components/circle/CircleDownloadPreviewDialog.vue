@@ -265,7 +265,8 @@
                   </div>
                 </section>
               </div>
-              <DownloadSourceComparison v-if="sourceComparisonMode" v-model="settingsSite" :plans="activePlans" @select-site="selectSite"
+              <DownloadSourceComparison v-if="sourceComparisonMode" v-model="settingsSite" :plans="activePlans"
+                :show-source-hints="showSourceHints" @select-site="selectSite"
                 @choose-source="chooseSource" @choose-row="chooseSourceRow" @toggle-root="togglePlanExpand" @toggle-expand="toggleExpand"
                 @toggle-all="togglePlanAll" @toggle-row="toggleTreeRow">
                 <template #toolbar>
@@ -346,6 +347,7 @@ const props = defineProps({
   starting: { type: Boolean, default: false },
   actionMode: { type: String, default: 'download' },
   plans: { type: Array, default: () => [] },
+  showSourceHints: Boolean,
   libraries: { type: Array, default: () => [] },
   targetSubdirOptions: { type: Array, default: () => [] },
   settings: { type: Object, required: true },
@@ -921,7 +923,8 @@ function buildPlanState(plan) {
   const state = { ...plan, filtered_out_resources: filteredResources, matchingResources: resources,
     allResources, selectable_resources: selectableResources, tree, expandedIds, rootExpanded: true, flatRows: [] }
   if (plan.source_selection_required) state.sourcePreviews = (plan.source_options || []).map(option =>
-    buildPlanState({ ...option, language_label: plan.language_label, source_selection_required: false, source_options: [] }))
+    buildPlanState({ ...option, language_label: preferredLanguage(option, plan),
+      source_selection_required: false, source_options: [] }))
   refreshPlanTree(state)
   return state
 }
@@ -953,9 +956,12 @@ function chooseSource(plan, option, resource = null) {
     states[plan.source_provider] = currentState
   }
   const state = states[option.source_provider] || buildPlanState({ ...plan, ...option,
-    language_label: plan.language_label,
+    language_label: preferredLanguage(option, plan),
     source_options: plan.source_options, source_errors: plan.source_errors, source_selection_required: false })
   Object.assign(plan, state, { sourcePreviews: previews, sourceStates: states, source_selection_required: false })
+  // 选择来源只更新选中态，沿用用户当前看到的文件树展开状态。
+  if (option.expandedIds) plan.expandedIds = new Set(option.expandedIds)
+  if (option.rootExpanded !== undefined) plan.rootExpanded = option.rootExpanded
   if (plan.source_provider === 'imoutoheaven') {
     const selected = resource || plan.selectable_resources.find(item => item.selected && item.complete)
       || plan.selectable_resources.find(item => item.complete)
@@ -969,6 +975,23 @@ function chooseSource(plan, option, resource = null) {
     plan.selectable_resources.forEach(item => { item.selected = item.complete !== false })
   }
   refreshPlanTree(plan)
+}
+
+function preferredLanguage(source, fallback) {
+  const resource = (source?.selectable_resources || source?.matchingResources || []).find(item => [
+    item.language_label, item.language_tag, item.language, item.lang,
+  ].some(isKnownLanguage))
+  const values = [
+    source?.language_label, source?.language_tag, source?.language, source?.lang,
+    fallback?.language_label, fallback?.language_tag, fallback?.language, fallback?.lang,
+    resource?.language_label, resource?.language_tag, resource?.language, resource?.lang,
+  ]
+  return values.find(isKnownLanguage) || '未知语言'
+}
+
+function isKnownLanguage(value) {
+  const label = String(value || '').trim()
+  return label && !/^(未知语言|unknown|undefined|null|n\/a)$/i.test(label)
 }
 
 function chooseSourceRow(plan, option, row) {

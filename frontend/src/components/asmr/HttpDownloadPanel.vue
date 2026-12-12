@@ -906,8 +906,10 @@ function scheduleBackgroundHealthRefresh() {
 
 async function preview(options = {}) {
   const forceRefresh = Boolean(options?.forceRefresh)
-  if (!parsedUrls.value.length) return ElMessage.warning('先粘贴至少一个下载链接')
-  if (!forceRefresh && restorePreviewCache(props.draft?.previewCache)) {
+  const isEphemeralPreview = Array.isArray(options?.urls)
+  const urls = isEphemeralPreview ? options.urls : parsedUrls.value
+  if (!urls.length) return ElMessage.warning('先粘贴至少一个下载链接')
+  if (!forceRefresh && !Array.isArray(options?.urls) && restorePreviewCache(props.draft?.previewCache)) {
     previewDialogVisible.value = true
     addPreviewLog('已使用缓存预览结果', 'success')
     persistPreviewCacheFromState()
@@ -918,12 +920,11 @@ async function preview(options = {}) {
   clearPreviewCacheState()
   previewProgress.value = 8
   previewLogs.value = []
-  addPreviewLog(forceRefresh ? `跳过缓存，重新解析 ${parsedUrls.value.length} 个来源` : `开始生成 ${parsedUrls.value.length} 个来源的预览`, forceRefresh ? 'warning' : 'info')
-  parsedUrls.value.forEach((url, index) => {
-    addPreviewLog(`[${index + 1}/${parsedUrls.value.length}] 处理 ${sourceLabel(sourceFromUrl(url))}`)
+  addPreviewLog(forceRefresh ? `跳过缓存，重新解析 ${urls.length} 个来源` : `开始生成 ${urls.length} 个来源的预览`, forceRefresh ? 'warning' : 'info')
+  urls.forEach((url, index) => {
+    addPreviewLog(`[${index + 1}/${urls.length}] 处理 ${sourceLabel(sourceFromUrl(url))}`)
   })
   try {
-    const urls = parsedUrls.value
     if (isBaidu.value) {
       const result = await baiduNetdiskApi.preview({
         urls,
@@ -934,7 +935,7 @@ async function preview(options = {}) {
         timeout: 60000
       })
       previewItems.value = result.items || []
-      previewCacheInputSignature.value = previewInputSignature()
+      previewCacheInputSignature.value = isEphemeralPreview ? '__ephemeral_pass_code_preview__' : previewInputSignature()
       previewNeedsMaterialize.value = true
       expandDefaultPreviewTreeRows(previewItems.value)
       selectAllPreviewTreeFiles()
@@ -955,7 +956,7 @@ async function preview(options = {}) {
       if (okPreviewCount.value) ElMessage.success(`可下载 ${okPreviewCount.value} 个文件`)
       if (needsPassCodeCount) ElMessage.warning(`${needsPassCodeCount} 个分享需要补提取码`)
       else if (!okPreviewCount.value && failedCount) ElMessage.error(previewItemReason(previewItems.value.find(item => !item.ok)) || '百度网盘预览失败')
-      persistPreviewCacheFromState()
+      if (!isEphemeralPreview) persistPreviewCacheFromState()
       return
     }
     for (let index = 0; index < urls.length; index += 1) {
@@ -995,14 +996,14 @@ async function preview(options = {}) {
       }
     }
     previewProgress.value = 100
-    previewCacheInputSignature.value = previewInputSignature()
+    previewCacheInputSignature.value = isEphemeralPreview ? '__ephemeral_pass_code_preview__' : previewInputSignature()
     expandDefaultPreviewTreeRows(previewItems.value)
     addPreviewLog(`解析完成，可下载 ${okPreviewCount.value} 项，失败 ${failedPreviewItemCount.value} 项`, okPreviewCount.value ? 'success' : 'warning')
     if (previewNeedsMaterialize.value) addPreviewLog('部分分享链接会在开始下载时通过官方接口解析直链', 'warning')
     if (okPreviewCount.value) ElMessage.success(`可下载 ${okPreviewCount.value} 个链接`)
     if (previewNeedsMaterialize.value) ElMessage.info('部分分享链接会在开始下载时通过官方接口解析直链')
     if (failedPreviewItemCount.value) ElMessage.warning(`${failedPreviewItemCount.value} 个链接不可直接下载`)
-    persistPreviewCacheFromState()
+    if (!isEphemeralPreview) persistPreviewCacheFromState()
   } finally {
     previewing.value = false
   }
@@ -2251,32 +2252,17 @@ function applyPassCodeAndPreview(item) {
   const code = String(item?.pass_code || '').trim()
   const shareUrl = String(item?.share_url || item?.url || item?.masked_url || '').trim()
   if (!shareUrl || !code) return
-  const lines = String(urlText.value || '').split(/\r?\n/)
   const shareIdentity = baiduShareIdentity(shareUrl)
-  const fixedShareUrl = replaceBaiduPassCode(shareUrl, code)
-  let matched = false
-  const nextLines = []
-  for (let index = 0; index < lines.length; index += 1) {
-    const raw = lines[index]
-    const trimmed = raw.trim()
-    const normalizedLine = normalizeBaiduShareLine(trimmed)
-    if (!matched && trimmed && isBaiduShareUrl(normalizedLine) && baiduShareIdentity(normalizedLine) === shareIdentity) {
-      const indent = raw.match(/^\s*/)?.[0] || ''
-      nextLines.push(`${indent}${fixedShareUrl}`)
-      if (isBaiduPassCodeLine(lines[index + 1])) {
-        index += 1
-      }
-      matched = true
-      continue
-    }
-    nextLines.push(raw)
+  const urls = parsedUrls.value.map(url => (
+    isBaiduShareUrl(url) && baiduShareIdentity(url) === shareIdentity
+      ? replaceBaiduPassCode(url, code)
+      : url
+  ))
+  if (!urls.some(url => isBaiduShareUrl(url) && baiduShareIdentity(url) === shareIdentity)) {
+    urls.push(replaceBaiduPassCode(shareUrl, code))
   }
-  if (!matched) {
-    nextLines.push(fixedShareUrl)
-  }
-  urlText.value = nextLines.join('\n')
-  addPreviewLog('已更新提取码，重新预览该分享', 'warning')
-  preview({ forceRefresh: true })
+  addPreviewLog('已填入提取码，重新预览该分享', 'warning')
+  preview({ forceRefresh: true, urls })
 }
 
 function syncBaiduCustomNamingPayload(items) {

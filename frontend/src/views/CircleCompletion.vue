@@ -1108,6 +1108,7 @@
       :loading-description="previewProgressDescription"
       :starting="starting"
       :plans="previewPlans"
+      show-source-hints
       :libraries="libraries"
       :target-subdir-options="targetSubdirOptions"
       :settings="downloadSettings"
@@ -6395,8 +6396,15 @@ function editionMenuLabel(item) {
 }
 
 function editionLanguageName(lang) {
-  const languages = { JPN: '日文', CHI_HANS: '简中', CHI_HANT: '繁中', ENG: '英文', THA: '泰文', KO_KR: '韩文' }
-  return languages[lang] || lang
+  const key = String(lang || '').trim().toUpperCase().replaceAll('-', '_')
+  const languages = {
+    JPN: '日文', JAP: '日文', CHI_HANS: '简中', CHI_SIMP: '简中', CHS: '简中',
+    ZH: '简中', ZH_CN: '简中', ZH_SG: '简中', ZH_HANS: '简中',
+    CHI_HANT: '繁中', CHI_TRAD: '繁中', CHT: '繁中',
+    ZH_TW: '繁中', ZH_HK: '繁中', ZH_MO: '繁中', ZH_HANT: '繁中',
+    ENG: '英文', THA: '泰文', KO_KR: '韩文', KOR: '韩文',
+  }
+  return languages[key] || lang
 }
 
 function editionVariantLabel(variant, owned) {
@@ -6676,7 +6684,7 @@ async function openBatchPreview(singleCanonical = '', editionCode = '') {
       canonical_rjcodes: codes,
       include_resource_sources: true,
       discovery_only: false,
-      refresh: true,
+      refresh: false,
       requested_rjcodes: {
         ...(clickedItem ? Object.fromEntries(clickedMembers.map(item => [item.canonical_rjcode, [item.display_rjcode || item.canonical_rjcode]])) : getPreviewRequestedRjcodes(primaryCodes)),
         ...Object.fromEntries([...alternates].map(([code, bonus]) => [code, [bonus.display_rjcode || code]])),
@@ -6693,10 +6701,22 @@ async function openBatchPreview(singleCanonical = '', editionCode = '') {
       return
     }
     previewPlans.value = (result.plans || []).map(plan => {
-      const bonus = alternates.get(normalizeRjcode(plan.canonical_rjcode || plan.rjcode))
-      if (!bonus) return plan
-      const lang = bonus.bonus_parent_language
-      return { ...plan, selected_version: false, language_label: lang ? `备选特典 · ${editionLanguageName(lang)}` : '备选特典' }
+      const code = normalizeRjcode(plan.canonical_rjcode || plan.rjcode)
+      const bonus = alternates.get(code)
+      const clickedBonus = clickedMembers.find(item =>
+        normalizeRjcode(item.canonical_rjcode || item.display_rjcode) === code)
+      const language = bonus?.bonus_language || clickedBonus?.bonus_language
+      if (bonus) {
+        return {
+          ...plan,
+          selected_version: false,
+          language_label: language ? `备选特典 · ${editionLanguageName(language)}` : '备选特典',
+        }
+      }
+      if (clickedBonus && language) {
+        return { ...plan, language_label: editionLanguageName(language) }
+      }
+      return plan
     })
     if (!previewPlans.value.length) throw new Error('当前作品的关联语言版本没有可下载资源')
     downloadSettings.downloadBasePath = result.download_base_path || downloadSettings.downloadBasePath || ''

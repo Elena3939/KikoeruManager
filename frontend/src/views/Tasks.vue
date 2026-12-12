@@ -764,6 +764,7 @@ function buildTreeRows(treeItems, { removedOnly, inferRemovedDirectories }) {
       recoveryStatus: '',
       restoredAt: '',
       restoredPath: '',
+      restoreEntries: [],
       children: [],
     }
     nodeMap.set(key, node)
@@ -773,7 +774,7 @@ function buildTreeRows(treeItems, { removedOnly, inferRemovedDirectories }) {
   }
   for (const item of treeItems) {
     const rawPath = normalizeTaskFileTreePath(item?.relative_path || item?.name || item?.path || '')
-    if (!rawPath) continue
+    if (!rawPath || /(^|\/)__macosx(\/|$)/i.test(rawPath)) continue
     const parts = rawPath.split('/').filter(Boolean)
     let parentKey = ''
     let joined = ''
@@ -792,6 +793,13 @@ function buildTreeRows(treeItems, { removedOnly, inferRemovedDirectories }) {
         node.recoveryStatus = item?.recoveryStatus || node.recoveryStatus || ''
         node.restoredAt = item?.restoredAt || node.restoredAt || ''
         node.restoredPath = item?.restoredPath || node.restoredPath || ''
+        if (item?.status === 'removed' && item?.recoveryId && item?.recoveryStatus !== 'restored') {
+          node.restoreEntries = [{
+            recoveryId: item.recoveryId,
+            relativePath: item.recoveryRelativePath || '',
+            label: item.label || item.name || part,
+          }]
+        }
       }
       parentKey = joined
     })
@@ -802,7 +810,17 @@ function buildTreeRows(treeItems, { removedOnly, inferRemovedDirectories }) {
     let allRemoved = node.children.length > 0
     for (const child of node.children) {
       if (!classifyDirectory(child)) allRemoved = false
+      if (!(node.status === 'removed' && node.recoveryId)) {
+        node.restoreEntries.push(...child.restoreEntries)
+      }
     }
+    if (node.status === 'removed' && node.recoveryId) {
+      node.restoreEntries = [{ recoveryId: node.recoveryId, relativePath: '', label: node.label }]
+    }
+    node.restoreEntries = [...new Map(node.restoreEntries.map(entry => [
+      `${entry.recoveryId}:${entry.relativePath}`,
+      entry,
+    ])).values()]
     node.allChildrenRemoved = inferRemovedDirectories && node.status === 'default' && allRemoved
     return node.status !== 'restored' && (node.children.length ? allRemoved : node.status === 'removed')
   }
@@ -840,6 +858,7 @@ function buildTreeRows(treeItems, { removedOnly, inferRemovedDirectories }) {
         recoveryId: node.recoveryId,
         recoveryRelativePath: node.recoveryRelativePath,
         recoveryKey: node.recoveryKey || node.recoveryId,
+        restoreEntries: node.restoreEntries,
         recoveryStatus: node.recoveryStatus,
         restoredAt: node.restoredAt,
         restoredPath: node.restoredPath,
@@ -1108,7 +1127,7 @@ function mapFilteredItems(item) {
     if (!current) return
     const asObject = typeof current === 'object' ? current : { path: String(current) }
     const relativePath = normalizeTaskFileTreePath(asObject.relative_path || asObject.path || asObject.name || '')
-    if (!relativePath || seen.has(relativePath)) return
+    if (!relativePath || /(^|\/)__macosx(\/|$)/i.test(relativePath) || seen.has(relativePath)) return
     seen.add(relativePath)
     const explicitType = String(asObject.type || asObject.entry_type || '').toLowerCase()
     const type = explicitType === 'dir' || explicitType === 'directory' || asObject.is_dir || asObject.is_directory
@@ -1414,6 +1433,12 @@ function buildTaskFileTreeSections(item) {
   const effectiveFilterMode = treeFilterMode.value === 'removed' && removedCount > 0 ? 'removed' : 'all'
   const sourceField = getTaskFileTreeSourceField(item)
   const truncated = Boolean(metadata[`${sourceField}_truncated`] || metadata.download_files_truncated)
+  const hiddenMetadataCount = snapshot.items.filter(entry =>
+    /(^|\/)__macosx(\/|$)/i.test(normalizeTaskFileTreePath(entry?.relative_path || entry?.name || entry?.path || ''))
+  ).length
+  const snapshotTotal = Number(
+    metadata[`${sourceField}_total`] || metadata.download_files_total || mergedItems.length
+  ) || mergedItems.length
   const directoryKeys = new Set()
   for (const entry of mergedItems) {
     const rawPath = normalizeTaskFileTreePath(entry?.relative_path || '')
@@ -1438,11 +1463,7 @@ function buildTaskFileTreeSections(item) {
       removedOnly: effectiveFilterMode === 'removed',
       inferRemovedDirectories: snapshot.kind.startsWith('extracted') && !truncated && removedCount > 0,
     }),
-    totalCount: Number(
-      metadata[`${sourceField}_total`]
-      || metadata.download_files_total
-      || mergedItems.length
-    ) || mergedItems.length,
+    totalCount: Math.max(mergedItems.length, snapshotTotal - (truncated ? 0 : hiddenMetadataCount)),
     visibleCount: mergedItems.length,
     truncated,
     removedCount,
@@ -1568,18 +1589,28 @@ async function handleTaskAction(item, action) {
   }
 }
 
-async function handleRestoreFilteredItem({ entry }) {
+async function handleRestoreFilteredItem({ entry, entries = [] }) {
   const item = selectedItem.value
-  const recoveryId = String(entry?.recoveryId || '').trim()
-  const recoveryRelativePath = String(entry?.recoveryRelativePath || '').trim()
-  const recoveryKey = String(entry?.recoveryKey || recoveryId).trim()
-  if (!item || !recoveryId || pendingRestores.get(item.id)?.has(recoveryKey)) return
+  const restoreEntries = entries.length
+    ? entries
+    : [{ recoveryId: entry?.recoveryId, relativePath: entry?.recoveryRelativePath || '', label: entry?.label }]
+  const requests = [...new Map(restoreEntries
+    .filter(candidate => candidate?.recoveryId)
+    .map(candidate => {
+      const recoveryId = String(candidate.recoveryId).trim()
+      const relativePath = String(candidate.relativePath || '').trim()
+      return [`${recoveryId}:${relativePath}`, { recoveryId, relativePath, label: candidate.label }]
+    })).values()]
+  const recoveryKey = String(entry?.recoveryKey || entry?.recoveryId || entry?.key || '').trim()
+  if (!item || !requests.length || pendingRestores.get(item.id)?.has(recoveryKey)) return
   const isDirectory = entry?.type === 'dir'
   try {
     await showSystemConfirm({
-      title: isDirectory ? '还原过滤目录' : '还原过滤文件',
-      message: `确认把「${entry.label || '该过滤项'}」还原到最终入库位置？`,
-      description: '目标存在同名内容时会停止还原，不会覆盖现有库存。',
+      title: isDirectory ? '还原文件夹内容' : '还原过滤文件',
+      message: isDirectory
+        ? `确认把「${entry.label || '该文件夹'}」中的 ${requests.length} 个过滤文件还原到最终入库位置？`
+        : `确认把「${entry.label || '该过滤项'}」还原到最终入库位置？`,
+      description: '逐项检查目标并排队还原；同名冲突只会让对应文件失败，不覆盖现有内容。批量操作可能部分成功。',
       confirmText: '还原',
     })
   } catch (_) {
@@ -1590,8 +1621,13 @@ async function handleRestoreFilteredItem({ entry }) {
   if (pending.has(recoveryKey)) return
   pending.add(recoveryKey)
   try {
-    const result = await taskCenterApi.restoreFilteredItem(item.id, recoveryId, recoveryRelativePath)
-    ElMessage.success(result?.message || '过滤项已还原')
+    const results = await Promise.allSettled(requests.map(candidate =>
+      taskCenterApi.restoreFilteredItem(item.id, candidate.recoveryId, candidate.relativePath)
+    ))
+    const succeeded = results.filter(result => result.status === 'fulfilled').length
+    const failed = results.length - succeeded
+    if (failed) ElMessage.warning(`已还原 ${succeeded} 项，${failed} 项失败；失败项可单独重试`)
+    else ElMessage.success(`已还原 ${succeeded} 个过滤文件`)
   } catch (error) {
     console.error('还原过滤项失败:', error)
     ElMessage.error('还原失败: ' + (error.response?.data?.detail || error.message))

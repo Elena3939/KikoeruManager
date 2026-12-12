@@ -20,6 +20,7 @@ export function useLibraryCapacity() {
     const seq = ++requestSeq
     capacityLoading.value = true
     const next = {}
+    let success = true
     try {
       const stats = await libraryApi.getStats(refresh)
       const items = Array.isArray(stats?.libraries) ? stats.libraries : []
@@ -40,6 +41,7 @@ export function useLibraryCapacity() {
             mount_point: health.mount_point
           }
         } else {
+          success = false
           next[id] = { error: (health.errors && health.errors[0]) || (health.warnings && health.warnings[0]) || '无法读取磁盘容量' }
         }
       }
@@ -53,15 +55,18 @@ export function useLibraryCapacity() {
             share_name: info.share_name
           }
         } catch (error) {
+          success = false
           next[id] = { error: errorText(error) }
         }
       }))
+      if (seq === requestSeq) capacityMap.value = next
+      return success
     } catch (error) {
       console.warn('[Settings] 读取库存容量失败:', error)
+      return false
     } finally {
       // 只采用最新一次请求的结果，避免连点刷新时旧响应覆盖新数据
       if (seq === requestSeq) {
-        capacityMap.value = next
         capacityLoading.value = false
       }
     }

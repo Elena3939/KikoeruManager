@@ -1,6 +1,6 @@
 <template>
   <div
-    class="system-prompt-overlay fixed inset-0 z-[4000] flex items-center justify-center p-4"
+    class="system-prompt-overlay fixed inset-0 z-[2147483647] flex items-center justify-center p-4"
     @click="handleOverlayClick"
   >
     <div

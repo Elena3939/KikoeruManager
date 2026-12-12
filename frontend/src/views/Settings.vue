@@ -47,6 +47,7 @@
           :testing-library-id="testingLibraryId"
           :capacity-map="capacityMap"
           :capacity-loading="capacityLoading"
+          :refresh-capacity="() => loadCapacity({ refresh: true })"
           :build-synology-web-url="buildSynologyWebUrl"
           @select-library="selectedLibraryId = $event"
           @test-profile="testProfileConnection"
@@ -57,7 +58,6 @@
           @update-library-flag="updateLibraryFlag"
           @sync-path="syncRemoteLibraryPath"
           @set-default-library="setDefaultLibrary"
-          @refresh-capacity="loadCapacity({ refresh: true })"
         />
       </SettingsSectionPanel>
 

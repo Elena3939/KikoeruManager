@@ -72,6 +72,10 @@ const props = defineProps({
     type: Number,
     default: 2000,
   },
+  minimumLoadingMs: {
+    type: Number,
+    default: 0,
+  },
   showDefaultIcons: {
     type: Boolean,
     default: true,
@@ -189,14 +193,19 @@ async function handleClick(event) {
   checkVisible.value = false
   errorVisible.value = false
 
+  // 与请求并行计时，让快速响应也有完整的加载反馈。
+  const minimumLoading = props.minimumLoadingMs > 0 ? wait(props.minimumLoadingMs) : Promise.resolve()
+
   try {
     // 连续翻页等操作设为 0：立即执行，完成后立即释放，不等待结果动画。
     if (props.successHold === 0) {
       await runClickHandlers(event)
+      await minimumLoading
       return
     }
     await nextFrame()
     const results = await runClickHandlers(event)
+    await minimumLoading
     if (currentSequence !== sequenceId) return
     const hasFailureResult = results.some((result) => result === false || result?.success === false)
     loaderVisible.value = false
@@ -213,6 +222,7 @@ async function handleClick(event) {
     checkVisible.value = false
     errorVisible.value = false
   } catch (error) {
+    await minimumLoading
     if (props.successHold === 0) throw error
     if (currentSequence !== sequenceId) throw error
     loaderVisible.value = false

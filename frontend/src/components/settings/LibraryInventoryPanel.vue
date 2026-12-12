@@ -6,10 +6,12 @@
         <span class="lib-count" :aria-label="`共 ${rows.length} 个库存`">{{ rows.length }}</span>
       </div>
       <div class="lib-toolbar-actions">
-        <button type="button" class="lib-ghost-btn" :disabled="capacityLoading" @click="$emit('refresh-capacity')">
-          <RefreshCw :size="14" :stroke-width="2.4" :class="{ 'lib-spin': capacityLoading }" />
+        <StatefulButton type="button" class="lib-ghost-btn" unstyled :minimum-loading-ms="600" :success-hold="650" :disabled="capacityLoading" @click="refreshCapacity()">
+          <template #prefix="{ state, loading }">
+            <StorageRefreshIcon :state="state" :loading="loading || capacityLoading" />
+          </template>
           刷新容量
-        </button>
+        </StatefulButton>
         <button type="button" class="lib-ghost-btn" @click="$emit('create-library', 'local')">
           <FolderPlus :size="14" :stroke-width="2.4" />
           添加本地库存
@@ -127,7 +129,9 @@
 
 <script setup>
 import { computed, nextTick } from 'vue'
-import { ChevronDown, FolderPlus, FolderSearch, HardDrive, LoaderCircle, PackageOpen, RefreshCw, Server, Star, Trash2 } from 'lucide-vue-next'
+import { ChevronDown, FolderPlus, FolderSearch, HardDrive, LoaderCircle, PackageOpen, Server, Star, Trash2 } from 'lucide-vue-next'
+import StatefulButton from '../ui/stateful-button.vue'
+import StorageRefreshIcon from './StorageRefreshIcon.vue'
 import AppEmptyState from '../common/AppEmptyState.vue'
 import SettingsFieldCard from './SettingsFieldCard.vue'
 import SettingsInput from './SettingsInput.vue'
@@ -143,6 +147,7 @@ const props = defineProps({
   defaultExtractLibraryId: { type: String, default: '' },
   capacityMap: { type: Object, default: () => ({}) },
   capacityLoading: { type: Boolean, default: false },
+  refreshCapacity: { type: Function, required: true },
   hasProfileUrl: { type: Boolean, default: true },
   buildSynologyWebUrl: { type: Function, required: true },
   getLibraryViewModel: { type: Function, required: true }
@@ -156,8 +161,7 @@ const emit = defineEmits([
   'update-library-flag',
   'sync-path',
   'set-default-library',
-  'goto-profile',
-  'refresh-capacity'
+  'goto-profile'
 ])
 
 const rowRefs = new Map()
@@ -334,7 +338,7 @@ defineExpose({ rowRefs })
 .lib-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--set-success-text); transition: width 0.4s ease; }
 .lib-bar.is-warn > span { background: var(--set-warning-text); }
 .lib-bar.is-danger > span { background: var(--set-danger-text); }
-.lib-capacity-text { color: var(--set-text); font-size: 11.5px; }
+.lib-capacity-text { color: var(--set-text); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .lib-capacity-scope { color: var(--set-text-subtle); font-size: 11px; }
 .lib-capacity-empty { color: var(--set-text-subtle); font-size: 11px; }
 .lib-capacity-empty.is-warn { color: var(--set-warning-text); }

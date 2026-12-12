@@ -19,3 +19,49 @@ describe('共享文件树展示模式', () => {
     wrapper.unmount()
   })
 })
+
+function mountTree(language = 'CHI_HANT') {
+  return mount(DownloadResourceTree, {
+    props: {
+      plan: {
+        rjcode: 'RJ01227796',
+        language_label: language,
+        rootExpanded: true,
+        expandedIds: new Set(['folder']),
+        selectable_resources: [{ id: 'audio', selected: true }],
+        selected_resource_count: 1,
+        flatRows: [{ id: 'folder', name: '音频', type: 'dir', depth: 0, checked: true }],
+      },
+    },
+  })
+}
+
+describe('下载文件树', () => {
+  it('根行和目录行选择与展开独立', async () => {
+    const wrapper = mountTree()
+    await wrapper.get('.plan-node-header').trigger('click')
+    await wrapper.get('button[aria-label="选择 音频"]').trigger('click')
+    expect(wrapper.emitted('toggle-all')).toHaveLength(1)
+    expect(wrapper.emitted('toggle-row')).toHaveLength(1)
+    expect(wrapper.emitted('toggle-root')).toBeUndefined()
+    expect(wrapper.emitted('toggle-expand')).toBeUndefined()
+
+    await wrapper.get('button[aria-label="收起作品"]').trigger('click')
+    await wrapper.get('button[aria-label="收起目录"]').trigger('click')
+    expect(wrapper.emitted('toggle-root')).toHaveLength(1)
+    expect(wrapper.emitted('toggle-expand')).toHaveLength(1)
+    expect(wrapper.emitted('toggle-all')).toHaveLength(1)
+    expect(wrapper.emitted('toggle-row')).toHaveLength(1)
+  })
+
+  it.each([
+    ['CHI_HANT', '繁体中文'],
+    ['CHI_HANS', '简体中文'],
+    ['zh', '中文'],
+    ['JA', '日语'],
+    ['EN', '英语'],
+    ['KO', '韩语'],
+  ])('语言代码 %s 显示为 %s', (code, label) => {
+    expect(mountTree(code).get('.version-tag').text()).toBe(label)
+  })
+})

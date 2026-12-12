@@ -13,9 +13,15 @@
   </div>
   <template v-else>
   <div class="download-resource-tree">
-    <div v-if="!isArchive && !hideRoot" class="tree-row plan-node-header flex items-center gap-2 px-2 py-2 rounded-md cursor-pointer" @click.stop="emit('toggle-root')">
-      <ChevronRight v-if="plan.rootExpanded === false" :size="16" class="text-blue-400" />
-      <ChevronDown v-else :size="16" class="text-blue-400" />
+    <div v-if="!isArchive && !hideRoot" class="tree-row plan-node-header flex items-center gap-2 px-2 py-2 rounded-md"
+      :class="{ 'is-unavailable': unavailable, 'cursor-pointer': !unavailable }"
+      @click.stop="!unavailable && !readonly && emit('toggle-all')">
+      <button v-if="!unavailable" type="button" class="tree-expander text-blue-400"
+        :aria-label="plan.rootExpanded === false ? '展开作品' : '收起作品'" :aria-expanded="plan.rootExpanded !== false"
+        @click.stop="emit('toggle-root')">
+        <ChevronRight v-if="plan.rootExpanded === false" :size="16" />
+        <ChevronDown v-else :size="16" />
+      </button>
       <slot name="root-select" />
       <button v-if="!readonly" type="button" class="tree-checkbox size-4 shrink-0 rounded border"
         :class="sourceSelected && allSelected ? 'tree-checkbox-on' : sourceSelected && plan.selected_resource_count ? 'tree-checkbox-partial' : 'tree-checkbox-off'"
@@ -25,15 +31,18 @@
       <Folder :size="20" class="tree-icon shrink-0" :style="iconStyle(LIBRARY_ENTRY_KIND_META.dir)" />
       <span class="tree-name min-w-0 flex-1 truncate text-sm font-medium">{{ plan.rjcode }}</span>
       <span v-if="plan.language_label" class="version-tag" :data-language-tone="languageTone(plan.language_label)">{{ languageLabel(plan.language_label) }}</span>
-      <span class="tree-size text-xs shrink-0">{{ formatSize(plan.total_size_bytes) }}</span>
+      <slot name="root-language-action" />
       <slot name="root-action" />
+      <span class="tree-size text-xs shrink-0">{{ formatSize(plan.total_size_bytes) }}</span>
     </div>
     <div v-for="row in !isArchive && plan.rootExpanded === false ? [] : plan.flatRows" :key="row.id" class="tree-node">
       <div class="tree-row resource-file-row flex items-center gap-2 px-2 py-2 rounded-md"
         :class="{ 'tree-row-selected': !readonly && sourceSelected && (row.checked || row.indeterminate), 'is-unavailable': row.resource?.complete === false }"
         :style="{ paddingLeft: `${(row.depth + (isArchive || hideRoot ? 0 : 1)) * 16 + 8}px` }"
-        @click="row.type === 'dir' ? emit('toggle-expand', row) : !readonly && row.resource?.complete !== false && emit('toggle-row', row)">
-        <button v-if="row.type === 'dir'" type="button" class="tree-expander" aria-label="展开目录" @click.stop="emit('toggle-expand', row)"><ChevronDown v-if="plan.expandedIds.has(row.id)" :size="16" /><ChevronRight v-else :size="16" /></button>
+        @click="!readonly && row.resource?.complete !== false && emit('toggle-row', row)">
+        <button v-if="row.type === 'dir'" type="button" class="tree-expander"
+          :aria-label="plan.expandedIds.has(row.id) ? '收起目录' : '展开目录'" :aria-expanded="plan.expandedIds.has(row.id)"
+          @click.stop="emit('toggle-expand', row)"><ChevronDown v-if="plan.expandedIds.has(row.id)" :size="16" /><ChevronRight v-else :size="16" /></button>
         <slot v-if="isArchive && row.depth === 0" name="root-select" :row="row" />
         <button v-if="!readonly" type="button" class="tree-checkbox size-4 shrink-0 rounded border"
           :class="sourceSelected && row.checked ? 'tree-checkbox-on' : sourceSelected && row.indeterminate ? 'tree-checkbox-partial' : 'tree-checkbox-off'"
@@ -67,7 +76,14 @@ import { computed } from 'vue'
 import { Check, ChevronDown, ChevronRight, Folder } from 'lucide-vue-next'
 import { LIBRARY_ENTRY_KIND_META, libraryEntryMetaFor } from '../library/_libraryFileKind'
 
-const props = defineProps({ plan: { type: Object, default: null }, plans: { type: Array, default: null }, readonly: Boolean, hideRoot: Boolean, sourceSelected: { type: Boolean, default: true } })
+const props = defineProps({
+  plan: { type: Object, default: null },
+  plans: { type: Array, default: null },
+  readonly: Boolean,
+  hideRoot: Boolean,
+  sourceSelected: { type: Boolean, default: true },
+  unavailable: Boolean,
+})
 const emit = defineEmits(['toggle-root', 'toggle-all', 'toggle-expand', 'toggle-row', 'change-source'])
 const isArchive = computed(() => ['imoutoheaven', 'link_sheet'].includes(props.plan?.source_provider))
 function candidateFiles(row) {
@@ -76,12 +92,27 @@ function candidateFiles(row) {
 const allSelected = computed(() => props.plan?.selectable_resources?.length > 0
   && props.plan.selected_resource_count === props.plan.selectable_resources.length)
 function archiveLanguage(row) {
-  const label = (row.resource.rjcode === props.plan.rjcode && props.plan.language_label)
-    || row.resource.language_tag || row.resource.language || '未知语言'
-  return languageLabel(label)
+  const label = row.resource.rjcode === props.plan.rjcode
+    ? [props.plan.language_label, props.plan.language_tag, props.plan.language,
+        row.resource.language_tag, row.resource.language, row.resource.lang].find(isKnownLanguage)
+    : [row.resource.language_tag, row.resource.language, row.resource.lang].find(isKnownLanguage)
+  return languageLabel(label || '未知语言')
+}
+function isKnownLanguage(value) {
+  const label = String(value || '').trim()
+  return label && !/^(未知语言|unknown|undefined|null|n\/a)$/i.test(label)
 }
 function languageLabel(label) {
-  return ({ CHI_HANS: '简体中文', CHI_SIMP: '简体中文', CHI_HANT: '繁体中文', CHI_TRAD: '繁体中文', JPN: '日语', JAP: '日语', JA_JP: '日语', KO_KR: '韩语', KOR: '韩语', ENG: '英语', EN_US: '英语' })[String(label).trim().toUpperCase()] || label
+  const key = String(label || '').trim().toUpperCase().replaceAll('-', '_')
+  return ({
+    CHI_HANS: '简体中文', CHI_SIMP: '简体中文', CHS: '简体中文',
+    ZH: '中文', ZH_CN: '简体中文', ZH_SG: '简体中文', ZH_HANS: '简体中文', ZH_HANS_CN: '简体中文',
+    CHI_HANT: '繁体中文', CHI_TRAD: '繁体中文', CHT: '繁体中文',
+    ZH_TW: '繁体中文', ZH_HK: '繁体中文', ZH_MO: '繁体中文', ZH_HANT: '繁体中文', ZH_HANT_TW: '繁体中文',
+    JA: '日语', JP: '日语', JPN: '日语', JAP: '日语', JA_JP: '日语', JAPANESE: '日语',
+    KO: '韩语', KO_KR: '韩语', KOR: '韩语', KOREAN: '韩语',
+    EN: '英语', ENG: '英语', EN_US: '英语', EN_GB: '英语', ENGLISH: '英语',
+  })[key] || label
 }
 function languageTone(label) {
   const value = String(languageLabel(label) || '').trim()

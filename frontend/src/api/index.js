@@ -212,7 +212,7 @@ export const taskCenterApi = {
       { timeout: 0 }
     )
     return response.data
-  }
+  },
 }
 
 export const configApi = {

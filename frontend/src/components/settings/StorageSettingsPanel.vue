@@ -10,6 +10,7 @@
         :default-extract-library-id="modelValue.storage.default_extract_library_id"
         :capacity-map="capacityMap"
         :capacity-loading="capacityLoading"
+        :refresh-capacity="refreshCapacity"
         :has-profile-url="hasProfileUrl"
         :build-synology-web-url="buildSynologyWebUrl"
         :get-library-view-model="getLibraryViewModel"
@@ -20,7 +21,6 @@
         @update-library-flag="$emit('update-library-flag', $event)"
         @sync-path="$emit('sync-path', $event)"
         @set-default-library="$emit('set-default-library', $event)"
-        @refresh-capacity="$emit('refresh-capacity')"
         @goto-profile="gotoProfile"
       />
     </section>
@@ -52,17 +52,22 @@
     <section class="storage-card">
       <header class="storage-card-head">
         <h3 class="storage-card-title">默认目录</h3>
-        <button
+        <StatefulButton
           type="button"
           class="storage-size-refresh"
+          unstyled
+          :minimum-loading-ms="600"
+          :success-hold="650"
           aria-label="刷新目录占用统计"
           title="刷新目录占用统计"
           :disabled="directorySizeLoading"
           @click="refreshDirectorySizes()"
         >
-          <RefreshCw :size="14" :class="{ 'spin-icon': directorySizeLoading }" />
+          <template #prefix="{ state, loading }">
+            <StorageRefreshIcon :state="state" :loading="loading || directorySizeLoading" />
+          </template>
           刷新统计
-        </button>
+        </StatefulButton>
       </header>
       <div class="storage-fields-grid">
         <SettingsFieldCard v-for="item in visiblePathCards" :key="item.key" :label="item.label" :hint="item.tip">
@@ -110,7 +115,9 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ChevronDown, FolderOpen, RefreshCw } from 'lucide-vue-next'
+import { ChevronDown, FolderOpen } from 'lucide-vue-next'
+import StatefulButton from '../ui/stateful-button.vue'
+import StorageRefreshIcon from './StorageRefreshIcon.vue'
 import { storageDirectoryApi } from '../../api'
 import LibraryInventoryPanel from './LibraryInventoryPanel.vue'
 import LibraryCreateDialog from './LibraryCreateDialog.vue'
@@ -132,6 +139,7 @@ const props = defineProps({
   testingLibraryId: { type: String, default: '' },
   capacityMap: { type: Object, default: () => ({}) },
   capacityLoading: { type: Boolean, default: false },
+  refreshCapacity: { type: Function, required: true },
   buildSynologyWebUrl: { type: Function, required: true }
 })
 
@@ -144,8 +152,7 @@ defineEmits([
   'update-profile-flag',
   'update-library-flag',
   'sync-path',
-  'set-default-library',
-  'refresh-capacity'
+  'set-default-library'
 ])
 
 const pathCards = [
@@ -210,23 +217,21 @@ async function refreshDirectorySizes(payload = null) {
   directorySizeAbortController = controller
   directorySizeLoading.value = true
   const next = { ...directorySizeResults.value }
+  let success = true
 
   try {
     const requestedKey = payload?.storageDirectoryKey || ''
     for (const item of pathCards.filter(path => path.browserKey && (!requestedKey || path.browserKey === requestedKey))) {
-      if (requestId !== directorySizeRequestId || controller.signal.aborted) return
+      if (requestId !== directorySizeRequestId || controller.signal.aborted) return false
       const configuredPath = String(props.modelValue.storage?.[item.key] || '').trim()
       if (!configuredPath) {
         next[item.key] = { status: 'unconfigured' }
-        directorySizeResults.value = { ...next }
         continue
       }
-      next[item.key] = { status: 'loading' }
-      directorySizeResults.value = { ...next }
 
       try {
         const data = await storageDirectoryApi.list(item.browserKey, '', { signal: controller.signal })
-        if (requestId !== directorySizeRequestId || controller.signal.aborted) return
+        if (requestId !== directorySizeRequestId || controller.signal.aborted) return false
         next[item.key] = {
           status: 'ready',
           size: data.directory_size,
@@ -234,11 +239,13 @@ async function refreshDirectorySizes(payload = null) {
           configuredPath: data.configured_path || '',
         }
       } catch (error) {
-        if (controller.signal.aborted || error?.code === 'ERR_CANCELED') return
+        if (controller.signal.aborted || error?.code === 'ERR_CANCELED') return false
+        success = false
         next[item.key] = { status: 'error' }
       }
-      directorySizeResults.value = { ...next }
     }
+    directorySizeResults.value = next
+    return success
   } finally {
     if (requestId === directorySizeRequestId) {
       directorySizeAbortController = null
@@ -380,7 +387,7 @@ function gotoProfile() {
 
 .storage-path-control { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .storage-path-control > :first-child { flex: 1 1 auto; min-width: 0; }
-.storage-directory-size { flex: 0 0 auto; color: var(--set-text-muted); font-size: 11px; white-space: nowrap; }
+.storage-directory-size { flex: 0 0 auto; color: var(--set-text-muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .storage-size-refresh {
   display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; padding: 5px 8px;
   border: 1px solid var(--set-border); border-radius: 7px; color: var(--set-text-muted);

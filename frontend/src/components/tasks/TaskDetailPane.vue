@@ -436,7 +436,7 @@
           class="animate-spin"
         />
         <RotateCcw v-else :size="15" :stroke-width="2.3" />
-        <span>{{ isRestorePending(restoreMenu.entry) ? '等待还原结果' : restoreMenu.entry.type === 'dir' ? '还原目录' : '还原文件' }}</span>
+        <span>{{ isRestorePending(restoreMenu.entry) ? '等待还原结果' : restoreMenu.entry.type === 'dir' ? `还原文件夹内容（${restoreMenu.entry.restoreEntries?.length || 0} 项）` : '还原文件' }}</span>
       </button>
       <div v-if="!restoreMenu.availability.enabled" class="task-filter-restore-menu__hint">
         {{ restoreMenu.availability.reason }}
@@ -591,7 +591,8 @@ onMounted(() => {
 })
 
 function openRestoreMenu(event, entry) {
-  if (!['removed', 'restored'].includes(entry?.status)) {
+  const hasDirectoryEntries = entry?.type === 'dir' && (entry.restoreEntries || []).length > 0
+  if (!['removed', 'restored'].includes(entry?.status) && !hasDirectoryEntries) {
     restoreMenu.value = null
     return
   }
@@ -599,7 +600,14 @@ function openRestoreMenu(event, entry) {
   const height = 86
   restoreMenu.value = {
     entry,
-    availability: getFilterRestoreAvailability(entry, props.item),
+    availability: hasDirectoryEntries
+      ? getFilterRestoreAvailability({
+          type: 'file',
+          status: 'removed',
+          recoveryId: entry.restoreEntries[0].recoveryId,
+          recoveryRelativePath: entry.restoreEntries[0].relativePath,
+        }, props.item)
+      : getFilterRestoreAvailability(entry, props.item),
     x: Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8)),
     y: Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8)),
   }
@@ -612,7 +620,10 @@ function closeRestoreMenu() {
 function restoreSelectedEntry() {
   const current = restoreMenu.value
   if (!current?.availability?.enabled || isRestorePending(current.entry)) return
-  emit('restore-filtered', { entry: current.entry })
+  emit('restore-filtered', {
+    entry: current.entry,
+    entries: current.entry.type === 'dir' ? current.entry.restoreEntries || [] : [],
+  })
   closeRestoreMenu()
 }
 

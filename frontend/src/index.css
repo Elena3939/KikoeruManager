@@ -38,6 +38,32 @@ body,
   min-width: 0;
 }
 
+:root {
+  --km-dialog-mask: rgba(15, 23, 42, 0.15);
+}
+
+/* 统一覆盖历史弹窗的局部遮罩样式；模糊只作用于遮罩，不作用于弹窗面板。 */
+@layer dialog-mask {
+  :is(
+    .el-overlay,
+    .system-prompt-overlay,
+    .subtitle-workbench-overlay,
+    .subtitle-import-workbench-overlay,
+    .v1-overlay,
+    .vrd-overlay,
+    .rpd-overlay,
+    .browser-verification-overlay,
+    .pikpak-manager-overlay,
+    .tpl-editor-mask,
+    .tpl-html-modal-mask,
+    :has(> [role="dialog"][aria-modal="true"]:not(.el-overlay-dialog))
+  ) {
+    background: var(--km-dialog-mask) !important;
+    -webkit-backdrop-filter: blur(3px) !important;
+    backdrop-filter: blur(3px) !important;
+  }
+}
+
 body.el-popup-parent--hidden {
   width: 100% !important;
   padding-right: 0 !important;
