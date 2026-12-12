@@ -1318,6 +1318,8 @@ class ExtractService:
     def _collect_disguised_zip_source_volume_set_from_siblings(
         self,
         archive_path: str,
+        *,
+        sibling_names: Optional[List[str]] = None,
     ) -> Optional['VolumeSet']:
         """从任意一个 ZIP 伪装卷反推出完整卷组。
 
@@ -1339,10 +1341,12 @@ class ExtractService:
         if not directory:
             return None
 
-        try:
-            entries = os.listdir(directory)
-        except OSError:
-            return None
+        if sibling_names is None:
+            try:
+                sibling_names = os.listdir(directory)
+            except OSError:
+                return None
+        entries = sibling_names
 
         expected_main = f"{base_name}.zip"
         indexed: Dict[int, str] = {}
@@ -1452,6 +1456,36 @@ class ExtractService:
         ):
             return None
         return VolumeSet(base_name, ordered, "zip_volume_main", entry_path=final_path)
+
+    def _plan_nested_disguised_zip_groups(self, directory: str, files: List[str]) -> Dict[str, "VolumeSet"]:
+        """以目录快照规划卷组，只调度有分卷目录结构证据的 ZIP 尾卷。"""
+        candidate_by_base: Dict[str, str] = {}
+        for name in files:
+            base, dot, suffix = name.rpartition(".")
+            if base and dot and self._is_disguised_volume_suffix(suffix):
+                candidate_by_base.setdefault(base.lower(), name)
+        if not candidate_by_base:
+            return {}
+
+        siblings_by_base: Dict[str, List[str]] = {base: [] for base in candidate_by_base}
+        for name in files:
+            base = name.rpartition(".")[0].lower()
+            if base in siblings_by_base:
+                siblings_by_base[base].append(name)
+
+        by_member: Dict[str, VolumeSet] = {}
+        for base, siblings in siblings_by_base.items():
+            if len(siblings) < 2:
+                continue
+            source_set = self._collect_disguised_zip_source_volume_set_from_siblings(
+                os.path.join(directory, candidate_by_base[base]), sibling_names=siblings,
+            )
+            if source_set and is_confirmed_zip_tail(
+                source_set.entry_path, directory, source_set.base_name,
+                expected_volume_count=len(source_set.volumes),
+            ):
+                by_member.update((os.path.basename(path), source_set) for path in source_set.volumes)
+        return by_member
 
     async def _prepare_disguised_zip_volume_view(
         self,
@@ -2753,6 +2787,8 @@ class ExtractService:
 
     async def extract(self, task: Task) -> Optional[str]:
         """统一清理标准卷名视图，包括预读失败和取消的提前退出。"""
+        from .input_stability import InputSourceMissing
+
         metadata = dict(task.task_metadata or {})
         for key in ("extract_execution_duration_ms", "extract_started_at", "extract_finished_at"):
             metadata.pop(key, None)
@@ -2777,6 +2813,15 @@ class ExtractService:
             self._set_extract_meta(
                 task, extract_failure_reason="volume_incomplete",
                 extract_missing_volume_error=str(exc)[:1000],
+            )
+            await self._cleanup_extract_runtime_state(task)
+            task.fail(format_extract_failure_message(task.task_metadata))
+            return None
+        except InputSourceMissing as exc:
+            self._set_extract_meta(
+                task,
+                extract_failure_reason="source_missing",
+                extract_missing_source_path=exc.path,
             )
             await self._cleanup_extract_runtime_state(task)
             task.fail(format_extract_failure_message(task.task_metadata))
@@ -3892,6 +3937,11 @@ class ExtractService:
                     )
                     logger.info("[伪装分卷规范化] 已验证并改名 %d 个文件: %s", len(repaired), root)
 
+                # 先按同名文件分组，避免有 ZIP 魔数的首卷提前被加入独立任务。
+                disguised_zip_by_member = await asyncio.to_thread(
+                    self._plan_nested_disguised_zip_groups, root, files,
+                )
+
                 for filename in files:
                     scanned_files += 1
                     if scanned_files % max(1, self.NESTED_SCAN_FILE_BUDGET) == 0:
@@ -3900,6 +3950,9 @@ class ExtractService:
                             return 0
                         await asyncio.sleep(0)
                     file_path = os.path.join(root, filename)
+                    disguised_volume_set = disguised_zip_by_member.get(filename)
+                    if disguised_volume_set and file_path != disguised_volume_set.entry_path:
+                        continue
 
                     numbered_7z = re.search(r"\.7z\.(\d{3})$", filename, re.IGNORECASE)
                     if numbered_7z and int(numbered_7z[1]) > 1:
@@ -3915,8 +3968,10 @@ class ExtractService:
                     is_archive = False
                     ext = Path(filename).suffix.lower()
                     detected_archive_type = ""
-                    disguised_volume_set = None
-                    if ext in archive_extensions:
+                    if disguised_volume_set:
+                        is_archive = True
+                        detected_archive_type = "zip"
+                    elif ext in archive_extensions:
                         is_archive = True
                         detected_archive_type = ext.lstrip(".")
                     else:
@@ -3926,23 +3981,14 @@ class ExtractService:
                         if not is_archive:
                             from .file_processor import FileProcessor
                             is_archive = await asyncio.to_thread(FileProcessor().is_archive, file_path)
-                        if not is_archive:
-                            # 标准 ZIP 分卷非首卷不参与候选探测；否则会为每个 zNN
-                            # 重复扫描同一目录，并可能把非首卷误当成主卷。
-                            if re.search(r"\.z\d{2}$", filename, re.IGNORECASE):
-                                continue
-                            suffix = filename.rsplit(".", 1)[-1] if "." in filename else ""
-                            if not self._is_disguised_volume_suffix(suffix):
-                                continue
-                            # 内层伪装 ZIP 可能既没有标准后缀，首卷内容也无法直接命中
-                            # 魔数；先按同目录完整卷组复用主解压入口的识别逻辑。
-                            disguised_volume_set = await asyncio.to_thread(
-                                self._collect_disguised_zip_source_volume_set,
-                                file_path,
-                            )
-                            if disguised_volume_set:
-                                is_archive = True
-                                detected_archive_type = "zip"
+                        if not is_archive and not re.search(r"\.z\d{2}$", filename, re.IGNORECASE):
+                            if self._is_disguised_volume_suffix(ext.removeprefix(".")):
+                                disguised_volume_set = await asyncio.to_thread(
+                                    self._collect_disguised_zip_source_volume_set, file_path,
+                                )
+                                if disguised_volume_set:
+                                    is_archive = True
+                                    detected_archive_type = "zip"
 
                     if not is_archive:
                         continue
@@ -3978,7 +4024,8 @@ class ExtractService:
                         nested_archive_size = 0
 
                     probe_subtitle_entries: Optional[List[str]] = None
-                    if subtitle_probe_mode:
+                    # 伪装尾卷不能单独预读或提取字幕，先用完整卷组解开再递归。
+                    if subtitle_probe_mode and not disguised_volume_set:
                         probe_archive_info = await self._get_archive_info(
                             file_path,
                             password_candidates=[
@@ -4068,7 +4115,7 @@ class ExtractService:
                                     filename,
                                 )
 
-                    if 0 < nested_archive_size < self.NESTED_SUBTITLE_SIZE_THRESHOLD:
+                    if not disguised_volume_set and 0 < nested_archive_size < self.NESTED_SUBTITLE_SIZE_THRESHOLD:
                         # subtitle_probe_mode：专门用于字幕补配预检的临时解包，直接展开小包
                         if not subtitle_probe_mode and not replace_empty_shell:
                             classification = await self._classify_nested_small_archive(
@@ -4216,6 +4263,11 @@ class ExtractService:
                     parent_password,
                     task=task,
                     inherited_passwords=parent_passwords,
+                    **(
+                        {"disguised_zip_source_set": item["disguised_volume_set"]}
+                        if "disguised_volume_set" in item
+                        else {}
+                    ),
                 )
 
                 if not success:
@@ -4576,11 +4628,14 @@ class ExtractService:
         parent_password: Optional[str] = None,
         task: Optional[Task] = None,
         inherited_passwords: Optional[List[str]] = None,
+        *,
+        disguised_zip_source_set: Optional["VolumeSet"] = None,
     ) -> tuple[bool, Optional[str]]:
-        nested_volume_set = self._detect_volume_set(archive_path)
-        disguised_zip_source_set = self._collect_disguised_zip_source_volume_set(
-            archive_path, nested_volume_set,
-        )
+        if disguised_zip_source_set is None:
+            nested_volume_set = self._detect_volume_set(archive_path)
+            disguised_zip_source_set = self._collect_disguised_zip_source_volume_set(
+                archive_path, nested_volume_set,
+            )
 
         if disguised_zip_source_set:
             volume_view = await self._prepare_disguised_zip_volume_view(
@@ -5045,7 +5100,7 @@ class ExtractService:
 
     async def _wait_file_stable(self, file_path: str, task: Optional[Task] = None, max_wait: int = 1800, *, members=None):
         """大小、纳秒修改时间与文件身份同时稳定，且实际可读才放行。"""
-        from .input_stability import observe_sources, valid_stability_evidence
+        from .input_stability import InputSourceMissing, observe_sources, valid_stability_evidence
         config = self.config.processing
         metadata = (getattr(task, "task_metadata", None) or {}) if task else {}
         members = members or metadata.get("input_members") or [file_path]
@@ -5066,7 +5121,6 @@ class ExtractService:
         ):
             return
         started = time.monotonic()
-        evidence = {}
         while time.monotonic() - started <= max_wait:
             if task:
                 if task.is_cancelled():
@@ -5081,6 +5135,8 @@ class ExtractService:
                     if task:
                         task.task_metadata["input_stability"] = evidence
                     return
+            except InputSourceMissing:
+                raise
             except OSError:
                 evidence = {}
             await asyncio.sleep(config.file_stable_interval)

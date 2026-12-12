@@ -9,7 +9,7 @@
       "aggregate_archive_size_bytes": 0,
       "aggregate_extract_output_bytes": 0,
       "archive_count": 0,
-      "batch_duration_ms": 10000,
+      "batch_duration_ms": 1300,
       "batch_id": "batch-pe-001",
       "child_row_count": 2,
       "child_rows": [
@@ -77,7 +77,7 @@
     "session_key": null,
     "source_path": null,
     "status": "partial_success",
-    "summary": "批量创建已有目录处理任务，候选 2 个，已完成 1 个，失败 1 个，耗时 10 秒",
+    "summary": "批量创建已有目录处理任务，候选 2 个，已完成 1 个，失败 1 个，耗时 1 秒",
     "task_id": "batch-pe-001"
   }
 ]

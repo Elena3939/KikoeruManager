@@ -772,6 +772,7 @@ class DLsiteBonusProbeService:
             dl_count=self._cached_dl_count(raw_summary),
             is_hidden_bonus_audio=bool(row.is_hidden_bonus_audio),
             title=row.title or "",
+            language=str(raw_summary.get("own_language") or ""),
             raw_summary_json=raw_summary,
             error_message=row.error_message or "",
         )
@@ -828,6 +829,7 @@ class DLsiteBonusProbeService:
             dl_count=self._cached_dl_count(raw_summary),
             is_hidden_bonus_audio=self._cache_bool(payload.get("is_hidden_bonus_audio")),
             title=str(payload.get("title") or ""),
+            language=str(payload.get("language") or raw_summary.get("own_language") or ""),
             raw_summary_json=raw_summary,
             error_message=str(payload.get("error_message") or ""),
         )
@@ -1193,6 +1195,10 @@ class DLsiteBonusProbeService:
             if (
                 workno not in features
                 or self._needs_dl_count_refresh(features[workno])
+                or (
+                    features[workno].is_hidden_bonus_audio
+                    and not str(features[workno].language or "").strip()
+                )
                 or (
                     normalized_expected_date
                     and self.normalize_date(features[workno].release_date)
@@ -2222,6 +2228,60 @@ class DLsiteBonusProbeService:
     ) -> int:
         if not circle_id or not features:
             return 0
+        # 语言是通用作品元数据，与是否满足特典展示封面条件无关。
+        # 对已存在的特典行先补齐其自身语言，不能因后续的封面筛选而丢弃。
+        language_features = {
+            self.normalize_rjcode(feature.workno): str(feature.language or "").strip()
+            for feature in features
+            if self.normalize_rjcode(feature.workno) and str(feature.language or "").strip()
+        }
+        if language_features:
+            language_db = db_session if db_session is not None else SessionLocal()
+            should_close_language_db = db_session is None
+            try:
+                existing_rows = language_db.query(CircleWork).filter(
+                    CircleWork.circle_id == circle_id,
+                    CircleWork.canonical_rjcode.in_(list(language_features)),
+                    CircleWork.is_bonus_work == True,  # noqa: E712
+                ).all()
+                changed = False
+                changed_codes = []
+                for row in existing_rows:
+                    language = language_features.get(self.normalize_rjcode(row.canonical_rjcode))
+                    if not language:
+                        continue
+                    facts = list(row.edition_facts or [])
+                    own_fact = next((
+                        fact for fact in facts
+                        if fact.get("bonus") and self.normalize_rjcode(fact.get("rjcode")) == row.canonical_rjcode
+                    ), None)
+                    if own_fact and str(own_fact.get("lang") or "").strip() == language:
+                        continue
+                    facts = [
+                        fact for fact in facts
+                        if not (fact.get("bonus") and self.normalize_rjcode(fact.get("rjcode")) == row.canonical_rjcode)
+                    ]
+                    facts.append({"bonus": True, "rjcode": row.canonical_rjcode, "lang": language})
+                    row.edition_facts = facts
+                    row.updated_at = datetime.now()
+                    changed = True
+                    changed_codes.append(row.canonical_rjcode)
+                if changed:
+                    if should_close_language_db:
+                        language_db.commit()
+                    else:
+                        language_db.flush()
+                    from .circle_completion_service import get_circle_completion_service
+                    circle_service = get_circle_completion_service()
+                    for code in changed_codes:
+                        circle_service._metadata_cache.pop(code, None)
+                    circle_service.invalidate_completion_view_cache(circle_id)
+            except Exception:
+                language_db.rollback()
+                raise
+            finally:
+                if should_close_language_db:
+                    language_db.close()
         features = self._exclude_coverless_bonus_features(features)
         if not features:
             return 0
@@ -2337,6 +2397,13 @@ class DLsiteBonusProbeService:
                 row.has_bonus = False
                 row.has_dlsite = True
                 row.has_asmr_one = False
+                own_language = str(feature.language or "").strip()
+                if own_language:
+                    row.edition_facts = [{
+                        "bonus": True,
+                        "rjcode": rjcode,
+                        "lang": own_language,
+                    }]
                 row.linked_rjcodes = self._merge_rjcodes([], exact_parent or original_rjcode, rjcode)
                 flags = {item for item in str(row.source_mask or "").split(",") if item}
                 if exact_parent:

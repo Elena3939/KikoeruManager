@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import filecmp
 import hashlib
 import logging
 import os
@@ -11,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import deepcopy
 from datetime import datetime, timedelta
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config.settings import get_config
@@ -659,17 +660,12 @@ class LinkedSubtitleImportService:
                 continue
 
             relative_path = str(item.get("relative_path") or item.get("name") or "").strip().replace("\\", "/")
-            flat_name = os.path.basename(relative_path) if relative_path else os.path.basename(source_path)
-            if not flat_name:
-                flat_name = os.path.basename(source_path)
-
-            stem, ext = os.path.splitext(flat_name)
-            dedupe_index = 1
-            normalized_relative = flat_name
-            while normalized_relative.lower() in seen_paths:
-                dedupe_index += 1
-                normalized_relative = f"{stem}_{dedupe_index}{ext}"
-            seen_paths.add(normalized_relative.lower())
+            normalized_relative = self._validate_workbench_relative_path(
+                relative_path or os.path.basename(source_path),
+            )
+            if normalized_relative.casefold() in seen_paths:
+                raise ValueError(f"字幕工作台目标路径重复: {normalized_relative}")
+            seen_paths.add(normalized_relative.casefold())
 
             destination_path = os.path.join(destination_dir, normalized_relative)
             os.makedirs(os.path.dirname(destination_path), exist_ok=True)
@@ -680,6 +676,7 @@ class LinkedSubtitleImportService:
                     "name": os.path.basename(destination_path),
                     "path": destination_path,
                     "relative_path": normalized_relative,
+                    "source_relative_path": item.get("source_relative_path") or normalized_relative,
                     "source_name": item.get("source_name") or os.path.basename(source_path),
                     "display_name": item.get("display_name") or os.path.basename(destination_path),
                     "order": index,
@@ -695,7 +692,7 @@ class LinkedSubtitleImportService:
 
         def _do_copy(plan: Tuple[str, str, Dict[str, Any]]) -> Dict[str, Any]:
             src, dst, meta = plan
-            copy_file_publish_sync(src, dst, overwrite=True)
+            copy_file_publish_sync(src, dst, overwrite=False)
             return meta
 
         if copy_workers == 1:
@@ -706,6 +703,19 @@ class LinkedSubtitleImportService:
 
         copied_items.sort(key=lambda current: current.get("relative_path") or current.get("name") or "")
         return copied_items
+
+    def _validate_workbench_relative_path(self, relative_path: str) -> str:
+        """来源目录只能落在工作台内，拒绝绝对路径和上级目录。"""
+        normalized = str(relative_path).replace("\\", "/")
+        path = PurePosixPath(normalized)
+        if (
+            not normalized or path.is_absolute()
+            or PureWindowsPath(normalized).drive
+            or ".." in path.parts or ":" in normalized
+            or not path.name
+        ):
+            raise ValueError(f"字幕来源相对路径无效: {relative_path}")
+        return str(path)
 
     def _prepare_workbench_source_subtitles(
         self,
@@ -751,7 +761,7 @@ class LinkedSubtitleImportService:
             subtitle_filter_rules=subtitle_filter_rules,
         )
         initial_count = len(prepared_subtitles)
-        stage_groups: Dict[str, List[Dict[str, Any]]] = {}
+        candidates: List[Dict[str, Any]] = []
         for item in prepared_subtitles:
             normalized = self.subtitle_service._normalize_subtitle_file(item)
             cleaned_name = self._build_workbench_clean_subtitle_name(normalized)
@@ -759,25 +769,29 @@ class LinkedSubtitleImportService:
                 continue
             normalized.setdefault("source_name", normalized.get("name") or os.path.basename(str(normalized.get("path") or "")))
             normalized["cleaned_workbench_name"] = cleaned_name
-            stage_groups.setdefault(cleaned_name.lower(), []).append(normalized)
+            relative_path = self._validate_workbench_relative_path(
+                str(normalized.get("relative_path") or normalized.get("name") or ""),
+            )
+            normalized["source_relative_path"] = relative_path
+            normalized["relative_path"] = str(PurePosixPath(relative_path).with_name(cleaned_name))
+            candidates.append(normalized)
+
+        candidates.sort(key=lambda item: (item["source_relative_path"].casefold(), str(item["path"])))
+        retained, content_deduped_files = self._dedupe_identical_workbench_subtitles(candidates)
+        stage_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for item in retained:
+            stage_groups.setdefault(item["relative_path"].casefold(), []).append(item)
 
         staged_subtitles: List[Dict[str, Any]] = []
-        content_deduped_files: List[Dict[str, Any]] = []
         renamed_collision_files: List[Dict[str, Any]] = []
         seen_stage_names: set[str] = set()
+        seen_stage_dirs: set[str] = set()
 
         for group_name in sorted(stage_groups.keys()):
             group = stage_groups[group_name]
-            deduped_group, deduped_records = self.subtitle_service._dedupe_downloaded_subtitles_by_content(group, [])
             target_name = str(group[0].get("cleaned_workbench_name") or "").strip()
-            for record in deduped_records:
-                content_deduped_files.append({
-                    **record,
-                    "target_name": target_name,
-                })
-
             deduped_group = sorted(
-                deduped_group,
+                group,
                 key=lambda item: (
                     str(item.get("display_name") or item.get("name") or ""),
                     str(item.get("source_name") or ""),
@@ -788,22 +802,37 @@ class LinkedSubtitleImportService:
                 final_name = str(item.get("cleaned_workbench_name") or target_name or item.get("name") or "").strip()
                 if not final_name:
                     continue
-                stem, ext = os.path.splitext(final_name)
-                candidate_name = final_name
+                preferred_path = PurePosixPath(item["relative_path"])
+                candidate_name = str(preferred_path)
+                if len(group) > 1:
+                    source_stem = PurePosixPath(item["source_relative_path"]).stem
+                    candidate_name = str(preferred_path.parent / source_stem / final_name)
                 collision_index = 1
-                while candidate_name.lower() in seen_stage_names:
+                while (
+                    candidate_name.casefold() in seen_stage_names
+                    or any(parent.as_posix().casefold() in seen_stage_names for parent in PurePosixPath(candidate_name).parents)
+                    or candidate_name.casefold() in seen_stage_dirs
+                    or (
+                        candidate_name != str(preferred_path)
+                        and candidate_name.casefold() in stage_groups
+                    )
+                ):
                     collision_index += 1
-                    candidate_name = f"{stem}_{collision_index}{ext}"
-                if candidate_name != final_name:
+                    source_stem = PurePosixPath(item["source_relative_path"]).stem
+                    candidate_name = str(PurePosixPath(f"{source_stem}_{collision_index}") / final_name)
+                if candidate_name != str(preferred_path):
                     renamed_collision_files.append({
                         "source_name": item.get("source_name") or item.get("name") or "",
-                        "preferred_name": final_name,
+                        "preferred_name": str(preferred_path),
                         "final_name": candidate_name,
                     })
-                seen_stage_names.add(candidate_name.lower())
+                seen_stage_names.add(candidate_name.casefold())
+                seen_stage_dirs.update(
+                    parent.as_posix().casefold() for parent in PurePosixPath(candidate_name).parents
+                )
                 staged_subtitles.append({
                     **item,
-                    "display_name": candidate_name,
+                    "display_name": final_name,
                     "relative_path": candidate_name,
                 })
 
@@ -824,6 +853,64 @@ class LinkedSubtitleImportService:
             "content_deduped_files": content_deduped_files,
             "renamed_collision_files": renamed_collision_files,
         }
+
+    def _dedupe_identical_workbench_subtitles(
+        self, subtitles: List[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """只合并字节完全相同的字幕，保留时间轴和版本差异。"""
+        retained: Dict[str, Dict[str, Any]] = {}
+        records: List[Dict[str, Any]] = []
+        unreadable: List[Dict[str, Any]] = []
+        for item in subtitles:
+            path = Path(str(item.get("path") or ""))
+            try:
+                if path.is_symlink() or not path.is_file():
+                    unreadable.append(item)
+                    continue
+                with path.open("rb") as stream:
+                    fingerprint = hashlib.file_digest(stream, "sha256").hexdigest()
+            except OSError:
+                unreadable.append(item)
+                continue
+            existing = retained.get(fingerprint)
+            if existing is None:
+                retained[fingerprint] = item
+                continue
+            records.append({
+                "kept_name": existing.get("name") or "",
+                "dropped_name": item.get("name") or "",
+                "kept_path": existing["path"],
+                "dropped_path": item["path"],
+                "kept_relative_path": existing.get("source_relative_path") or existing.get("relative_path") or "",
+                "dropped_relative_path": item.get("source_relative_path") or item.get("relative_path") or "",
+                "fingerprint": fingerprint,
+                "reason": "identical_bytes",
+            })
+        return [*retained.values(), *unreadable], records
+
+    def _prune_identical_workbench_copies(self, subtitle_dir: str) -> List[Dict[str, Any]]:
+        """发布前按完整字节合并工作台字幕，保留内容不同的所有路径。"""
+        items = self._scan_source_subtitles(subtitle_dir, subtitle_dir)
+        items.sort(key=lambda item: (
+            len(Path(item["path"]).stem),
+            str(item["relative_path"]),
+        ))
+        removed: List[Dict[str, Any]] = []
+        _, records = self._dedupe_identical_workbench_subtitles(items)
+        root = Path(subtitle_dir).resolve()
+        for record in records:
+            kept = Path(record["kept_path"])
+            dropped = Path(record["dropped_path"])
+            if kept.is_symlink() or dropped.is_symlink():
+                continue
+            if not kept.resolve().is_relative_to(root) or not dropped.resolve().is_relative_to(root):
+                continue
+            # 删除前再次逐字节比较，避免扫描后文件已被修改。
+            if not filecmp.cmp(kept, dropped, shallow=False):
+                continue
+            dropped.unlink()
+            removed.append(record)
+        return removed
 
     def _append_task_progress_log(
         self,
@@ -1195,6 +1282,9 @@ class LinkedSubtitleImportService:
             raise ValueError("字幕补配工作台缺少必要路径信息，无法完成最终应用")
 
         with measure_stage("subtitle_workspace_scan_ms"):
+            removed_copies = await asyncio.to_thread(
+                self._prune_identical_workbench_copies, subtitle_dir,
+            )
             expected_file_count = self._count_local_subtitle_files(subtitle_dir)
         metrics = request_metrics.get()
         if metrics is not None:
@@ -1225,6 +1315,7 @@ class LinkedSubtitleImportService:
             "awaiting_manual_match": False,
             "manual_match_completed": True,
             "manual_match_completed_at": datetime.now().isoformat(),
+            "identical_subtitle_copies_removed": removed_copies,
             "written_files": [
                 {
                     "subtitle_name": item.get("name") or "",

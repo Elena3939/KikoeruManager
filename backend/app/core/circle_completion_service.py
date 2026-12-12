@@ -24,6 +24,7 @@ from sqlalchemy import func, or_
 from ..config.settings import get_config
 from ..models.database import (
     ASMRDownloadSession,
+    ASMRResourceRecord,
     CircleExternalIdentity,
     ASMRWork,
     CircleCatalog,
@@ -3066,6 +3067,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
             "is_unreleased": is_unreleased,
             "is_new_work": is_new,
             "is_bonus_work": is_bonus_work,
+            "bonus_language": (
+                str((inventory_languages or {}).get(row.canonical_rjcode) or "").strip()
+                if is_bonus_work else ""
+            ),
             "has_bonus": bool(getattr(row, "has_bonus", False)),
             "cvs": cvs,
             "local_owned": local_owned,
@@ -3209,7 +3214,12 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
     def _completion_inventory_languages(self, row, links, *, is_bonus):
         canonical = row.canonical_rjcode
         if is_bonus:
-            return {canonical: ""}
+            language_fact = next((
+                fact for fact in (getattr(row, "edition_facts", None) or ())
+                if fact.get("bonus") and fact.get("rjcode") == canonical
+            ), {})
+            language = str(language_fact.get("lang") or "").strip()
+            return {canonical: language} if language else {canonical: ""}
         facts = {
             fact["rjcode"]: normalize_edition_fact(fact)
             for fact in (row.edition_facts or ()) if fact.get("rjcode") and not fact.get("bonus")
@@ -3285,6 +3295,18 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 .all()
                 if works else []
             )
+            cached_bonus_languages: Dict[str, Set[str]] = defaultdict(set)
+            if work_canonical_rjcodes:
+                for work_rjcode, language in db.query(
+                    ASMRResourceRecord.work_rjcode, ASMRResourceRecord.language,
+                ).filter(
+                    ASMRResourceRecord.work_rjcode.in_(work_canonical_rjcodes),
+                    ASMRResourceRecord.language.isnot(None),
+                    ASMRResourceRecord.language != "",
+                ).all():
+                    normalized_language = str(language or "").strip().upper().replace("-", "_")
+                    if normalized_language:
+                        cached_bonus_languages[self.normalize_rjcode(work_rjcode)].add(normalized_language)
             confirmed_bonus_rjcodes = self._confirmed_bonus_rjcodes(
                 db, work_canonical_rjcodes, circle_id=catalog.circle_id,
             )
@@ -3326,6 +3348,10 @@ class CircleCompletionService(CircleDownloadPreviewMixin):
                 inventory_languages[row.canonical_rjcode] = self._completion_inventory_languages(
                     row, link_map_by_canonical.get(row.canonical_rjcode, {}), is_bonus=is_bonus,
                 )
+                # 只读该 RJ 自己已缓存的 ASMR 资源语言；冲突值保持未知，不借父作品推断。
+                own_languages = cached_bonus_languages.get(self.normalize_rjcode(row.canonical_rjcode), set())
+                if is_bonus and len(own_languages) == 1:
+                    inventory_languages[row.canonical_rjcode][row.canonical_rjcode] = next(iter(own_languages))
             duplicate_translations = self._completion_duplicate_translation_codes(works, link_map_by_canonical, is_bonus_by_work)
 
             # 库存快照是实际拥有版本的事实来源。旧数据可能没有把翻译 RJ

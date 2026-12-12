@@ -636,14 +636,19 @@ class ASMRDownloadService:
 
     @staticmethod
     def _language_label(value: Any) -> str:
+        language = str(value or "").strip().upper().replace("-", "_")
         return {
             "CHI_HANS": "简体中文", "CHI_SIMP": "简体中文", "CHS": "简体中文",
+            "ZH": "中文", "ZH_CN": "简体中文", "ZH_SG": "简体中文",
+            "ZH_HANS": "简体中文", "ZH_HANS_CN": "简体中文",
             "CHI_HANT": "繁体中文", "CHI_TRAD": "繁体中文", "CHT": "繁体中文",
+            "ZH_TW": "繁体中文", "ZH_HK": "繁体中文", "ZH_MO": "繁体中文",
+            "ZH_HANT": "繁体中文", "ZH_HANT_TW": "繁体中文",
             "JPN": "日文原版", "JAP": "日文原版", "ENG": "英文",
             "KOR": "韩文", "SPA": "西班牙文", "FRE": "法文", "FRA": "法文",
             "GER": "德文", "DEU": "德文", "ITA": "意大利文", "POR": "葡萄牙文",
             "RUS": "俄文", "THA": "泰文", "VIE": "越南文", "IND": "印尼文",
-        }.get(str(value or "").strip().upper(), str(value or "未知语言"))
+        }.get(language, str(value or "未知语言"))
 
     async def fetch_track_list_with_status(self, rjcode: str) -> Tuple[Optional[List[Dict]], str]:
         """

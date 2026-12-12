@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from ..activity_log_service import CATEGORY_LABELS
@@ -46,6 +46,7 @@ from ._helpers import (
     _is_failed_status,
     _common_path_prefix,
     _coalesce_import_batch_rows,
+    _import_batch_duration_ms,
     _import_row_match_key,
     _build_latest_import_success_map,
     _is_recovered_import_failure,
@@ -471,24 +472,10 @@ def merge_activity_rows_from_dicts(rows: List[Dict[str, Any]]) -> List[Dict[str,
             archive_size_total = sum(int(item.get("detail", {}).get("archive_size_bytes") or 0) for item in result_rows)
             extract_output_total = sum(int(item.get("detail", {}).get("extract_output_bytes") or 0) for item in result_rows)
             latest_activity = _coerce_dt(batch_row.get("created_at")) or datetime.min
-            earliest_child_activity = datetime.max
-            max_child_duration_ms = 0
-            latest_child_completed_at = datetime.min
             for item in result_rows:
-                item_created_at = _coerce_dt(item.get("created_at"))
                 item_latest_at = _coerce_dt(item.get("latest_activity_at") or item.get("created_at")) or datetime.min
                 latest_activity = max(latest_activity, item_latest_at)
                 item_detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
-                item_duration_ms = int(item_detail.get("duration_ms") or 0)
-                # task_finished.created_at 是结束时刻；旧记录没有开始时间时向前减耗时。
-                item_completed_at = _coerce_dt(item_detail.get("task_completed_at")) or item_created_at
-                item_started_at = _coerce_dt(item_detail.get("task_started_at"))
-                if item_started_at is None and item_completed_at:
-                    item_started_at = item_completed_at - timedelta(milliseconds=item_duration_ms)
-                if item_started_at:
-                    earliest_child_activity = min(earliest_child_activity, item_started_at)
-                if item_completed_at:
-                    latest_child_completed_at = max(latest_child_completed_at, item_completed_at)
                 try:
                     filtered_count_total += int(item_detail.get("filtered_count") or 0)
                 except Exception:
@@ -497,14 +484,7 @@ def merge_activity_rows_from_dicts(rows: List[Dict[str, Any]]) -> List[Dict[str,
                     filtered_size_total += int(item_detail.get("filtered_size") or 0)
                 except Exception:
                     pass
-                max_child_duration_ms = max(max_child_duration_ms, item_duration_ms)
-            batch_duration_ms = 0
-            duration_end_at = latest_child_completed_at if latest_child_completed_at != datetime.min else latest_activity
-            if earliest_child_activity != datetime.max and duration_end_at != datetime.min and duration_end_at >= earliest_child_activity:
-                batch_duration_ms = int((duration_end_at - earliest_child_activity).total_seconds() * 1000)
-            batch_duration_ms = max(batch_duration_ms, max_child_duration_ms)
-            if (category_key, batch_id) not in synthetic_import_batch_keys and batch_created_at != datetime.min:
-                batch_duration_ms = max(0, int((duration_end_at - batch_created_at).total_seconds() * 1000))
+            batch_duration_ms = _import_batch_duration_ms(child_rows)
 
             unfinished = (
                 len(result_rows) < int(batch_detail.get("created_count") or batch_detail.get("multi_rj_subtask_count") or 0)

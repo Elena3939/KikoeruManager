@@ -169,7 +169,7 @@ def completion_bonus_inventory_scope(items):
         options.setdefault(canonical, []).append({
             **{key: bonus[key] for key in ('canonical_rjcode', 'display_rjcode', 'title',
                                           'owned', 'bonus_parent_rjcode') if key in bonus},
-            'bonus_parent_language': lang,
+            'bonus_language': _code(bonus.get('bonus_language')),
             'shared_original_bonus': shared,
         })
     for bonus, _, canonical in scoped_bonuses:
@@ -255,14 +255,17 @@ def present_completion_rows(service, rows):
         present_release_date(row)
         present_local_cover_urls(row, cache, revisions, directory_revision)
         bonuses = row.get('bonus_works') or []
+        parent_languages = _bonus_parent_languages(row)
         options = row.get('bonus_download_options')
         shared = ({_code(item.get('canonical_rjcode')) for item in options if item.get('shared_original_bonus')}
                   if options else _shared_original_bonus_codes(
-                      _code(row.get('canonical_rjcode')), bonuses, _bonus_parent_languages(row),
+                      _code(row.get('canonical_rjcode')), bonuses, parent_languages,
                   ))
         for bonus in bonuses:
             present_release_date(bonus)
             present_local_cover_urls(bonus, cache, revisions, directory_revision)
+            # 特典标签只显示特典自身语言；绝不从父作品语言回退。
+            bonus['bonus_language'] = _code(bonus.get('bonus_language'))
         row['bonus_display_works'] = present_bonus_works(
             service,
             bonuses,

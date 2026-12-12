@@ -1828,6 +1828,74 @@ def test_library_browser_move_replays_committed_request_around_stale_plan_check(
     assert ("plan_checked" in captured) is expect_plan_checked
 
 
+def test_library_browser_same_library_move_does_not_reconcile_moved_subtree(
+    monkeypatch,
+    tmp_path,
+):
+    library_root = tmp_path / "library"
+    source_path = library_root / "source" / "RJ01297631"
+    target_path = library_root / "target"
+    source_path.mkdir(parents=True)
+    target_path.mkdir(parents=True)
+    captured = {}
+    library = SimpleNamespace(id="local-a", type="local", root_path=str(library_root))
+
+    class FakeLibraryManager:
+        def get_library_definition(self, _library_id):
+            return library
+
+        def validate_move_preview_plan(self, *_args, **_kwargs):
+            return True
+
+        async def move_local_items(self, **_kwargs):
+            return {
+                "moved": [{"source": str(source_path), "destination": str(target_path / source_path.name)}],
+                "actual_moves": [{
+                    "source": str(source_path),
+                    "destination": str(target_path / source_path.name),
+                    "is_directory": True,
+                }],
+                "actual_removals": [],
+                "changed_merges": [],
+                "success_count": 1,
+            }
+
+    class FakeMutationService:
+        def prepare(self, **kwargs):
+            captured["planned"] = kwargs["effects_by_library"]
+            return SimpleNamespace(operation_id="move-operation", replayed=False, state="prepared")
+
+        def mark_filesystem_started(self, _operation_id):
+            return None
+
+        def finalize(self, _operation_id, **kwargs):
+            captured["actual"] = kwargs["actual_effects_by_library"]
+            captured["result"] = kwargs["actual_result"]
+            return kwargs["actual_result"]
+
+    monkeypatch.setattr(routes_module, "get_library_manager", lambda: FakeLibraryManager())
+    monkeypatch.setattr(routes_module, "get_library_index_mutation_service", lambda: FakeMutationService())
+    monkeypatch.setattr(routes_module, "_invalidate_rj_subtitle_folder_summary_cache", lambda *_args: None)
+
+    asyncio.run(routes_module.move_library_browser_items(
+        routes_module.LibraryBrowserMoveRequest(
+            source_library_id=library.id,
+            target_library_id=library.id,
+            paths=[str(source_path)],
+            target_path=str(target_path),
+        ),
+        _FakeJsonRequest({}, headers={"Idempotency-Key": "same-library-folder-move"}),
+    ))
+
+    actual_effects = captured["actual"][library.id]
+    planned_effects = captured["planned"][library.id]
+    assert [effect["kind"] for effect in planned_effects] == ["move"]
+    assert [effect["kind"] for effect in actual_effects] == ["move"]
+    assert actual_effects[0]["scope"] == "subtree"
+    assert actual_effects[0]["target_path"] == "target/RJ01297631"
+    assert captured["result"]["path_changes"][0]["scope"] == "subtree"
+
+
 def test_subtitle_manual_match_rename_can_skip_index_mutation(monkeypatch):
     captured = {}
 

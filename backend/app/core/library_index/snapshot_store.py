@@ -4188,6 +4188,22 @@ class SnapshotStore:
             )
             return self._row_to_entry(row) if row else None
 
+    def get_entries(self, library_id: str, relative_paths: Iterable[str]) -> dict[str, IndexEntry]:
+        """按路径批量读取 active view，供 watcher 启动恢复一次核对多个历史提示。"""
+        paths = sorted({self._normalize_relative_path(path) for path in relative_paths if path is not None})
+        if not paths:
+            return {}
+        with self._read_session() as db:
+            rows = self._active_view_query(
+                db,
+                db.query(LibraryIndexEntry),
+                library_ids=[library_id],
+            ).filter(
+                LibraryIndexEntry.library_id == library_id,
+                LibraryIndexEntry.relative_path.in_(paths),
+            ).all()
+            return {row.relative_path: self._row_to_entry(row) for row in rows}
+
     def sum_library_size(self, library_id: str) -> int:
         """库存所有文件条目的总大小（字节）。目录行不累加，避免重复计数。"""
         with self._read_session() as db:

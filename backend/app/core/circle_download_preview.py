@@ -107,11 +107,38 @@ class CircleDownloadPreviewMixin:
         lang = str(info.get('lang') or '').strip() if isinstance(info, dict) else ''
         return lang if lang.upper() != 'UNKNOWN' else ''
 
+    def _dlsite_product_language(self, product, rjcode):
+        """只从 DLsite 返回的目标商品 JSON 读取自身语言，不继承父作品。"""
+        if not isinstance(product, dict) or self._download_rjcode(product.get('workno')) != rjcode:
+            return ''
+        editions = product.get('editions') or []
+        if isinstance(editions, dict):
+            editions = editions.values()
+        edition_languages = {
+            language
+            for edition in editions
+            if isinstance(edition, dict)
+            and self._download_rjcode(edition.get('workno')) == rjcode
+            and (language := str(edition.get('lang') or '').strip())
+            and language.upper() != 'UNKNOWN'
+        }
+        if len(edition_languages) == 1:
+            return next(iter(edition_languages))
+        if len(edition_languages) > 1:
+            return ''
+        translation_info = product.get('translation_info')
+        language = str(translation_info.get('lang') or '').strip() if isinstance(translation_info, dict) else ''
+        if language and language.upper() != 'UNKNOWN':
+            return language
+        language = str(product.get('lang_options') or '').strip()
+        return language if language and language.upper() != 'UNKNOWN' else ''
+
     def _describe_download_versions(self, versions):
         from .circle_completion_service import SessionLocal
-        from ..models.database import ASMRResourceRecord, LibraryOwnedWork, ResourceSourceProbe
+        from ..models.database import ASMRResourceRecord, LibraryOwnedWork, ResourceSourceProbe, WorkCanonicalLink
         from ..models.link_sheet import LinkSheetCurrent
         from .resource_source_service import SOURCE, VERSION
+        from .asmr_download_service import ASMRDownloadService
         from sqlalchemy import or_, cast
         from sqlalchemy.dialects.postgresql import JSONB
         codes = list(dict.fromkeys(item['rjcode'] for item in versions))
@@ -136,9 +163,27 @@ class CircleDownloadPreviewMixin:
             sources = {row.rjcode: row for row in db.query(ResourceSourceProbe).filter(
                 ResourceSourceProbe.source == SOURCE, ResourceSourceProbe.probe_version == VERSION,
                 ResourceSourceProbe.rjcode.in_(codes)).all()}
+            languages_by_code = {}
+            for linked_code, language in db.query(
+                    WorkCanonicalLink.linked_rjcode, WorkCanonicalLink.lang).filter(
+                        WorkCanonicalLink.linked_rjcode.in_(codes),
+                        WorkCanonicalLink.evidence_status == 'verified',
+                        WorkCanonicalLink.link_type.in_(
+                            ('original', 'translation', 'child_translation', 'official_edition')),
+                        WorkCanonicalLink.lang.isnot(None), WorkCanonicalLink.lang != '').all():
+                normalized_language = str(language or '').strip()
+                if normalized_language:
+                    languages_by_code.setdefault(linked_code, set()).add(normalized_language)
             for item in versions:
                 code = item['rjcode']
                 source = sources.get(code)
+                if str(item.get('language_label') or '').strip().lower() in {
+                        '', '未知语言', 'unknown', 'undefined', 'null', 'n/a'}:
+                    languages = languages_by_code.get(code, set())
+                    if len(languages) == 1:
+                        language = next(iter(languages))
+                        item['language'] = language
+                        item['language_label'] = ASMRDownloadService._language_label(language)
                 item['owned'] = code in owned
                 item['resource_sources'] = ([{'id': 'asmr.one', 'label': 'asmr.one'}]
                     if code in asmr and not item.get('is_movie') else [])
@@ -166,9 +211,23 @@ class CircleDownloadPreviewMixin:
         source_available = set()
         if not context['is_bonus_work']:
             from .asmr_resource_service import ASMRSourceUnavailableError
-            try:
+
+            async def fetch_links():
                 async with self._download_preview_limiter():
-                    linked = await self.dlsite_service.get_linked_works(clicked, refresh=refresh)
+                    return await self.dlsite_service.get_linked_works(clicked, refresh=refresh)
+
+            async def fetch_seed(code):
+                async with self._download_preview_limiter():
+                    return await self.asmr_resource_service._get_remote_source_payload(code, refresh=refresh)
+
+            seeds = () if context.get("is_movie") else dict.fromkeys([clicked, context['canonical_rjcode']])
+            unreleased = await asyncio.to_thread(self._unreleased_download_codes, list(seeds))
+            seeds = [seed for seed in seeds if seed not in unreleased]
+            linked, *payloads = await asyncio.gather(
+                fetch_links(), *(fetch_seed(seed) for seed in seeds), return_exceptions=True)
+            try:
+                if isinstance(linked, BaseException):
+                    raise linked
                 for link in linked.values():
                     data = link if isinstance(link, dict) else link.to_dict()
                     code = self._download_rjcode(data.get('workno'))
@@ -185,14 +244,11 @@ class CircleDownloadPreviewMixin:
             # 只使用源站明确列出的 other_language_editions_in_db，不能以本地
             # 是否曾下载/缓存过文件来判定该语言是否可下载。
             # 展示编号可能是尚未收录的翻译发行页；原作的收录关系仍可指向真实译本。
-            seeds = () if context.get("is_movie") else dict.fromkeys([clicked, context['canonical_rjcode']])
-            unreleased = await asyncio.to_thread(self._unreleased_download_codes, list(seeds))
-            for seed in seeds:
-                if seed in unreleased:
-                    continue
+            for seed, payload in zip(seeds, payloads):
                 try:
-                    async with self._download_preview_limiter():
-                        work_info, _ = await self.asmr_resource_service._get_remote_source_payload(seed, refresh=refresh)
+                    if isinstance(payload, BaseException):
+                        raise payload
+                    work_info, _ = payload
                     source_available.add(seed)
                     current = versions.setdefault(seed, dict(rjcode=seed, title=work_info.get('title') or seed,
                                                             language_label='未知语言'))
@@ -268,10 +324,26 @@ class CircleDownloadPreviewMixin:
         async def build_asmr():
             if context.get("is_movie"):
                 return {}
-            plan = await self.asmr_resource_service.build_download_plan(
-                rjcode=target, folder_path='', filters={}, refresh=False, emit_activity_log=False)
+            async def build_bonus_language():
+                if not context.get('is_bonus_work') or target != self.normalize_rjcode(context.get('display_rjcode')):
+                    return ''
+                try:
+                    info = await self.dlsite_service.get_product_info(target)
+                    return self._dlsite_product_language((info or {}).get('product'), target)
+                except Exception:
+                    return ''
+
+            plan, bonus_language = await asyncio.gather(
+                self.asmr_resource_service.build_download_plan(
+                    rjcode=target, folder_path='', filters={}, refresh=False, emit_activity_log=False),
+                build_bonus_language(),
+            )
             if self.normalize_rjcode(plan.get('rjcode')) != target:
                 raise ValueError('资源计划与目标 RJ 不一致')
+            language = bonus_language or self._asmr_download_language(plan.get('work_info') or {}, target)
+            if language:
+                from .asmr_download_service import ASMRDownloadService
+                plan.update(language=language, language_label=ASMRDownloadService._language_label(language))
             resources, skipped = [], []
             reasons = self._build_filter_skip_reasons(plan.get('selectable_resources') or [])
             for resource in plan.get('selectable_resources') or []:

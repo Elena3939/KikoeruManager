@@ -141,7 +141,7 @@ def handoff_conflict_claims(db, conflict, task_id):
 
 
 def check_input_claims(db, paths, *, owner_type="", owner_id="", task_id=""):
-    """调用方持有 source_lock；终态且没有未解决问题的任务才释放占用。"""
+    """调用方持有 source_lock；没有未解决问题的终态任务才释放占用。"""
     keys = {path_key(path) for path in paths}
     for claim in db.query(InputSourceClaim).filter(InputSourceClaim.path_key.in_(keys)):
         if (claim.owner_type, claim.owner_id) == (owner_type, owner_id):
@@ -172,7 +172,7 @@ def check_input_claims(db, paths, *, owner_type="", owner_id="", task_id=""):
                 ConflictWork.task_id == claim.owner_id,
                 ConflictWork.status.in_(["PENDING", "PROCESSING"]),
             ).first()
-            if task and task.status in {"completed", "failed", "cancelled"} and not unresolved:
+            if task and task.status in {"waiting_manual", "completed", "failed", "cancelled"} and not unresolved:
                 db.delete(claim)
                 continue
         raise SourceOccupied(claim.owner_type, claim.owner_id)
@@ -198,7 +198,7 @@ def check_source_claims(db, paths, *, owner_type="", owner_id="", task_id=""):
         raise SourceOccupied("problem", unresolved.id)
     active = db.query(TaskRecord).filter(
         TaskRecord.source_path.in_(paths),
-        TaskRecord.status.in_(["pending", "processing", "paused", "waiting_manual", "waiting_retry"]),
+        TaskRecord.status.in_(["pending", "processing", "paused", "waiting_retry"]),
         TaskRecord.id != task_id,
     ).first()
     if active:

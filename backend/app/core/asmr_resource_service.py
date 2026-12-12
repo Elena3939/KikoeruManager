@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from ..config.settings import get_config
 from ..models.database import ASMRDownloadSession, ASMRResourceRecord, ASMRWork, SessionLocal
@@ -46,6 +46,10 @@ async def _run_download_file_workers(resources, limit, handle_resource):
                 worker_task.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
     return results
+
+
+class ASMRSourceMissingError(ValueError):
+    pass
 
 
 class ASMRSourceUnavailableError(RuntimeError):
@@ -168,6 +172,7 @@ class ASMRResourceService:
         self._retry_locks: Dict[str, asyncio.Lock] = {}
         self._synology_clients: Dict[str, Any] = {}
         self._remote_source_cache: TTLCache = TTLCache(max_size=512, ttl_seconds=1800, name="asmr.remote_source")
+        self._remote_missing_cache: TTLCache = TTLCache(max_size=512, ttl_seconds=300, name="asmr.remote_missing")
         self._remote_source_inflight: Dict[str, asyncio.Future] = {}
 
     def _get_retry_lock(
@@ -962,7 +967,7 @@ class ASMRResourceService:
         if work_status == ASMR_PROBE_STATUS_UNAVAILABLE:
             raise ASMRSourceUnavailableError(f"ASMR 源站暂时不可用，无法获取作品 {normalized_rjcode}")
         if not work_info:
-            raise ValueError(f"未找到作品 {normalized_rjcode}")
+            raise ASMRSourceMissingError(f"未找到作品 {normalized_rjcode}")
 
         fetch_tracks_with_status = getattr(self.asmr_service, "fetch_track_list_with_status", None)
         if callable(fetch_tracks_with_status):
@@ -982,10 +987,12 @@ class ASMRResourceService:
             if cached is not None:
                 work_info, tracks = cached
                 return deepcopy(work_info), deepcopy(tracks)
+            if self._remote_missing_cache.get(cache_key):
+                raise ASMRSourceMissingError(f"未找到作品 {cache_key}")
 
         future = self._remote_source_inflight.get(cache_key)
         if future is not None and not future.done():
-            work_info, tracks = await future
+            work_info, tracks = await asyncio.shield(future)
             return deepcopy(work_info), deepcopy(tracks)
 
         loop = asyncio.get_running_loop()
@@ -995,13 +1002,20 @@ class ASMRResourceService:
         try:
             payload = await self._fetch_remote_source_payload(cache_key)
             self._remote_source_cache[cache_key] = deepcopy(payload)
+            self._remote_missing_cache.pop(cache_key, None)
             future.set_result(deepcopy(payload))
             elapsed_ms = int((time.monotonic() - started_at) * 1000)
             if elapsed_ms >= 1000:
                 logger.info("[ASMR增强] 远程资源源数据拉取耗时: rj=%s elapsed=%sms", cache_key, elapsed_ms)
             work_info, tracks = payload
             return deepcopy(work_info), deepcopy(tracks)
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
         except Exception as exc:
+            if isinstance(exc, ASMRSourceMissingError):
+                self._remote_source_cache.pop(cache_key, None)
+                self._remote_missing_cache[cache_key] = True
             future.set_exception(exc)
             future.add_done_callback(lambda item: item.exception())
             raise
@@ -1012,8 +1026,10 @@ class ASMRResourceService:
         normalized = self.normalize_rjcode(rjcode)
         if normalized:
             self._remote_source_cache.pop(normalized, None)
+            self._remote_missing_cache.pop(normalized, None)
         else:
             self._remote_source_cache.clear()
+            self._remote_missing_cache.clear()
 
     async def fetch_remote_resources(self, rjcode: str, *, refresh: bool = False) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         normalized_rjcode = self.normalize_rjcode(rjcode)
@@ -1369,28 +1385,35 @@ class ASMRResourceService:
         session_id: str = "",
     ) -> None:
         normalized_rjcode = self.normalize_rjcode(rjcode)
+        if not resources:
+            return
         db = SessionLocal()
         try:
+            # 资源表没有唯一约束，同一作品的并发预览和下载回写需串行检查已有记录。
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                       {"key": f"asmr-resource-catalog:{normalized_rjcode}"})
+            providers = {str(item.get("source") or "asmr.one") for item in resources}
+            existing_records = {
+                (row.source_provider, row.relative_path): row
+                for row in db.query(ASMRResourceRecord).filter(
+                    ASMRResourceRecord.rjcode == normalized_rjcode,
+                    ASMRResourceRecord.source_provider.in_(providers),
+                )
+            }
             for item in resources:
                 key_relative_path = str(item.get("relative_path") or item.get("file_name") or "").strip()
-                record = (
-                    db.query(ASMRResourceRecord)
-                    .filter(
-                        ASMRResourceRecord.rjcode == normalized_rjcode,
-                        ASMRResourceRecord.source_provider == str(item.get("source") or "asmr.one"),
-                        ASMRResourceRecord.relative_path == key_relative_path,
-                    )
-                    .first()
-                )
+                provider = str(item.get("source") or "asmr.one")
+                record = existing_records.get((provider, key_relative_path))
                 if record is None:
                     record = ASMRResourceRecord(
                         id=str(uuid.uuid4()),
                         rjcode=normalized_rjcode,
                         work_rjcode=normalized_rjcode,
-                        source_provider=str(item.get("source") or "asmr.one"),
+                        source_provider=provider,
                         relative_path=key_relative_path,
                     )
                     db.add(record)
+                    existing_records[(provider, key_relative_path)] = record
                 record.work_rjcode = normalized_rjcode
                 record.source_workno = str(item.get("source_workno") or normalized_rjcode)
                 record.work_title = str(work_info.get("title") or item.get("title") or "")
@@ -2500,6 +2523,10 @@ class ASMRResourceService:
                     "title": str(work_info.get("title") or ""),
                     "circle": work_info.get("circle"),
                     "tags": work_info.get("tags") or [],
+                    "source_type": work_info.get("source_type"),
+                    "source_id": work_info.get("source_id"),
+                    "translation_info": work_info.get("translation_info"),
+                    "language_editions": work_info.get("language_editions") or [],
                 },
                 "local_pair_issues": local_pair_issues,
                 "missing_remote_resources": missing_resources,

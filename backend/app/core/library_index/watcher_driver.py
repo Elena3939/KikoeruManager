@@ -23,6 +23,7 @@ from watchdog.events import (
 )
 from watchdog.observers import Observer
 
+from ..download_temporary_paths import aria2_payload_path, is_download_temporary_file_name
 from ..redis_service import get_redis_service
 from ._helpers import should_skip_name, should_skip_relative_path
 from .mutation_service import get_library_index_mutation_service
@@ -132,17 +133,23 @@ class _InventoryEventHandler(FileSystemEventHandler):
             and getattr(event, "is_directory", False)
         ):
             return
-        paths = [getattr(event, "src_path", None), getattr(event, "dest_path", None)]
+        is_directory = getattr(event, "is_directory", False)
+        source = getattr(event, "src_path", None)
+        target = getattr(event, "dest_path", None)
+        completed = event_type == "closed" or (event_type == "moved" and bool(source and target))
+        paths = [source, target]
+        if not is_directory and event_type == "deleted" and source:
+            if payload := aria2_payload_path(str(source)):
+                paths.append(payload)
+                completed = True
         for path in paths:
-            if path:
+            if path and (is_directory or not is_download_temporary_file_name(os.path.basename(path))):
                 self.owner.mark_dirty(
                     self.library_id,
                     self.root_path,
                     str(path),
-                    coalesce=not getattr(event, "is_directory", False),
-                    completed=event_type == "closed" or (
-                        event_type == "moved" and bool(paths[0] and paths[1])
-                    ),
+                    coalesce=not is_directory,
+                    completed=completed,
                 )
 
     def on_error(self, _event) -> None:
@@ -363,6 +370,62 @@ class LibraryIndexWatcherDriver:
         """保留事件的真实范围；同批重复及父子路径由 _compress_paths 合并。"""
         return os.path.abspath(absolute_path)
 
+    @staticmethod
+    def _is_hidden_dirty_path(relative_path: str, absolute_path: str) -> bool:
+        if should_skip_relative_path(relative_path):
+            return True
+        if not is_download_temporary_file_name(os.path.basename(absolute_path)):
+            return False
+        if os.path.isdir(absolute_path):
+            return False
+        if os.path.lexists(absolute_path):
+            return True
+        return False
+
+    @classmethod
+    def _filter_hidden_dirty_paths(
+        cls,
+        library_id: str,
+        root_path: str,
+        relative_absolute_pairs: list[tuple[str, str]],
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        visible = []
+        hidden = []
+        missing_suffix_paths = []
+        for relative_path, absolute_path in relative_absolute_pairs:
+            if cls._is_hidden_dirty_path(relative_path, absolute_path):
+                hidden.append(relative_path)
+            elif (
+                not os.path.lexists(absolute_path)
+                and is_download_temporary_file_name(os.path.basename(absolute_path))
+            ):
+                missing_suffix_paths.append((relative_path, absolute_path))
+            else:
+                visible.append((relative_path, absolute_path))
+        if not missing_suffix_paths:
+            return visible, hidden
+
+        try:
+            from .snapshot_store import get_snapshot_store
+
+            indexed_entries = get_snapshot_store().get_entries(
+                library_id,
+                [relative_path for relative_path, _absolute_path in missing_suffix_paths],
+            )
+        except Exception:
+            logger.debug("[索引 watcher] 批量核对历史后缀目录失败", exc_info=True)
+            indexed_entries = None
+        for relative_path, absolute_path in missing_suffix_paths:
+            indexed = indexed_entries.get(relative_path) if indexed_entries is not None else None
+            if indexed is not None and indexed.entry_type == "dir":
+                visible.append((relative_path, absolute_path))
+            elif indexed_entries is not None:
+                hidden.append(relative_path)
+            else:
+                # 存储暂时不可读时保留提示，之后重试，避免静默丢失删除 reconcile。
+                visible.append((relative_path, absolute_path))
+        return visible, hidden
+
     def _restore_redis_dirty(self, library_id: str, root_path: str) -> None:
         try:
             rows = get_redis_service().read_library_index_dirty_paths_sync(library_id)
@@ -372,33 +435,39 @@ class LibraryIndexWatcherDriver:
         if not rows:
             return
         now = time.monotonic()
-        ignored_paths = []
+        candidates = []
+        for relative_path, _score in rows:
+            normalized_relative = str(relative_path or "").strip().replace("\\", "/").strip("/")
+            if any(part == ".." for part in normalized_relative.split("/")):
+                continue
+            absolute_path = os.path.abspath(os.path.join(root_path, *normalized_relative.split("/")))
+            try:
+                if os.path.normcase(os.path.commonpath([root_path, absolute_path])) != os.path.normcase(root_path):
+                    continue
+            except Exception:
+                logger.debug("[索引 watcher] 无法判定恢复路径，保留待核对", exc_info=True)
+            candidates.append((normalized_relative, absolute_path))
+        visible, hidden = self._filter_hidden_dirty_paths(library_id, root_path, candidates)
         with self._lock:
             bucket = self._dirty.setdefault(library_id, {})
-            for relative_path, _score in rows:
-                normalized_relative = str(relative_path or "").strip().replace("\\", "/").strip("/")
-                if should_skip_relative_path(normalized_relative):
-                    ignored_paths.append(relative_path)
-                    continue
-                if any(part == ".." for part in normalized_relative.split("/")):
-                    continue
-                absolute_path = (
-                    os.path.abspath(os.path.join(root_path, *normalized_relative.split("/")))
-                    if normalized_relative
-                    else root_path
-                )
-                try:
-                    if os.path.normcase(os.path.commonpath([root_path, absolute_path])) != os.path.normcase(root_path):
-                        continue
-                except ValueError:
-                    continue
+            for _relative_path, absolute_path in visible:
                 bucket.setdefault(absolute_path, _DirtyPath(first_at=now, last_at=now))
             self._roots[library_id] = root_path
-        if ignored_paths:
-            try:
-                get_redis_service().remove_library_index_dirty_paths_sync(library_id, ignored_paths)
-            except Exception:
-                logger.debug("[索引 watcher] 清除历史内部 dirty 失败", exc_info=True)
+        if hidden:
+            # 各自使用恢复时读到的 score，避免删除并发写入的较新提示。
+            scores_by_path = {
+                str(path or "").strip().replace("\\", "/").strip("/"): score
+                for path, score in rows
+            }
+            for relative_path in hidden:
+                try:
+                    get_redis_service().remove_library_index_dirty_paths_sync(
+                        library_id,
+                        [relative_path],
+                        max_score_ms=scores_by_path.get(relative_path),
+                    )
+                except Exception:
+                    logger.debug("[索引 watcher] 清理历史临时 dirty 失败", exc_info=True)
 
     def mark_dirty(
         self,
@@ -648,6 +717,7 @@ class LibraryIndexWatcherDriver:
         if not root_path:
             return
         effects = []
+        candidates = []
         for absolute_path in absolute_paths:
             try:
                 relative_path = os.path.relpath(absolute_path, root_path).replace("\\", "/")
@@ -655,15 +725,19 @@ class LibraryIndexWatcherDriver:
                 continue
             if relative_path == ".":
                 relative_path = ""
-            if should_skip_relative_path(relative_path):
-                try:
-                    get_redis_service().remove_library_index_dirty_paths_sync(
-                        library_id, [relative_path], include_descendants=True,
-                        max_score_ms=dispatch_cutoff_ms,
-                    )
-                except Exception:
-                    logger.debug("[索引 watcher] 清理历史内部路径失败", exc_info=True)
-                continue
+            candidates.append((relative_path, absolute_path))
+        visible, hidden = self._filter_hidden_dirty_paths(library_id, root_path, candidates)
+        if hidden:
+            try:
+                get_redis_service().remove_library_index_dirty_paths_sync(
+                    library_id,
+                    hidden,
+                    include_descendants=True,
+                    max_score_ms=dispatch_cutoff_ms,
+                )
+            except Exception:
+                logger.debug("[索引 watcher] 清理历史内部路径失败", exc_info=True)
+        for relative_path, absolute_path in visible:
             effects.append({
                 "kind": "reconcile",
                 "relative_path": relative_path,
@@ -739,6 +813,8 @@ class LibraryIndexWatcherDriver:
                 try:
                     stat_result = entry.stat(follow_symlinks=False)
                     is_dir = bool(entry.is_dir(follow_symlinks=False))
+                    if not is_dir and is_download_temporary_file_name(entry.name):
+                        continue
                     rows.append((
                         entry.name,
                         is_dir,

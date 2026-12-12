@@ -2863,7 +2863,7 @@ class LibraryManager:
         *,
         library_ids: Optional[list[str]] = None,
     ) -> str:
-        """返回候选查询依赖的 active index view 版本，不触发扫盘。"""
+        """只读取得候选查询依赖的当前索引视图版本。"""
         libraries = self._active_libraries()
         if library_ids:
             wanted = {str(lid).strip() for lid in library_ids if str(lid).strip()}
@@ -2883,7 +2883,7 @@ class LibraryManager:
         tokens: list[str] = []
         for library in sorted(libraries, key=lambda item: str(item.id)):
             try:
-                status = service.get_status(library.id)
+                status = service.get_status_readonly(library.id)
             except Exception:
                 status = None
             if status is None:

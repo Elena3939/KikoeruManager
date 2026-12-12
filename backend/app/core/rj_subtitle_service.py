@@ -1362,44 +1362,38 @@ class RJSubtitleService:
     def _group_subtitles(self, subtitle_files: List[Dict]) -> List[Dict]:
         groups = defaultdict(list)
         normalized_files = [self._normalize_subtitle_file(subtitle) for subtitle in subtitle_files]
-        original_names = {item["base_name"].casefold() for item in normalized_files}
         for normalized_subtitle in normalized_files:
-            # 有无后缀原版时，_1、_2 等副本不参与规则或 AI 配对，也不计为缺失项。
-            # 不删除源文件；没有原版则保留，避免误伤本身以 _1 命名的轨道。
-            duplicate = re.fullmatch(r"(.+)_[1-9][0-9]*", normalized_subtitle["base_name"])
-            if duplicate and duplicate.group(1).casefold() in original_names:
-                continue
-            groups[normalized_subtitle['base_name']].append(normalized_subtitle)
+            path = str(normalized_subtitle.get('relative_path') or normalized_subtitle['path']).replace('\\', '/')
+            parent = str(PurePosixPath(path).parent)
+            groups[(parent, normalized_subtitle['base_name'])].append(normalized_subtitle)
 
         grouped = []
-        for base_name, files in groups.items():
-            deduplicated_by_ext: Dict[str, Dict] = {}
+        base_counts = defaultdict(int)
+        for _, base_name in groups:
+            base_counts[base_name] += 1
+        for (parent, base_name), files in groups.items():
+            # 不同目录、同扩展名的不同来源都独立成组，不能按文件名静默丢弃。
+            variants: List[List[Dict]] = []
             for item in files:
-                dedupe_key = item.get('ext') or ''
-                existing = deduplicated_by_ext.get(dedupe_key)
-                if existing is None:
-                    deduplicated_by_ext[dedupe_key] = item
-                    continue
-
-                candidate_rank = (
-                    0 if not item.get('source_audio_ext') else 1,
-                    len(item.get('name') or ''),
-                    item.get('name') or '',
-                )
-                existing_rank = (
-                    0 if not existing.get('source_audio_ext') else 1,
-                    len(existing.get('name') or ''),
-                    existing.get('name') or '',
-                )
-                if candidate_rank < existing_rank:
-                    deduplicated_by_ext[dedupe_key] = item
-
-            grouped.append({
-                'base_name': base_name,
-                'normalized_name': self._normalize_name(base_name),
-                'track_number': self._extract_track_number(base_name),
-                'files': sorted(deduplicated_by_ext.values(), key=lambda item: item['name']),
-            })
+                variant = next((group for group in variants if all(
+                    existing['ext'] != item['ext'] for existing in group
+                )), None)
+                if variant is None:
+                    variant = []
+                    variants.append(variant)
+                variant.append(item)
+            for variant in variants:
+                group_name = base_name
+                if base_counts[base_name] > 1 or len(variants) > 1:
+                    group_name = str(PurePosixPath(parent) / base_name)
+                if len(variants) > 1:
+                    group_name = str(PurePosixPath(parent) / variant[0]['name'])
+                grouped.append({
+                    'base_name': group_name,
+                    'normalized_name': self._normalize_name(base_name),
+                    'track_number': self._extract_track_number(base_name),
+                    'files': sorted(variant, key=lambda item: item['name']),
+                })
 
         grouped.sort(key=lambda item: item['base_name'])
         return grouped

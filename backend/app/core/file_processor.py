@@ -21,6 +21,7 @@ from .archive_volume_utils import detect_archive_volume_group, normalize_part_vo
 from ..core.task_engine import Task, TaskType, get_task_engine
 from ..core.password_utils import normalize_password_value
 from .deferred_archive_service import get_deferred_archive_service
+from .download_temporary_paths import is_download_control_directory, is_download_temporary_file_name
 
 logger = logging.getLogger(__name__)
 
@@ -89,11 +90,13 @@ class FileProcessor:
         return self._has_active_aria2_sidecar(file_path)
 
     @staticmethod
-    def is_internal_download_path(file_path: str) -> bool:
+    def is_internal_download_path(file_path: str, *, is_file: bool = False) -> bool:
         """下载暂存区和搬运事务文件不能作为自动处理来源。"""
         parts = Path(file_path).parts
+        if is_file and parts and is_download_temporary_file_name(parts[-1]):
+            return True
         return any(
-            part.lower() in {".baidu-netdisk-staging", ".google-drive-staging"}
+            is_download_control_directory(part)
             or re.search(
                 r"\.kikoerumanager-(?:(?:clone|move|copy)-[0-9a-f-]+\.part|backup-[0-9a-f-]+)$",
                 part,
@@ -233,6 +236,8 @@ class FileProcessor:
         original_path = file_path
 
         try:
+            if self.is_internal_download_path(file_path, is_file=True):
+                return None
             if self._has_active_aria2_sidecar(file_path):
                 logger.info("[FileProcessor] 检测到 aria2 未完成标记，跳过处理: %s", file_path)
                 return None
@@ -501,7 +506,7 @@ class FileProcessor:
         Returns:
             是否是压缩包（True/False），如果是非首卷分卷文件返回 False
         """
-        if self.is_internal_download_path(file_path):
+        if self.is_internal_download_path(file_path, is_file=True):
             return False
         if not include_downloading and self._has_active_aria2_sidecar(file_path):
             logger.debug("[FileProcessor] 跳过 aria2 下载中的文件: %s", file_path)

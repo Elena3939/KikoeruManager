@@ -44,3 +44,23 @@ def test_local_scanner_ignores_move_artifacts_but_keeps_similar_names(tmp_path) 
     (tmp_path / legitimate).touch()
     entries = LocalScanner().scan("local-library", str(tmp_path))
     assert {entry.relative_path for entry in entries if entry.relative_path} == {legitimate}
+
+
+def test_local_scanner_excludes_download_temporary_files_and_counts_parent_stats(tmp_path) -> None:
+    root = tmp_path / "library"
+    root.mkdir()
+    (root / "track.part").write_bytes(b"partial")
+    (root / "track.aria2").write_bytes(b"control")
+    (root / "track.part1.rar").write_bytes(b"volume")
+    part_directory = root / "release.part"
+    part_directory.mkdir()
+    (part_directory / "track.zip").write_bytes(b"complete")
+
+    rows = list(LocalScanner().scan("library", str(root)))
+    by_path = {row.relative_path: row for row in rows}
+
+    assert set(by_path) == {"", "track.part1.rar", "release.part", "release.part/track.zip"}
+    assert by_path[""].size == len(b"volumecomplete")
+    assert by_path[""].file_count == 2
+    assert by_path["release.part"].size == len(b"complete")
+    assert by_path["release.part"].file_count == 1

@@ -91,6 +91,10 @@ def format_extract_failure_message(metadata: Mapping[str, Any] | None = None, fa
         for line in detail.splitlines():
             if "missing volume" in line.lower():
                 return f"{message}（{line.strip()[:300]}）"
+    if reason == "source_missing":
+        path = _clean_text(meta.get("extract_missing_source_path"))
+        if path:
+            return f"{message}（缺失成员：{path[:500]}）"
     if reason == "unsupported_method":
         method = _clean_text(meta.get("extract_zstd_method") or meta.get("archive_method"))
         if method:

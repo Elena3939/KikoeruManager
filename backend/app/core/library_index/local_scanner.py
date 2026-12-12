@@ -19,6 +19,7 @@ import os
 import time
 from typing import Callable, Iterator, Optional
 
+from ..download_temporary_paths import is_download_temporary_file_name
 from ._helpers import extract_rjcode as _extract_rjcode
 from ._helpers import should_skip_name as _should_skip
 from ._helpers import should_skip_relative_path
@@ -147,6 +148,8 @@ class LocalScanner:
             subtree_depth = rel.count(os.sep) + 1
 
         if os.path.isfile(normalized_subtree):
+            if is_download_temporary_file_name(os.path.basename(normalized_subtree)):
+                return
             parent_rel = _to_relative_posix(os.path.dirname(normalized_subtree), normalized_root)
             try:
                 stat_result = os.stat(normalized_subtree)
@@ -240,6 +243,8 @@ class LocalScanner:
                                 # 递归在第二轮统一处理；这里只暂存路径
                                 continue
 
+                            if is_download_temporary_file_name(name):
+                                continue
                             # 文件分支：直接 yield
                             try:
                                 stat_result = entry.stat(follow_symlinks=False)

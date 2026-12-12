@@ -16,7 +16,11 @@ def service(monkeypatch):
     context = dict(circle_id='circle', circle_name='社团', canonical_rjcode='RJ01699067',
                    display_rjcode='RJ01699067', title='特典', is_bonus_work=True)
     monkeypatch.setattr(value, '_download_preview_context', lambda *args: dict(context))
-    monkeypatch.setattr(value, '_describe_download_versions', lambda rows: rows)
+    monkeypatch.setattr(value, '_describe_download_versions', lambda rows: [
+        {**row, 'resource_sources': [{'id': 'asmr.one'}] if row['is_bonus_work'] else []} for row in rows])
+    monkeypatch.setattr(value, '_sync_download_version_links', lambda *args: None)
+    monkeypatch.setattr(value, '_unreleased_download_codes', lambda codes: set())
+    monkeypatch.setattr(value.asmr_resource_service, '_get_remote_source_payload', AsyncMock(side_effect=ValueError))
     monkeypatch.setattr(value.dlsite_service, 'get_linked_works', AsyncMock())
     monkeypatch.setattr(value.asmr_resource_service, 'build_download_plan', AsyncMock(return_value={
         'rjcode': 'RJ01699067', 'session_id': 'bonus-session', 'selectable_resources': [
@@ -24,10 +28,34 @@ def service(monkeypatch):
     monkeypatch.setattr(value, '_build_filter_skip_reasons', lambda rows: {})
     async def exact_combine(code, builder, *, exact=False):
         assert exact is True
-        assert code == 'RJ01699067'
+        assert code in {'RJ01699067', 'RJ01699068'}
         return await builder()
     monkeypatch.setattr(sources.get_resource_source_service(), 'combine_plan', exact_combine)
     return value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source_id, expected', [('RJ01227796', '繁体中文'), ('RJ01227795', None)])
+async def test_regular_preview_uses_exact_source_language(service, monkeypatch, source_id, expected):
+    context = dict(service._download_preview_context(), canonical_rjcode='RJ01227796',
+                   display_rjcode='RJ01227796', is_bonus_work=False)
+    monkeypatch.setattr(service, '_download_preview_context', lambda *args: context)
+    service.asmr_resource_service.build_download_plan.return_value = {
+        'rjcode': 'RJ01227796',
+        'work_info': {
+            'source_type': 'DLSITE', 'source_id': source_id,
+            'translation_info': {'lang': 'CHI_HANT', 'is_child': True},
+            'language_editions': [{'workno': 'RJ01227793', 'lang': 'CHI_HANS'},
+                                  {'workno': 'RJ01227795', 'lang': 'CHI_HANT'}],
+        },
+        'selectable_resources': [
+            {'source_workno': 'RJ01227796', 'relative_path': 'audio.wav', 'language': 'zh'}],
+    }
+    plan = await service.preview_download_version(
+        'circle', 'RJ01227796', 'RJ01227796', include_resource_sources=False)
+    assert plan.get('language_label') == expected
+    service.asmr_resource_service.build_download_plan.assert_awaited_once()
+    service.asmr_resource_service._get_remote_source_payload.assert_not_awaited()
 
 
 @pytest.mark.asyncio

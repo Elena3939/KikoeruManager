@@ -1,5 +1,6 @@
 """问题作品重试批次与原批次结算回归；纯单元用例无需数据库。"""
 from copy import deepcopy
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -33,6 +34,8 @@ def test_retry_lifecycle_keeps_two_distinct_idempotent_events(monkeypatch, task_
     })
     task.status = TaskStatus.FAILED
     task.error_message = "密码未命中"
+    task.started_at = datetime(2026, 10, 26, 10)
+    task.completed_at = datetime(2026, 10, 26, 10, 1)
     logs._build_and_write_task_lifecycle_log(
         logs._snapshot_task_for_lifecycle(task), transaction=object(), event_key="terminal-event",
     )
@@ -42,7 +45,8 @@ def test_retry_lifecycle_keeps_two_distinct_idempotent_events(monkeypatch, task_
     assert origin["category"] == "extract"
     assert origin["task_id"] == "original-task"
     assert origin["detail"]["batch_id"] == "original-batch"
-    assert origin["detail"]["task_started_at"] == "2026-10-25T10:00:00"
+    assert origin["detail"]["task_started_at"] == "2026-10-26T10:00:00"
+    assert origin["detail"]["task_started_at"] == current["detail"]["task_started_at"]
     assert origin["detail"]["retry_task_id"] == task.id
     assert current["category"] == "auto_import"
     assert current["task_id"] == task.id
@@ -125,11 +129,13 @@ def test_parent_recalculation_respects_scan_barriers(monkeypatch, closed):
     parent_row = row("original", "original-batch", "original-batch", action="batch_start", **detail)
     projected = row("projection", "original-task", "original-batch", retry_projection=True)
     projected["created_at"] = "2026-10-26T11:00:00"
-    parent = SimpleNamespace(id="original", detail=detail, status="failed")
+    parent = SimpleNamespace(id="original", detail=detail, status="failed",
+                             created_at=datetime(2026, 10, 26, 10))
     db = Mock()
     db.info = {}
     db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = parent
     monkeypatch.setattr(activity_log_batch_list, "compact_import_rows", lambda *_: deepcopy([parent_row, projected]))
+    monkeypatch.setattr("app.core.activity_log_writer.ActivityLogWriter._adjust_daily_stats", Mock())
     retry.sync_retry_parent(db, [projected])
     assert parent.status == ("success" if closed else "incomplete")
     assert parent.detail["retry_updated_at"]

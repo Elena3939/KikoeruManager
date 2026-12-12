@@ -253,7 +253,7 @@ def test_parallel_batch_uses_wall_clock_and_ignores_side_events_and_duplicate_re
     assert detail["failed_child_count"] == 0
     assert detail["aggregate_archive_size_bytes"] == 400
     assert detail["aggregate_extract_output_bytes"] == 600
-    assert detail["batch_duration_ms"] == 600000
+    assert detail["batch_duration_ms"] == 120000
     assert {row["id"] for row in detail["child_rows"]} == {"failed", "ok", "other"}
 
 
@@ -262,6 +262,34 @@ def test_synthetic_batch_infers_start_from_finish_minus_duration():
             _row("two", "task-2", at="2026-10-19T10:11:00", duration_ms=60000)]
     parent = merge_activity_rows_from_dicts(rows)[0]
     assert parent["detail"]["batch_duration_ms"] == 180000
+
+
+def test_batch_duration_includes_failed_attempts_and_excludes_manual_wait(db_session):
+    rows = [
+        _batch(),
+        _row("failure", "task-1", status="failed", at="2026-10-19T10:02:00",
+             task_started_at="2026-10-19T10:00:00", duration_ms=120000),
+        _row("parallel", "task-2", at="2026-10-19T10:03:00", duration_ms=120000),
+        _row("queued", "task-1", action="task_finished_incomplete", status="incomplete",
+             at="2026-10-19T12:00:00", task_started_at="2026-10-19T10:00:00"),
+        _row("retry", "task-1", at="2026-10-19T12:01:00", retry_projection=True,
+             task_started_at="2026-10-19T10:00:00", duration_ms=60000),
+    ]
+    parent = next(row for row in merge_activity_rows_from_dicts(rows) if row["id"] == "parent")
+    assert parent["detail"]["batch_duration_ms"] == 240000
+    assert "耗时 4 分 0 秒" in parent["summary"]
+    _save(db_session, rows)
+    listing = list_batch_lite(db_session, db_session.query(ActivityLog), page=1, limit=20)
+    listed = next(item for item in listing["items"] if item["id"] == "parent")
+    detail = routes.get_activity_log_detail("parent", db=db_session)["row"]
+    assert listed["detail"]["batch_duration_ms"] == detail["detail"]["batch_duration_ms"] == 240000
+
+
+def test_batch_duration_uses_boundaries_when_legacy_duration_is_missing():
+    rows = [_batch(), _row("one", "task-1", task_started_at="2026-10-19T10:09:00"),
+            _row("two", "task-2", duration_ms=0)]
+    parent = next(row for row in merge_activity_rows_from_dicts(rows) if row["id"] == "parent")
+    assert parent["detail"]["batch_duration_ms"] == 60000
 
 
 def test_batch_with_unfinished_tasks_stays_incomplete():

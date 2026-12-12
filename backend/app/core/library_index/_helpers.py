@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from ..download_temporary_paths import is_download_control_directory
+
 # RJ 正则：与 library_manager._extract_rjcode 一致
 RJ_PATTERN_SOURCE = r"[RVB]J(?:\d{6}|\d{8})(?!\d)"
 _RJ_PATTERN = re.compile(RJ_PATTERN_SOURCE, re.IGNORECASE)
@@ -35,7 +37,7 @@ def should_skip_name(name: str) -> bool:
     """
     if not name:
         return True
-    if name.startswith("."):
+    if name.startswith(".") or is_download_control_directory(name):
         return True
     if _INTERNAL_MOVE_SUFFIX.search(name):
         return True

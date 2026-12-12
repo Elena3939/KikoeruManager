@@ -242,6 +242,7 @@ class DLsiteProductProbeFeature:
     title: str = ""
     raw_summary_json: Dict[str, Any] = field(default_factory=dict)
     error_message: str = ""
+    language: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -259,6 +260,7 @@ class DLsiteProductProbeFeature:
             'dl_count': self.dl_count,
             'is_hidden_bonus_audio': bool(self.is_hidden_bonus_audio),
             'title': self.title,
+            'language': self.language,
             'raw_summary_json': dict(self.raw_summary_json or {}),
             'error_message': self.error_message,
         }
@@ -3732,6 +3734,21 @@ class DLsiteApiService:
         workno = self._normalize_workno(rjcode)
         if not isinstance(product, dict):
             return DLsiteProductProbeFeature(workno=workno, exists=False, probe_status="missing")
+        language = ""
+        raw_language_editions = product.get("language_editions")
+        if isinstance(raw_language_editions, dict):
+            raw_language_editions = list(raw_language_editions.values())
+        if isinstance(raw_language_editions, list):
+            own_language_rows = [
+                row for row in raw_language_editions
+                if isinstance(row, dict)
+                and self._normalize_workno(row.get("workno") or "") == workno
+            ]
+            # 只接受商品 JSON 中精确匹配当前 RJ 的唯一语言项，不从父作继承。
+            if len(own_language_rows) == 1:
+                language = str(own_language_rows[0].get("lang") or "").strip()
+        if not language:
+            language = str(product.get("lang") or "").strip()
         maker = product.get("maker") if isinstance(product.get("maker"), dict) else {}
         maker_id = str(product.get("maker_id") or maker.get("id") or maker.get("maker_id") or "").strip().upper()
         release_date = self._normalize_date_text(
@@ -3762,6 +3779,7 @@ class DLsiteApiService:
             wishlist_count=wishlist_count,
             dl_count=dl_count,
             title=str(product.get("work_name") or product.get("title") or ""),
+            language=language,
             raw_summary_json={
                 "workno": product.get("workno") or workno,
                 "maker_id": maker_id,
@@ -3776,6 +3794,7 @@ class DLsiteApiService:
                 "raw_wishlist_count": wishlist_value,
                 "raw_dl_count": dl_count_value,
                 "options": product.get("options") or "",
+                "own_language": language,
             },
         )
         return normalize_product_probe_feature_classification(feature)
@@ -3814,10 +3833,40 @@ class DLsiteApiService:
                     for workno in chunk
                 }
 
-            return {
+            features = {
                 workno: self.normalize_product_probe_feature(workno, payloads.get(workno))
                 for workno in chunk
             }
+            # product/info/ajax 用于特典判定，但不返回特典自己的语言。
+            # 只有已经确认是隐藏特典且语言为空时，才补读该 RJ 自己的
+            # product.json；不能从父作品继承，也不能改走商品页 HTML。
+            language_targets = [
+                workno for workno, feature in features.items()
+                if feature.is_hidden_bonus_audio and not feature.language
+            ]
+            if language_targets:
+                language_semaphore = asyncio.Semaphore(max(1, int(concurrency or 1)))
+
+                async def enrich_language(workno: str) -> None:
+                    try:
+                        async with language_semaphore:
+                            product = await self._fetch_product_payload(workno, locale=locale)
+                        if not isinstance(product, dict):
+                            return
+                        enriched = self.normalize_product_probe_feature(workno, product)
+                        if enriched.language:
+                            features[workno].language = enriched.language
+                            features[workno].raw_summary_json["own_language"] = enriched.language
+                    except Exception:
+                        # 语言补充失败不影响已完成的特典判定和缓存。
+                        logger.debug(
+                            "[DLsite] 特典语言 JSON 补充失败: workno=%s",
+                            workno,
+                            exc_info=True,
+                        )
+
+                await asyncio.gather(*(enrich_language(workno) for workno in language_targets))
+            return features
 
         chunks = [normalized[index:index + bulk_size] for index in range(0, len(normalized), bulk_size)]
         bulk_results = await asyncio.gather(*[probe_bulk(chunk) for chunk in chunks])

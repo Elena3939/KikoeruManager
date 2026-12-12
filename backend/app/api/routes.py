@@ -12520,9 +12520,7 @@ async def move_library_browser_items(request: LibraryBrowserMoveRequest, raw_req
                 "scope": "subtree" if os.path.isdir(path) else "exact",
             })
         effects_by_library = {source_library.id: source_effects}
-        if target_library.id == source_library.id:
-            effects_by_library[source_library.id] = [*source_effects, *target_effects]
-        else:
+        if target_library.id != source_library.id:
             effects_by_library[target_library.id] = target_effects
         planned_source_by_path = {
             str(effect["relative_path"]): effect
@@ -12614,11 +12612,15 @@ async def move_library_browser_items(request: LibraryBrowserMoveRequest, raw_req
                 "target_library_id": target_library.id,
                 "target_path": target_relative,
             })
-            actual_by_library.setdefault(target_library.id, []).append({
-                "kind": "reconcile",
-                "relative_path": target_relative,
-                "scope": source_scope,
-            })
+            # 同库移动的 move effect 会在索引快路径里原位改写整棵子树及祖先统计。
+            # 再对目标目录 reconcile(subtree) 会重复扫描刚移动的全部文件，
+            # 让整棵目录长时间显示“统计中”。跨库移动仍需扫描目标子树以建立新库索引。
+            if target_library.id != source_library.id:
+                actual_by_library.setdefault(target_library.id, []).append({
+                    "kind": "reconcile",
+                    "relative_path": target_relative,
+                    "scope": source_scope,
+                })
         for path in removed:
             relative = _local_relative_path(source_library, path)
             actual_by_library.setdefault(source_library.id, []).append({

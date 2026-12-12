@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 __all__ = [
@@ -25,6 +25,7 @@ __all__ = [
     "_is_failed_status",
     "_common_path_prefix",
     "_coalesce_import_batch_rows",
+    "_import_batch_duration_ms",
     "_import_row_match_key",
     "_build_latest_import_success_map",
     "_is_recovered_import_failure",
@@ -178,6 +179,32 @@ def _common_path_prefix(paths: list[str]) -> str:
         return os.path.commonpath(normalized)
     except Exception:
         return ""
+
+
+def _import_batch_duration_ms(children: list[dict[str, Any]]) -> int:
+    """合并每次实际处理区间，排除人工等待，并行区间只计算一次。"""
+    intervals = []
+    for child in children:
+        if child.get("action") == "task_finished_incomplete":
+            continue
+        detail = child.get("detail") or {}
+        completed_at = _coerce_dt(detail.get("task_completed_at")) or _coerce_dt(child.get("created_at"))
+        if completed_at is None:
+            continue
+        started_at = _coerce_dt(detail.get("task_started_at"))
+        duration_ms = detail.get("duration_ms")
+        if duration_ms is not None:
+            # 旧重试投影沿用了首次开始时间，本次 duration_ms 才是实际执行时长。
+            started_at = completed_at - timedelta(milliseconds=max(0, int(duration_ms)))
+        if started_at is not None and completed_at > started_at:
+            intervals.append((started_at, completed_at))
+
+    total = timedelta()
+    end = datetime.min
+    for started_at, completed_at in sorted(intervals):
+        total += max(timedelta(), completed_at - max(started_at, end))
+        end = max(end, completed_at)
+    return int(total.total_seconds() * 1000)
 
 
 def _coalesce_import_batch_rows(children: list[dict[str, Any]]) -> list[dict[str, Any]]:

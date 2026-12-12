@@ -106,9 +106,10 @@ class InputScanDiscovery:
                             with self._io(loop):
                                 chunk = list(itertools.islice(entries, 128))
                                 for entry in chunk:
-                                    if processor.is_internal_download_path(entry.path):
+                                    is_dir = entry.is_dir(follow_symlinks=False)
+                                    if processor.is_internal_download_path(entry.path, is_file=not is_dir):
                                         continue
-                                    if entry.is_dir(follow_symlinks=False):
+                                    if is_dir:
                                         directories.append(entry.path)
                                     elif entry.is_file(follow_symlinks=False):
                                         enumerated += 1

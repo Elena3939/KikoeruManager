@@ -1042,6 +1042,110 @@ def test_library_index_watcher_parent_modified_does_not_expand_move(tmp_path):
     assert marked[-1] == str(target / "wav" / "track.wav")
 
 
+def test_library_index_watcher_ignores_download_temporary_events_and_reconciles_after_aria2_delete(
+    monkeypatch, tmp_path,
+):
+    from watchdog.events import FileClosedEvent, FileCreatedEvent, FileDeletedEvent, FileMovedEvent
+
+    root = tmp_path / "library"
+    root.mkdir()
+    target = root / "voice.zip"
+    target.write_bytes(b"PK\x03\x04")
+    sidecar = root / "voice.zip.aria2"
+    sidecar.write_bytes(b"active")
+    marked = []
+    mutation_calls = []
+
+    class Mutation:
+        def should_suppress_watcher(self, *_args):
+            return False
+
+        def prepare(self, **kwargs):
+            mutation_calls.append(kwargs)
+            return SimpleNamespace(operation_id="watcher-op")
+
+        def mark_filesystem_started(self, *_args):
+            return None
+
+        def finalize(self, *_args, **kwargs):
+            mutation_calls.append(kwargs)
+
+    monkeypatch.setattr(watcher_module, "get_library_index_mutation_service", Mutation)
+    monkeypatch.setattr(watcher_module, "get_redis_service", lambda: SimpleNamespace(
+        upsert_library_index_dirty_paths_sync=lambda _library_id, paths, **_kwargs: marked.extend(paths),
+    ))
+    driver = LibraryIndexWatcherDriver()
+    handler = watcher_module._InventoryEventHandler(driver, "library", str(root))
+
+    handler.on_any_event(FileCreatedEvent(str(root / "unfinished.part")))
+    handler.on_any_event(FileCreatedEvent(str(sidecar)))
+    assert driver.diagnostics()["dirty_paths"] == {}
+    assert marked == []
+
+    handler.on_any_event(FileClosedEvent(str(target)))
+    assert driver.diagnostics()["dirty_paths"] == {"library": 1}
+    assert marked[-1] == "voice.zip"
+    driver._dirty.clear()
+
+    handler.on_any_event(FileDeletedEvent(str(sidecar)))
+    assert driver.diagnostics()["dirty_paths"] == {"library": 1}
+    assert marked[-1] == "voice.zip"
+    row = driver._dirty["library"][str(target)]
+    assert row.completed is True
+    row.last_at -= watcher_module.COMPLETED_QUIET_SECONDS + 1
+    driver._dispatch("library", driver._take_due()["library"])
+    assert mutation_calls[0]["effects_by_library"]["library"] == [{
+        "kind": "reconcile", "relative_path": "voice.zip", "scope": "exact",
+    }]
+
+    moved_target = root / "published.zip"
+    moved_target.write_bytes(b"PK\x03\x04")
+    handler.on_any_event(FileMovedEvent(str(root / "download.part"), str(moved_target)))
+    assert str(moved_target) in driver._dirty["library"]
+
+
+def test_library_index_redis_recovery_filters_temporary_files_and_keeps_part_directories(
+    monkeypatch, tmp_path,
+):
+    from app.core.library_index import snapshot_store as store_module
+    from app.core.library_index.types import IndexEntry
+
+    root = tmp_path / "library"
+    root.mkdir()
+    part_directory = root / "release.part"
+    part_directory.mkdir()
+    rows = [
+        ("track.part", 1.0),
+        ("track.aria2", 2.0),
+        ("release.part", 3.0),
+    ]
+    removals = []
+    monkeypatch.setattr(watcher_module, "get_redis_service", lambda: SimpleNamespace(
+        read_library_index_dirty_paths_sync=lambda _library_id: rows,
+        remove_library_index_dirty_paths_sync=lambda _library_id, paths, **kwargs: removals.append((list(paths), kwargs)),
+    ))
+    monkeypatch.setattr(
+        store_module,
+        "get_snapshot_store",
+        lambda: SimpleNamespace(get_entries=lambda _library_id, relative_paths: {
+            relative_path: IndexEntry(
+                library_id="library", entry_type="dir", relative_path=relative_path,
+                absolute_path=str(part_directory), name="release.part", parent_path="",
+                size=0, file_count=0, mtime=None, depth=1,
+            )
+            for relative_path in relative_paths if relative_path == "release.part"
+        }),
+    )
+    driver = LibraryIndexWatcherDriver()
+
+    driver._restore_redis_dirty("library", str(root))
+
+    assert driver.diagnostics()["dirty_paths"] == {"library": 1}
+    assert set(driver._dirty["library"]) == {str(part_directory)}
+    assert {path for paths, _kwargs in removals for path in paths} == {"track.part", "track.aria2"}
+    assert {kwargs["max_score_ms"] for _paths, kwargs in removals} == {1.0, 2.0}
+
+
 def test_library_index_watcher_checks_raw_move_scope_before_coalescing(monkeypatch, tmp_path):
     from watchdog.events import DirMovedEvent, FileModifiedEvent
 

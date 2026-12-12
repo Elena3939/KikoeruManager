@@ -10,7 +10,7 @@ from ..config.settings import get_config
 from ..models.database import get_local_now
 from .input_scan_discovery import InputScanDiscovery
 from .input_scan_repository import InputScanRepository, SourceChanged, SourceOccupied
-from .input_stability import observe_sources
+from .input_stability import InputSourceMissing, observe_sources
 from .task_engine import Task, TaskStatus, TaskType, get_task_engine
 
 logger = logging.getLogger(__name__)
@@ -490,6 +490,12 @@ class InputScanService:
         except SourceOccupied as exc:
             await self._update(
                 candidate, state="skipped", reason=f"{exc.owner_type}:{exc.owner_id}",
+            )
+        except InputSourceMissing as exc:
+            self._observations.pop(candidate["id"], None)
+            await self._update(
+                candidate, state="failed", reason=str(exc),
+                evidence=candidate["evidence"],
             )
         except (OSError, SourceChanged) as exc:
             await self._update(

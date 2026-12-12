@@ -1527,8 +1527,6 @@ def _build_and_write_task_lifecycle_log(snapshot: Dict[str, Any], *, transaction
                 "retry_task_id": task.id,
                 "retry_batch_id": meta.get("retry_batch_id"),
             }
-            if meta.get("retry_origin_started_at"):
-                origin_detail["task_started_at"] = meta["retry_origin_started_at"]
             write_event(
                 event_key=f"{event_key}:retry-origin" if event_key else None,
                 category=meta.get("retry_origin_category") or category,

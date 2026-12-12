@@ -8,14 +8,28 @@ class InputSourceNotReady(Exception):
     """源需要到期复查；任务引擎应释放执行许可后重新排队。"""
 
 
-def sample_sources(paths):
+class InputSourceMissing(FileNotFoundError):
+    """已采样过的源成员随后消失，任务无需继续等待。"""
+
+    def __init__(self, path):
+        self.path = str(path)
+        super().__init__(f"源文件已消失: {self.path}")
+
+
+def sample_sources(paths, previous_fingerprints=None):
+    previous_fingerprints = previous_fingerprints or {}
     result = {}
     for path in sorted(set(paths)):
         if os.path.exists(path + ".aria2"):
             return None, "aria2_present"
-        stat = os.stat(path)
-        with open(path, "rb") as source:
-            source.read(1)
+        try:
+            stat = os.stat(path)
+            with open(path, "rb") as source:
+                source.read(1)
+        except FileNotFoundError as exc:
+            if path in previous_fingerprints:
+                raise InputSourceMissing(path) from exc
+            raise
         result[path] = {
             "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
             "dev": stat.st_dev, "ino": stat.st_ino,
@@ -25,7 +39,7 @@ def sample_sources(paths):
 
 def observe_sources(paths, previous, *, checks, interval, needs_stability=True, now=None):
     now = time.time() if now is None else now
-    fingerprints, reason = sample_sources(paths)
+    fingerprints, reason = sample_sources(paths, previous.get("fingerprints"))
     policy = {"checks": checks, "interval": interval}
     evidence = {
         "needs_stability": needs_stability, "policy": policy,
@@ -85,6 +99,8 @@ def check_task_sources(task, config, *, paths=None, max_wait=1800, now=None):
         evidence, reason = observe_sources(
             paths, evidence, checks=checks, interval=interval, now=now,
         )
+    except InputSourceMissing:
+        raise
     except OSError:
         evidence, reason = {}, "source_unreadable"
     metadata["input_stability"] = evidence

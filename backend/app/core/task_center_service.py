@@ -27,7 +27,7 @@ from .baidu_netdisk_service import (
     sanitize_baidu_netdisk_item,
     sanitize_baidu_netdisk_metadata,
 )
-from ..models.database import CircleWork, ConflictWork, SessionLocal, Task as TaskRecord, WorkMetadata
+from ..models.database import CircleWork, ConflictWork, SessionLocal, Task as TaskRecord, WorkCanonicalLink, WorkMetadata
 from ..config.settings import get_config
 
 logger = logging.getLogger(__name__)
@@ -2608,28 +2608,68 @@ class TaskCenterService:
 
         with SessionLocal() as db:
             rows = (
-                db.query(WorkMetadata.rjcode, WorkMetadata.work_name, WorkMetadata.cover_url, CircleWork.title)
+                db.query(
+                    WorkMetadata.rjcode,
+                    WorkMetadata.work_name,
+                    WorkMetadata.cover_url,
+                    CircleWork.title,
+                    CircleWork.maker_name,
+                )
                 .outerjoin(CircleWork, (CircleWork.canonical_rjcode == WorkMetadata.rjcode)
                            & (CircleWork.circle_id == (result.get("circle_id") or circle_id)))
                 .filter(WorkMetadata.rjcode.in_(list(dates_by_code)))
                 .all()
             )
-        by_code = {row.rjcode: (row.title or row.work_name, row.cover_url) for row in rows}
+            parent_rows = (
+                db.query(WorkCanonicalLink.canonical_rjcode, WorkCanonicalLink.linked_rjcode)
+                .filter(
+                    WorkCanonicalLink.link_type == "bonus",
+                    WorkCanonicalLink.linked_rjcode.in_(list(dates_by_code)),
+                )
+                .all()
+            )
+            parent_codes = list(dict.fromkeys(row.canonical_rjcode for row in parent_rows if row.canonical_rjcode))
+            parent_metadata = (
+                db.query(WorkMetadata.rjcode, WorkMetadata.work_name)
+                .filter(WorkMetadata.rjcode.in_(parent_codes))
+                .all()
+                if parent_codes else []
+            )
+        by_code = {
+            row.rjcode: (row.title or row.work_name, row.maker_name or "", row.cover_url)
+            for row in rows
+        }
+        parent_title_by_code = {row.rjcode: row.work_name or "" for row in parent_metadata}
+        parent_by_bonus = {}
+        for row in parent_rows:
+            parent_by_bonus.setdefault(row.linked_rjcode, row.canonical_rjcode)
         cache = get_circle_image_cache_service()
-        cover_facts = cache.cover_facts(dates_by_code)
         hits = []
         for code, date in dates_by_code.items():
-            title, cover = by_code.get(code, ("", ""))
-            cover_url = ""
-            if cover_facts.get(code) is True:
-                cover_url = cache.get_local_url(code) or cache.get_local_url(code, "list")
-            else:
-                continue
+            title, circle_name, cover = by_code.get(code, ("", "", ""))
+            # 主图只使用 card 缓存；没有本地主图时推导 DLsite 商品主封面地址，
+            # 不再将 _sam 列表缩略图放大展示。
+            cover_url = cache.get_local_url(code)
+            if not cover_url:
+                match = re.fullmatch(r"RJ(\d{6}|\d{8})", code)
+                if match:
+                    digits = match.group(1)
+                    folder_number = (int(digits) // 1000 + 1) * 1000
+                    folder = f"RJ{folder_number:0{len(digits)}d}"
+                    cover_url = (
+                        f"https://img.dlsite.jp/modpub/images2/work/doujin/"
+                        f"{folder}/{code}_img_main.jpg"
+                    )
+                else:
+                    cover_url = cover or ""
             hits.append({
                 "rjcode": code,
                 "title": title or "",
+                "circle_name": circle_name or "",
+                "parent_rjcode": parent_by_bonus.get(code, ""),
+                "parent_title": parent_title_by_code.get(parent_by_bonus.get(code), ""),
                 "probe_date": date,
-                "cover_url": cover_url or cover or "",
+                "cover_url": cover_url,
             })
         return hits
 

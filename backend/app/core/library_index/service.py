@@ -1891,6 +1891,10 @@ class LibraryIndexService:
     def get_status(self, library_id: str) -> Optional[IndexStatus]:
         return self.normalize_interrupted_syncing_status(library_id)
 
+    def get_status_readonly(self, library_id: str) -> Optional[IndexStatus]:
+        """读取当前索引状态，不运行中断恢复。"""
+        return self._store.get_status(library_id)
+
     def list_all_status(self) -> list[IndexStatus]:
         return self.normalize_all_interrupted_syncing_statuses()
 

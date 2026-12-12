@@ -401,6 +401,16 @@ class BaiduNetdiskService:
         value = str(cookie or "").strip() or self._configured_baidu_cookie()
         return bool(self._cookie_value(value, "BDUSS") or self._cookie_value(value, "BDUSS_BFESS"))
 
+    def _cookie_without_share_randsk(self, cookie: str) -> str:
+        values: Dict[str, str] = {}
+        self._collect_cookie_header_values(cookie, values)
+        values = {
+            name: value
+            for name, value in values.items()
+            if name.upper() != "BDCLND"
+        }
+        return self._merge_cookie_header("", values)
+
     def raw_preview_cache_key(
         self,
         urls: List[str],
@@ -1494,6 +1504,7 @@ class BaiduNetdiskService:
         cookie = _share_login_cookie.get()
         if cookie is None:
             cookie = self._configured_baidu_cookie()
+        cookie = self._cookie_without_share_randsk(cookie)
         if not cookie or cookie == "********":
             raise BaiduNetdiskError("百度账号未登录，无法读取分享文件列表")
         feature = self._share_feature_str(share)
@@ -3279,7 +3290,7 @@ class BaiduNetdiskService:
         return [row for row in rows if str(row.get("fs_id") or "").strip()]
 
     async def _share_download_context(self, item: Dict[str, Any]) -> Dict[str, Any]:
-        cookie = str(getattr(self._config(), "cookie", "") or "").strip()
+        cookie = self._cookie_without_share_randsk(self._configured_baidu_cookie())
         if not cookie or cookie == "********":
             raise BaiduNetdiskError("百度账号未登录，无法直接下载分享文件")
         randsk = str(item.get("randsk") or "").strip()
@@ -3291,6 +3302,7 @@ class BaiduNetdiskService:
         share_url = str(item.get("share_url") or item.get("url") or "").strip()
         if not share_url and shorturl:
             share_url = f"https://pan.baidu.com/s/{shorturl}"
+        pass_code = str(item.get("pass_code") or "").strip() or self._pass_code_from_share_url(share_url)
         shareid = str(item.get("share_numeric_id") or "").strip()
         if not shareid and re.fullmatch(r"\d+", str(item.get("share_id") or "")):
             shareid = str(item.get("share_id") or "").strip()
@@ -3301,21 +3313,45 @@ class BaiduNetdiskService:
             "shareid": shareid,
             "share_uk": str(item.get("share_uk") or "").strip(),
             "bdstoken": str(item.get("bdstoken") or "").strip(),
-            "randsk": randsk or self._cookie_value(cookie, "BDCLND"),
+            "randsk": randsk,
             "sign": str(item.get("share_sign") or "").strip(),
             "timestamp": str(item.get("share_timestamp") or "").strip(),
             "tokens": {
                 "bdstoken": str(item.get("bdstoken") or "").strip(),
                 "shareid": shareid,
                 "share_uk": str(item.get("share_uk") or "").strip(),
-                "randsk": randsk or self._cookie_value(cookie, "BDCLND"),
+                "randsk": randsk,
             },
         }
-        if shorturl and (not context["shareid"] or not context["share_uk"]):
-            tokens = await self._fetch_share_page_tokens(shorturl, cookie, referer=share_url or "https://pan.baidu.com/disk/home")
+        if shorturl and (not context["shareid"] or not context["share_uk"] or not context["randsk"]):
+            login_cookie = self._cookie_without_share_randsk(cookie)
+            tokens = await self._fetch_share_page_tokens_compat(
+                shorturl,
+                login_cookie,
+                referer=share_url or "https://pan.baidu.com/disk/home",
+            )
             context["shareid"] = context["shareid"] or str(tokens.get("shareid") or "").strip()
             context["share_uk"] = context["share_uk"] or str(tokens.get("share_uk") or tokens.get("uk") or "").strip()
             context["bdstoken"] = context["bdstoken"] or str(tokens.get("bdstoken") or "").strip()
+            context["randsk"] = context["randsk"] or str(tokens.get("randsk") or "").strip()
+            if pass_code and not context["randsk"]:
+                verify_data = await self._verify_share_pass_code(
+                    shorturl,
+                    pass_code,
+                    tokens,
+                    login_cookie,
+                    share_url or self._share_init_url(shorturl),
+                )
+                errno = _safe_int(verify_data.get("errno", verify_data.get("err_no", 0)), 0)
+                if errno:
+                    raise BaiduNetdiskError(
+                        self._baidu_api_error_message(verify_data, f"百度分享提取码验证失败 {errno}")
+                    )
+                context["randsk"] = str(verify_data.get("randsk") or "").strip()
+            cookie = login_cookie
+            if context["randsk"]:
+                cookie = self._merge_cookie_header(cookie, {"BDCLND": context["randsk"]})
+            context["cookie"] = cookie
             context["tokens"].update({
                 "bdstoken": context["bdstoken"],
                 "shareid": context["shareid"],
@@ -4222,8 +4258,9 @@ class BaiduNetdiskService:
         )
 
     def _share_download_cookie(self, row: Dict[str, Any]) -> str:
-        cookie = self._configured_baidu_cookie()
-        if not cookie:
+        configured_cookie = self._configured_baidu_cookie()
+        cookie = self._cookie_without_share_randsk(configured_cookie)
+        if not configured_cookie:
             raise BaiduNetdiskError("百度账号未登录，无法直接下载分享文件")
         randsk = str(row.get("randsk") or "").strip()
         if randsk:
@@ -5546,22 +5583,41 @@ class BaiduNetdiskService:
         fs_id = str(row.get("fs_id") or row.get("fsid") or "").strip()
         if not fs_id:
             raise BaiduNetdiskError("百度分享转存缺少 fs_id")
+        pass_code = str(pass_code or "").strip() or self._pass_code_from_share_url(share_url)
         shareid = str(row.get("share_numeric_id") or "").strip()
         share_uk = str(row.get("share_uk") or "").strip()
-        randsk = str(row.get("randsk") or "").strip() or self._cookie_value(cookie, "BDCLND")
+        randsk = str(row.get("randsk") or "").strip()
+        cookie = self._cookie_without_share_randsk(cookie)
+        if randsk:
+            cookie = self._merge_cookie_header(cookie, {"BDCLND": randsk})
         bdstoken = str(row.get("bdstoken") or "").strip()
         shorturl = str(row.get("shorturl") or row.get("share_id") or "").strip()
         if shorturl and not shorturl.startswith("1"):
             shorturl = f"1{shorturl}"
-        if (not shareid or not share_uk or not randsk) and shorturl:
-            tokens = await self._fetch_share_page_tokens(shorturl, cookie, referer=share_url or "https://pan.baidu.com/disk/home")
+        if (not shareid or not share_uk) and shorturl:
+            tokens = await self._fetch_share_page_tokens_compat(
+                shorturl,
+                self._cookie_without_share_randsk(cookie),
+                referer=share_url or "https://pan.baidu.com/disk/home",
+            )
             shareid = shareid or str(tokens.get("shareid") or tokens.get("share_id") or "").strip()
             share_uk = share_uk or str(tokens.get("share_uk") or tokens.get("uk") or "").strip()
             bdstoken = bdstoken or str(tokens.get("bdstoken") or "").strip()
             randsk = randsk or str(tokens.get("randsk") or "").strip()
         if pass_code and shorturl and not randsk:
-            tokens = await self._fetch_share_page_tokens(shorturl, cookie, referer="https://pan.baidu.com/disk/home")
-            verify_data = await self._verify_share_pass_code(shorturl, pass_code, tokens, cookie, share_url)
+            login_cookie = self._cookie_without_share_randsk(cookie)
+            tokens = await self._fetch_share_page_tokens_compat(
+                shorturl,
+                login_cookie,
+                referer=share_url or "https://pan.baidu.com/disk/home",
+            )
+            verify_data = await self._verify_share_pass_code(
+                shorturl,
+                pass_code,
+                tokens,
+                login_cookie,
+                share_url or self._share_init_url(shorturl),
+            )
             errno = _safe_int(verify_data.get("errno", verify_data.get("err_no", 0)), 0)
             if errno:
                 raise BaiduNetdiskError(self._baidu_api_error_message(verify_data, f"百度分享提取码验证失败 {errno}"))
@@ -5570,9 +5626,6 @@ class BaiduNetdiskService:
                 cookie = self._merge_cookie_header(cookie, {"BDCLND": randsk})
         if not shareid or not share_uk:
             raise BaiduNetdiskError("百度分享转存缺少 shareid/share_uk")
-        if not randsk:
-            raise BaiduNetdiskError("百度分享转存缺少 randsk，请重新预览分享链接")
-
         try:
             fsid_value: Any = int(fs_id)
         except Exception:

@@ -84,7 +84,6 @@ def log_retry_queued(task):
             "parent_task_id": meta.get("retry_origin_parent_task_id"),
             "retry_projection": True, "retry_task_id": task.id,
             "retry_batch_id": meta["retry_batch_id"], "conflict_resolution_action": "RETRY",
-            "task_started_at": meta.get("retry_origin_started_at"),
         },
     )
 

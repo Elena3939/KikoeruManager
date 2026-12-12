@@ -4,12 +4,12 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 from app.core.activity_log_writer import ActivityLogWriter
-from app.core.input_scan_repository import InputScanRepository, path_key
+from app.core.input_scan_repository import InputScanRepository, SourceOccupied, check_source_claims, path_key
 from app.core.input_stability import observe_sources
 from app.core.task_engine import Task, TaskType, TaskStatus
 from app.models.database import (
     ActivityLog, ActivityLogDailyStats, ConflictWork, InputScanCandidate, InputScanOutbox,
-    InputSourceClaim, InputScanRun, Task as TaskRecord,
+    InputScanOutcomeState, InputSourceClaim, InputScanRun, Task as TaskRecord,
 )
 
 
@@ -88,6 +88,44 @@ def test_snapshot_explains_skipped_owners(repository, tmp_path):
     items = {row["id"]: row for row in repository.candidates(scan_id)}
     assert items[candidate["id"]]["task_status"] == "waiting_retry"
     assert items[other["id"]]["task_status"] is None
+
+
+def test_stale_waiting_manual_task_releases_source_claim(repository, tmp_path):
+    path = tmp_path / "manual.zip"
+    path.write_bytes(b"archive")
+    owner_id = "stale-manual-owner"
+    with repository.session_factory.begin() as db:
+        db.add(TaskRecord(
+            id=owner_id, type="auto_process", status="waiting_manual", source_path=str(path),
+        ))
+        db.add(InputSourceClaim(
+            path_key=path_key(str(path)), source_path=str(path),
+            owner_type="task", owner_id=owner_id,
+        ))
+
+    with repository.session_factory.begin() as db:
+        check_source_claims(db, [str(path)])
+
+    with repository.session_factory() as db:
+        assert db.get(InputSourceClaim, path_key(str(path))) is None
+
+
+def test_waiting_manual_task_with_unresolved_problem_keeps_source_occupied(repository, tmp_path):
+    path = tmp_path / "manual-conflict.zip"
+    path.write_bytes(b"archive")
+    with repository.session_factory.begin() as db:
+        db.add(TaskRecord(
+            id="manual-conflict-owner", type="auto_process",
+            status="waiting_manual", source_path=str(path),
+        ))
+        db.add(ConflictWork(
+            id="manual-conflict", task_id="manual-conflict-owner",
+            new_path=str(path), status="PENDING",
+        ))
+
+    with repository.session_factory.begin() as db:
+        with pytest.raises(SourceOccupied, match="problem:manual-conflict"):
+            check_source_claims(db, [str(path)])
 
 
 def test_scan_display_expiry_is_fixed_after_closure(repository, tmp_path, monkeypatch):
@@ -201,6 +239,46 @@ def test_execution_status_and_lifecycle_survive_replay(repository, tmp_path):
     assert repository.snapshot(scan_id, materialize=True)["execution_status"] == "success"
     assert repository.snapshot(scan_id)["coverage"]["first_normal_task_start_at"] == task.started_at.isoformat()
     assert "first_extract_at" not in repository.snapshot(scan_id)["coverage"]
+
+
+def test_root_outcomes_reuse_clean_rollup_until_task_facts_change(repository, tmp_path, monkeypatch):
+    scan_id, candidate, path = discover(repository, tmp_path)
+    task = Task(TaskType.AUTO_PROCESS, str(path))
+    repository.commit_candidate(candidate["id"], candidate["version"], task)
+
+    repository.snapshot(scan_id, materialize=True)
+    with repository.session_factory() as db:
+        state = db.get(InputScanOutcomeState, scan_id)
+        assert state is not None
+        clean_version = state.version
+        assert state.applied_version == clean_version
+
+    with repository.session_factory.begin() as db:
+        row = db.get(TaskRecord, task.id)
+        row.task_metadata = {**row.task_metadata, "progress_log": [{"message": "普通进度更新"}]}
+    calls = []
+    aggregate = repository._root_outcomes
+
+    def count_aggregate(db, scan_id):
+        calls.append(scan_id)
+        return aggregate(db, scan_id)
+
+    monkeypatch.setattr(repository, "_root_outcomes", count_aggregate)
+    assert repository.snapshot(scan_id)["task_outcomes"] == {"pending": 1}
+    assert repository.snapshot(scan_id, materialize=True)["task_outcomes"] == {"pending": 1}
+    assert calls == []
+    with repository.session_factory() as db:
+        state = db.get(InputScanOutcomeState, scan_id)
+        assert state.version == clean_version
+
+    task.start()
+    assert repository.persist_execution(task)
+    with repository.session_factory() as db:
+        state = db.get(InputScanOutcomeState, scan_id)
+        assert state.version > clean_version
+        assert state.applied_version == clean_version
+    assert repository.snapshot(scan_id, materialize=True)["task_outcomes"] == {"processing": 1}
+    assert calls == [scan_id]
 
 
 def test_progress_does_not_wait_for_batch_row_lock(repository, tmp_path):

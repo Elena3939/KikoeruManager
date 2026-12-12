@@ -10,13 +10,14 @@ import re
 from pathlib import Path
 from typing import Callable, Optional, Set
 from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler, FileCreatedEvent, FileModifiedEvent
+from watchdog.events import FileSystemEventHandler
 import logging
 
 from ..config.settings import get_config
 from ..core.task_engine import Task, TaskType, get_task_engine
 from .archive_volume_utils import get_archive_volume_paths, normalize_part_volume_filename
 from .deferred_archive_service import get_deferred_archive_service
+from .download_temporary_paths import aria2_payload_path
 from .file_processor import get_file_processor
 
 logger = logging.getLogger(__name__)
@@ -44,32 +45,25 @@ class ArchiveHandler(FileSystemEventHandler):
     def on_created(self, event):
         if event.is_directory:
             return
-        if self.is_paused():
-            return
-        file_path = str(event.src_path)
-        if file_path in self.get_excluded_paths(file_path):
-            logger.debug(f"文件在排除列表中，跳过: {file_path}")
-            return
-        if not os.path.exists(file_path):
-            logger.debug(f"文件不存在，跳过: {file_path}")
-            return
-        if self._file_processor.has_active_download(file_path):
-            return
-        result = self._is_archive(file_path)
-        if result:
-            self.on_archive_detected(file_path)
-        elif result is False:
-            self._mark_volume_file_processed(file_path)
+        self._check_file(str(event.src_path))
 
-    def on_modified(self, event):
-        if event.is_directory:
+    on_modified = on_created
+    on_closed = on_created
+
+    def on_moved(self, event):
+        if not event.is_directory and event.dest_path:
+            self._check_file(str(event.dest_path))
+
+    def on_deleted(self, event):
+        if not event.is_directory and (payload := aria2_payload_path(str(event.src_path))):
+            self._check_file(payload)
+
+    def _check_file(self, file_path: str) -> None:
+        if self.is_paused() or self._file_processor.is_internal_download_path(file_path, is_file=True):
             return
-        if self.is_paused():
-            return
-        file_path = str(event.src_path)
         if file_path in self.get_excluded_paths(file_path):
             return
-        if not os.path.exists(file_path):
+        if not os.path.isfile(file_path):
             return
         if self._file_processor.has_active_download(file_path):
             return
@@ -449,11 +443,13 @@ class FolderWatcher:
         """在线程内枚举并识别候选，只返回路径快照，不修改运行态。"""
         candidates = set()
         for root, dirs, files in os.walk(watch_path):
+            dirs[:] = [
+                name for name in dirs
+                if not self._file_processor.is_internal_download_path(os.path.join(root, name))
+            ]
             for file in files:
                 file_path = os.path.join(root, file)
-                if file_path in excluded or file.lower().endswith('.aria2'):
-                    continue
-                if self._file_processor.has_active_download(file_path):
+                if file_path in excluded:
                     continue
                 if self._file_processor.is_archive(file_path):
                     candidates.add(file_path)

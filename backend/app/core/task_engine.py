@@ -55,6 +55,19 @@ class TaskType(str, Enum):
     CIRCLE_COMPLETION_DOWNLOAD_BATCH = "circle_completion_download_batch"
     CIRCLE_COMPLETION_BONUS_PROBE = "circle_completion_bonus_probe"
 
+
+class _NotifyingTaskQueue(asyncio.Queue):
+    """给保留为公开入口的任务队列补充无轮询唤醒。"""
+
+    def __init__(self, on_put: Callable[[], None]):
+        super().__init__()
+        self._on_put = on_put
+
+    def put_nowait(self, item):
+        super().put_nowait(item)
+        self._on_put()
+
+
 class Task:
     """任务对象"""
     _global_event_hook: Optional[Callable] = None
@@ -659,7 +672,20 @@ class TaskEngine:
             int(max_concurrent if max_concurrent_downloads is None else max_concurrent_downloads),
         )
         self.tasks: dict[str, Task] = {}
-        self.queue: asyncio.Queue = asyncio.Queue()
+        self._scheduler_wakeup = asyncio.Event()
+        self._scheduler_loop = None
+        self._pending_lane_tasks: dict[str, dict[str, tuple[int, Task]]] = {
+            "processing": {},
+            "asmr": {},
+            "http": {},
+            "baidu": {},
+        }
+        self._pending_task_sequence: dict[str, int] = {}
+        self._next_task_sequence = 0
+        self._worker_input_preflight_ids: set[str] = set()
+        self._worker_input_preflight_tasks: set[asyncio.Task] = set()
+        self._last_download_lane = ""
+        self.queue: asyncio.Queue = _NotifyingTaskQueue(self._wake_scheduler)
         self._queued_task_ids: set[str] = set()
         self._running_task_ids: set[str] = set()
         self._dispatch_lock = asyncio.Lock()
@@ -709,6 +735,109 @@ class TaskEngine:
         self.stale_processing_seconds = int(
             os.getenv("KIKOERUMANAGER_TASK_STALE_PROCESSING_SECONDS", "900") or 900
         )
+
+    def _wake_scheduler(self) -> None:
+        loop = self._scheduler_loop
+        if loop is None or loop.is_closed():
+            self._scheduler_wakeup.set()
+            return
+        try:
+            if asyncio.get_running_loop() is loop:
+                self._scheduler_wakeup.set()
+            else:
+                loop.call_soon_threadsafe(self._scheduler_wakeup.set)
+        except RuntimeError:
+            loop.call_soon_threadsafe(self._scheduler_wakeup.set)
+
+    @staticmethod
+    def _task_lane(task: Task) -> str:
+        if task.type == TaskType.ASMR_SYNC_DOWNLOAD:
+            return "asmr"
+        if task.type == TaskType.HTTP_DOWNLOAD:
+            return "http"
+        if task.type == TaskType.BAIDU_NETDISK_DOWNLOAD:
+            return "baidu"
+        return "processing"
+
+    def _remember_pending_task(self, task: Task) -> None:
+        task_id = str(getattr(task, "id", "") or "")
+        if not task_id or task_id in self._running_task_ids:
+            return
+        lane = self._task_lane(task)
+        if task_id in self._pending_lane_tasks[lane]:
+            return
+        sequence = self._pending_task_sequence.get(task_id)
+        if sequence is None:
+            self._next_task_sequence += 1
+            sequence = self._next_task_sequence
+            self._pending_task_sequence[task_id] = sequence
+        self._pending_lane_tasks[lane][task_id] = (sequence, task)
+        self._queued_task_ids.add(task_id)
+
+    def _drain_task_queue(self) -> None:
+        while True:
+            try:
+                task = self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            if (
+                not isinstance(task, Task)
+                or task.status != TaskStatus.PENDING
+                or self.tasks.get(task.id) is not task
+                or task.id in self._running_task_ids
+            ):
+                self._queued_task_ids.discard(getattr(task, "id", ""))
+                continue
+            self._remember_pending_task(task)
+
+    def _pending_lane_order(self, lane: str) -> list[Task]:
+        candidates = self._pending_lane_tasks[lane]
+        return [
+            task
+            for _sequence, task in sorted(
+                candidates.values(),
+                key=lambda item: (self._task_queue_priority(item[1])[0], item[0]),
+            )
+        ]
+
+    def _discard_pending_task(self, lane: str, task_id: str) -> None:
+        self._pending_lane_tasks[lane].pop(task_id, None)
+        self._queued_task_ids.discard(task_id)
+        self._pending_task_sequence.pop(task_id, None)
+
+    def _next_pending_download(self) -> Optional[Task]:
+        lanes = ("asmr", "http", "baidu")
+        start = (lanes.index(self._last_download_lane) + 1) % len(lanes) if self._last_download_lane in lanes else 0
+        for offset in range(len(lanes)):
+            lane = lanes[(start + offset) % len(lanes)]
+            candidates = self._pending_lane_order(lane)
+            while candidates:
+                task = candidates[0]
+                if (
+                    task.status == TaskStatus.PENDING
+                    and self.tasks.get(task.id) is task
+                    and task.id not in self._running_task_ids
+                ):
+                    self._discard_pending_task(lane, task.id)
+                    self._last_download_lane = lane
+                    return task
+                self._discard_pending_task(lane, task.id)
+                candidates = self._pending_lane_order(lane)
+        return None
+
+    def _next_input_preflight_delay(self) -> Optional[float]:
+        now = time.time()
+        deadlines = []
+        for _sequence, task in self._pending_lane_tasks["processing"].values():
+            metadata = task.task_metadata or {}
+            if not metadata.get("scan_id") or task.type not in {TaskType.AUTO_PROCESS, TaskType.EXTRACT}:
+                continue
+            if metadata.get("input_source_error"):
+                continue
+            deadline = (metadata.get("input_source_wait") or {}).get("next_check_at", 0)
+            if deadline > now:
+                deadlines.append(float(deadline))
+        return max(0.0, min(deadlines) - now) if deadlines else None
 
     def _bump_task_center_version(self) -> int:
         with self._task_center_version_lock:
@@ -785,6 +914,7 @@ class TaskEngine:
         if self.max_concurrent != max_concurrent:
             logger.info(f"更新任务引擎最大并发数: {self.max_concurrent} -> {max_concurrent}")
             self.max_concurrent = max_concurrent
+            self._wake_scheduler()
 
     def set_max_concurrent_downloads(self, max_concurrent_downloads: int):
         """动态更新下载任务最大并发数。"""
@@ -796,6 +926,7 @@ class TaskEngine:
                 max_concurrent_downloads,
             )
             self.max_concurrent_downloads = max_concurrent_downloads
+            self._wake_scheduler()
 
     @classmethod
     def _is_download_task(cls, task: Task) -> bool:
@@ -816,6 +947,7 @@ class TaskEngine:
         if not download:
             occupied += len(self._input_preflight_ids)
             occupied += len(self._input_metadata_slots - {task.id})
+            occupied += len(self._worker_input_preflight_ids - {task.id})
         return occupied < limit
 
     def try_acquire_input_preflight(self, candidate_id):
@@ -839,6 +971,7 @@ class TaskEngine:
 
     def release_input_preflight(self, candidate_id):
         self._input_preflight_ids.discard(candidate_id)
+        self._wake_scheduler()
 
     async def refresh_input_metadata_window(self):
         """只为近端待执行任务使用空余名额；正常可执行任务优先。"""
@@ -896,6 +1029,7 @@ class TaskEngine:
             future = MetadataService().start_prefetch(task, rjcode)
             def release(done, owner=task_id):
                 self._input_metadata_slots.discard(owner)
+                self._wake_scheduler()
                 if not done.cancelled():
                     done.exception()
             future.add_done_callback(release)
@@ -1269,7 +1403,11 @@ class TaskEngine:
         return priority, task.created_at
 
     def _rebuild_pending_queue(self):
-        pending: dict[str, Task] = {}
+        pending = {
+            task.id: task
+            for lane in self._pending_lane_tasks.values()
+            for _sequence, task in lane.values()
+        }
         while True:
             try:
                 task = self.queue.get_nowait()
@@ -1281,9 +1419,11 @@ class TaskEngine:
                     pending[task.id] = task
             except asyncio.QueueEmpty:
                 break
-        self._queued_task_ids = set(pending)
-        for task in sorted(pending.values(), key=self._task_queue_priority):
-            self.queue.put_nowait(task)
+        self._pending_lane_tasks = {lane: {} for lane in ("processing", "asmr", "http", "baidu")}
+        self._queued_task_ids.clear()
+        for task in pending.values():
+            self._refresh_pending_task(task)
+        self._wake_scheduler()
 
     def update_task_priority(self, task_id: str, queue_priority: int) -> bool:
         task = self.tasks.get(task_id)
@@ -3809,6 +3949,7 @@ class TaskEngine:
 
     async def _process_task_with_context(self, task: Task):
         from .extract_service import ExtractService
+        from .input_stability import InputSourceMissing
         from .filter_service import FilterService
         from .metadata_service import MetadataService
         from .rename_service import RenameService
@@ -3830,7 +3971,7 @@ class TaskEngine:
         
         try:
             if (task.task_metadata or {}).get("input_source_error"):
-                raise TimeoutError(task.task_metadata.pop("input_source_error"))
+                raise FileNotFoundError(task.task_metadata.pop("input_source_error"))
             if (task.task_metadata or {}).pop("input_source_resume", False) and task.started_at:
                 task.status = TaskStatus.PROCESSING
                 task.current_step = "处理中"
@@ -4890,7 +5031,7 @@ class TaskEngine:
         if not metadata.get("scan_id") or task.type not in {TaskType.AUTO_PROCESS, TaskType.EXTRACT}:
             return True
         from ..config.settings import get_config
-        from .input_stability import check_task_sources
+        from .input_stability import InputSourceMissing, check_task_sources
         from .resource_budget_service import get_resource_budget_service
         config = get_config()
         if task.type == TaskType.AUTO_PROCESS and not config.auto_process.extract:
@@ -4901,6 +5042,9 @@ class TaskEngine:
             async with get_resource_budget_service().acquire("disk_io_local", reason="解压源复查"):
                 reason = await asyncio.to_thread(check_task_sources, task, config)
         except TimeoutError as exc:
+            metadata["input_source_error"] = str(exc)
+            return True
+        except InputSourceMissing as exc:
             metadata["input_source_error"] = str(exc)
             return True
         if reason and task.current_step != "等待源文件稳定":
@@ -4916,55 +5060,125 @@ class TaskEngine:
         ):
             self.queue.put_nowait(task)
             self._queued_task_ids.add(task.id)
+        self._wake_scheduler()
+
+    def _refresh_pending_task(self, task: Task) -> None:
+        if (
+            task.status == TaskStatus.PENDING
+            and self.tasks.get(task.id) is task
+            and task.id not in self._running_task_ids
+        ):
+            self._remember_pending_task(task)
+
+    def _launch_task(self, task: Task) -> None:
+        self.processing.add(task.id)
+        self._running_task_ids.add(task.id)
+        self._input_metadata_slots.discard(task.id)
+        if not self._is_download_task(task):
+            self._last_lane_admission_preflight = False
+        runner = asyncio.create_task(self._process_task(task))
+        runner.add_done_callback(
+            lambda done, current=task: self._finish_running_task(done, current)
+        )
+
+    async def _preflight_and_launch(self, task: Task) -> None:
+        self._worker_input_preflight_ids.add(task.id)
+        try:
+            ready = await self._input_source_ready(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("输入源复查失败，转由任务处理流程记录错误: task_id=%s", task.id)
+            ready = True
+        finally:
+            self._worker_input_preflight_ids.discard(task.id)
+        if (
+            self._shutdown
+            or task.status != TaskStatus.PENDING
+            or self.tasks.get(task.id) is not task
+        ):
+            self._discard_pending_task("processing", task.id)
+            return
+        if not ready:
+            self._refresh_pending_task(task)
+            self._wake_scheduler()
+            return
+        if not self._task_lane_has_capacity(task):
+            self._refresh_pending_task(task)
+            self._wake_scheduler()
+            return
+        self._discard_pending_task("processing", task.id)
+        self._launch_task(task)
+        self._wake_scheduler()
 
     async def _worker(self):
-        """工作线程"""
+        """按平台公平派发下载，并让到期的输入源复查独立运行。"""
+        self._scheduler_loop = asyncio.get_running_loop()
         while not self._shutdown:
             try:
                 if self._follow_configuration:
                     self._apply_scheduling_config()
                 self._release_non_running_slots()
-                task = await asyncio.wait_for(self.queue.get(), timeout=1.0)
-                self._queued_task_ids.discard(task.id)
-                if task.id in self._running_task_ids or self.tasks.get(task.id) is not task:
-                    continue
-                if task.status != TaskStatus.PENDING:
-                    logger.info(
-                        "跳过非待处理队列项，避免占用并发槽: task_id=%s status=%s",
-                        task.id,
-                        task.status,
-                    )
-                    continue
-                if not self._task_lane_has_capacity(task):
-                    # 当前通道已满时轮转队列，避免解压任务占满处理槽后阻塞下载任务。
-                    await self.queue.put(task)
-                    self._queued_task_ids.add(task.id)
-                    await asyncio.sleep(0.05)
-                    continue
-                if not await self._input_source_ready(task):
-                    self.queue.put_nowait(task)
-                    self._queued_task_ids.add(task.id)
-                    await asyncio.sleep(0.05)
-                    continue
-                # 采样期间共享预检可能取得许可，准入前再次核对。
-                if not self._task_lane_has_capacity(task):
-                    self.queue.put_nowait(task)
-                    self._queued_task_ids.add(task.id)
-                    continue
-                self.processing.add(task.id)
-                self._input_metadata_slots.discard(task.id)
-                self._running_task_ids.add(task.id)
-                if not self._is_download_task(task):
-                    self._last_lane_admission_preflight = False
-                
-                # 创建任务处理协程
-                runner = asyncio.create_task(self._process_task(task))
-                runner.add_done_callback(
-                    lambda done, current=task: self._finish_running_task(done, current)
+                self._scheduler_wakeup.clear()
+                self._drain_task_queue()
+                launched = False
+
+                processing_capacity = (
+                    self.max_concurrent
+                    - self._processing_lane_count(download=False)
+                    - len(self._input_preflight_ids)
+                    - len(self._input_metadata_slots)
+                    - len(self._worker_input_preflight_ids)
                 )
-                
-            except asyncio.TimeoutError:
-                continue
+                processing_started = 0
+                for task in self._pending_lane_order("processing"):
+                    if processing_started >= max(0, processing_capacity):
+                        break
+                    if (
+                        task.status != TaskStatus.PENDING
+                        or self.tasks.get(task.id) is not task
+                        or task.id in self._running_task_ids
+                    ):
+                        self._discard_pending_task("processing", task.id)
+                        continue
+                    if task.id in self._worker_input_preflight_ids:
+                        continue
+                    metadata = task.task_metadata or {}
+                    if (
+                        not metadata.get("input_source_error")
+                        and (metadata.get("input_source_wait") or {}).get("next_check_at", 0) > time.time()
+                    ):
+                        continue
+                    self._discard_pending_task("processing", task.id)
+                    self._worker_input_preflight_ids.add(task.id)
+                    preflight_task = asyncio.create_task(self._preflight_and_launch(task))
+                    self._worker_input_preflight_tasks.add(preflight_task)
+                    preflight_task.add_done_callback(self._worker_input_preflight_tasks.discard)
+                    processing_started += 1
+                    launched = True
+
+                download_capacity = (
+                    self.max_concurrent_downloads
+                    - self._processing_lane_count(download=True)
+                )
+                for _ in range(max(0, download_capacity)):
+                    task = self._next_pending_download()
+                    if task is None:
+                        break
+                    self._launch_task(task)
+                    launched = True
+
+                if launched:
+                    continue
+
+                timeout = self._next_input_preflight_delay()
+                try:
+                    if timeout is None:
+                        await self._scheduler_wakeup.wait()
+                    else:
+                        await asyncio.wait_for(self._scheduler_wakeup.wait(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    pass
             except Exception as e:
                 logger.error(f"工作线程错误: {e}")
     
@@ -4982,6 +5196,7 @@ class TaskEngine:
     def _refresh_scheduling_config(self):
         if self._shutdown:
             return
+        self._wake_scheduler()
         from .resource_budget_service import get_resource_budget_service
         if self._follow_configuration:
             self._apply_scheduling_config()
@@ -5174,6 +5389,8 @@ class TaskEngine:
     def stop(self):
         """停止引擎"""
         self._shutdown = True
+        for preflight_task in tuple(self._worker_input_preflight_tasks):
+            preflight_task.cancel()
         if self._config_loop is not None:
             from ..config.settings import unregister_config_change_callback
             unregister_config_change_callback(self._on_config_changed)
